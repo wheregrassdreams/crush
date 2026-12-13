@@ -219,11 +219,12 @@ func takeResumeToken() string {
 
 // resumeCommand returns the command a terminal runs to bring Crush back after
 // it restarts, without the session, which the UI adds. It keeps the flags
-// that say where sessions live, so the session is found again, and the
-// prompt overrides, so the agent behaves the same. It drops --yolo and
-// --channels on purpose: a terminal resumes without asking the user, so a
-// resumed Crush must not skip permission prompts or act on outside events
-// unless the user opts in again.
+// that say where sessions live, so the session is found again, the external
+// ACP agent, so the TUI keeps talking to it instead of falling back to
+// Crush's own runtime, and the prompt overrides, so the agent behaves the
+// same. It drops --yolo and --channels on purpose: a terminal resumes without
+// asking the user, so a resumed Crush must not skip permission prompts or act
+// on outside events unless the user opts in again.
 func resumeCommand(cmd *cobra.Command) []string {
 	exe := os.Args[0]
 	if !filepath.IsAbs(exe) && filepath.Base(exe) != exe {
@@ -246,6 +247,15 @@ func resumeCommand(cmd *cobra.Command) []string {
 	prompts, _ := cmd.Flags().GetStringArray("prompt")
 	for _, p := range prompts {
 		args = append(args, "--prompt", p)
+	}
+	// A resumed TUI must keep running against the same external agent;
+	// without this the relaunch falls back to Crush's own local runtime.
+	if agent, _ := cmd.Flags().GetString("acp-agent"); agent != "" {
+		args = append(args, "--acp-agent", agent)
+		agentArgs, _ := cmd.Flags().GetStringSlice("acp-agent-arg")
+		for _, a := range agentArgs {
+			args = append(args, "--acp-agent-arg", a)
+		}
 	}
 	return args
 }

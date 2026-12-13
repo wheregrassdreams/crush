@@ -93,6 +93,16 @@ type Client struct {
 	// Per-session update channels.
 	sessMu     sync.Mutex
 	sessionChs map[acp.SessionId]chan acp.SessionUpdate
+	// captures holds the replay updates of one session/load in flight. The
+	// agent sends them as notifications, so they must be collected here
+	// instead of racing the live channel.
+	captures map[acp.SessionId]*replayCapture
+}
+
+// replayCapture collects the updates an agent sends while session/load
+// replays a transcript.
+type replayCapture struct {
+	updates []acp.SessionUpdate
 }
 
 // NewClient prepares an external ACP agent process and returns a Client ready
@@ -103,6 +113,7 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 		cwd:                 ".",
 		log:                 slog.Default(),
 		sessionChs:          make(map[acp.SessionId]chan acp.SessionUpdate),
+		captures:            make(map[acp.SessionId]*replayCapture),
 		terminals:           newTerminalRegistry(),
 		elicitations:        make(map[acp.ElicitationId]struct{}),
 		permissionWaiters:   make(map[acp.SessionId]map[*permissionWaiter]struct{}),
@@ -230,20 +241,37 @@ func (c *Client) ListSessions(ctx context.Context, req acp.ListSessionsRequest) 
 	return c.conn.ListSessions(ctx, req)
 }
 
-// LoadSession resumes an existing session. Replayed history arrives as
-// session updates, so the channel is registered before the call.
-func (c *Client) LoadSession(ctx context.Context, req acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
+// LoadSessionReplay resumes an existing session and returns the updates the
+// agent replays instead of pushing them through the live update channel. The
+// SDK finishes handling every notification that precedes the load response
+// before the call returns, so the returned slice is the complete transcript
+// and the caller can apply it in order without racing live traffic.
+//
+// The live channel is registered before the call as well: updates that arrive
+// after the response but before the caller subscribes wait there.
+func (c *Client) LoadSessionReplay(ctx context.Context, req acp.LoadSessionRequest) (acp.LoadSessionResponse, []acp.SessionUpdate, error) {
 	c.sessMu.Lock()
+	if c.captures == nil {
+		c.captures = make(map[acp.SessionId]*replayCapture)
+	}
+	c.captures[req.SessionId] = &replayCapture{}
 	if _, ok := c.sessionChs[req.SessionId]; !ok {
 		c.sessionChs[req.SessionId] = make(chan acp.SessionUpdate, 256)
 	}
 	c.sessMu.Unlock()
+
 	resp, err := c.conn.LoadSession(ctx, req)
+
+	c.sessMu.Lock()
+	capture := c.captures[req.SessionId]
+	delete(c.captures, req.SessionId)
+	c.sessMu.Unlock()
+
 	if err != nil {
-		return acp.LoadSessionResponse{}, fmt.Errorf("load session: %w", err)
+		return acp.LoadSessionResponse{}, nil, fmt.Errorf("load session: %w", err)
 	}
 	c.clearPermissionCancel(req.SessionId)
-	return resp, nil
+	return resp, capture.updates, nil
 }
 
 // SetMode switches the session to another agent-advertised mode.
@@ -318,6 +346,11 @@ func (c *Client) connDone() <-chan struct{} {
 
 func (cc *crushClient) SessionUpdate(_ context.Context, params acp.SessionNotification) error {
 	cc.client.sessMu.Lock()
+	if capture, ok := cc.client.captures[params.SessionId]; ok {
+		capture.updates = append(capture.updates, params.Update)
+		cc.client.sessMu.Unlock()
+		return nil
+	}
 	ch, ok := cc.client.sessionChs[params.SessionId]
 	cc.client.sessMu.Unlock()
 	if !ok {

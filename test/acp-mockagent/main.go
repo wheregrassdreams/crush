@@ -60,10 +60,11 @@ type agent struct {
 
 // session tracks the model the client picked for one conversation.
 type session struct {
-	model string
-	mode  string
-	cwd   string
-	title string
+	model     string
+	mode      string
+	cwd       string
+	title     string
+	updatedAt time.Time
 	// transcript is what session/load replays.
 	transcript []entry
 }
@@ -83,6 +84,9 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 		AgentInfo:       &acp.Implementation{Name: "mockagent", Version: "0.1.0"},
 		AgentCapabilities: acp.AgentCapabilities{
 			LoadSession: true,
+			SessionCapabilities: acp.SessionCapabilities{
+				List: &acp.SessionListCapabilities{},
+			},
 		},
 	}, nil
 }
@@ -99,7 +103,7 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 	id := fmt.Sprintf("mock-%d", time.Now().UnixNano())
 	a.mu.Lock()
 	title := ""
-	a.sessions[id] = &session{model: modelName, mode: "code", cwd: params.Cwd, title: title}
+	a.sessions[id] = &session{model: modelName, mode: "code", cwd: params.Cwd, title: title, updatedAt: time.Now()}
 	a.mu.Unlock()
 	return acp.NewSessionResponse{
 		SessionId:     acp.SessionId(id),
@@ -120,10 +124,12 @@ func (a *agent) ListSessions(context.Context, acp.ListSessionsRequest) (acp.List
 	sessions := make([]acp.SessionInfo, 0, len(a.sessions))
 	for id, s := range a.sessions {
 		title := s.title
+		updatedAt := s.updatedAt.UTC().Format(time.RFC3339)
 		sessions = append(sessions, acp.SessionInfo{
 			SessionId: acp.SessionId(id),
 			Cwd:       s.cwd,
 			Title:     &title,
+			UpdatedAt: &updatedAt,
 		})
 	}
 	return acp.ListSessionsResponse{Sessions: sessions}, nil
@@ -280,6 +286,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		if s.title == "" {
 			s.title = truncate(prompt, 40)
 		}
+		s.updatedAt = time.Now()
 		s.transcript = append(s.transcript, entry{user: prompt, reply: answer})
 	}
 	a.mu.Unlock()
