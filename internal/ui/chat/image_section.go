@@ -10,7 +10,6 @@ import (
 	_ "image/jpeg" // register JPEG format for image.DecodeConfig.
 	_ "image/png"  // register PNG format for image.DecodeConfig.
 	"io"
-	"math"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -20,38 +19,11 @@ import (
 	_ "golang.org/x/image/webp" // register WebP format for image.DecodeConfig.
 )
 
-const (
-	// maxImageCols caps how wide an inline image may grow, independent of
-	// the message body width. Wider images are downscaled to keep the
-	// transcript readable.
-	maxImageCols = 80
-	// maxImageRows caps how tall an inline image may grow so one tall
-	// image cannot push the rest of the turn off screen.
-	maxImageRows = 40
-
-	// defaultCellWidthPx and defaultCellHeightPx approximate a terminal
-	// cell when the terminal did not report its pixel size. They only
-	// affect the placeholder geometry, not the image data.
-	defaultCellWidthPx  = 8
-	defaultCellHeightPx = 16
-)
-
 // ImageSupport is the terminal's live image capability set. The UI owns one
 // instance and updates it as capability events arrive; chat items hold a
 // pointer to it so a late Kitty graphics report still upgrades images that
 // are already in the transcript.
-type ImageSupport struct {
-	// Graphics reports whether the terminal can show real images (Kitty or
-	// Sixel). When false, items render a textual marker instead.
-	Graphics bool
-	// Encoding selects the on-screen encoding used for graphics.
-	Encoding fimage.Encoding
-	// CellSize is the terminal cell size in pixels, used to keep the
-	// aspect ratio of the rendered image.
-	CellSize fimage.CellSize
-	// Tmux wraps Kitty payloads in tmux passthrough sequences.
-	Tmux bool
-}
+type ImageSupport = fimage.ImageSupport
 
 // ItemOptions carries optional shared state into chat item constructors.
 // The zero value renders images as textual markers.
@@ -97,19 +69,6 @@ func imageContentID(bc message.BinaryContent) string {
 	return "acp-" + hex.EncodeToString(sum.Sum(nil)[:16])
 }
 
-// imagePixelSize decodes only the image header to recover its dimensions.
-// It reports ok=false for undecodable data instead of panicking.
-func imagePixelSize(data []byte) (width, height int, ok bool) {
-	if len(data) == 0 {
-		return 0, 0, false
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return 0, 0, false
-	}
-	return cfg.Width, cfg.Height, true
-}
-
 // imageMarker is the textual fallback shown when the terminal has no
 // graphics support, and while a graphics transmission is still in flight.
 func imageMarker(bc message.BinaryContent) string {
@@ -117,31 +76,11 @@ func imageMarker(bc message.BinaryContent) string {
 	if mime == "" {
 		mime = "unknown"
 	}
-	w, h, ok := imagePixelSize(bc.Data)
+	w, h, ok := fimage.PixelSize(bc.Data)
 	if !ok {
 		return fmt.Sprintf("[image: %s]", mime)
 	}
 	return fmt.Sprintf("[image: %s, %dx%d]", mime, w, h)
-}
-
-// imageCells fits an image into maxCols terminal cells, preserving its
-// aspect ratio against the terminal's cell geometry. It always returns at
-// least one cell in each direction.
-func imageCells(imgW, imgH, maxCols int, cell fimage.CellSize) (cols, rows int) {
-	if imgW <= 0 || imgH <= 0 {
-		return 0, 0
-	}
-	cellW, cellH := cell.Width, cell.Height
-	if cellW <= 0 || cellH <= 0 {
-		cellW, cellH = defaultCellWidthPx, defaultCellHeightPx
-	}
-	cols = max(1, min(maxCols, imgW/cellW+1))
-	// Scale the full pixel width to the chosen column count, then convert
-	// the resulting pixel height back to rows.
-	pixelWidth := cols * cellW
-	pixelHeight := int(math.Round(float64(imgH) * float64(pixelWidth) / float64(imgW)))
-	rows = max(1, min(maxImageRows, int(math.Round(float64(pixelHeight)/float64(cellH)))))
-	return cols, rows
 }
 
 // imageIDs returns the content ids of the message's image parts, recomputing
@@ -182,7 +121,7 @@ func (a *AssistantMessageItem) imageLayouts(width int) []imageLayout {
 		return nil
 	}
 	ids := a.imageIDs(parts)
-	maxCols := min(max(width, 1), maxImageCols)
+	available := max(width, 1)
 	layouts := make([]imageLayout, 0, len(parts))
 	for i, part := range parts {
 		layout := imageLayout{
@@ -190,8 +129,10 @@ func (a *AssistantMessageItem) imageLayouts(width int) []imageLayout {
 			id:     ids[i],
 			marker: imageMarker(part),
 		}
-		if w, h, ok := imagePixelSize(part.Data); ok {
-			layout.cols, layout.rows = imageCells(w, h, maxCols, a.imageCells())
+		if w, h, ok := fimage.PixelSize(part.Data); ok {
+			layout.cols, layout.rows = fimage.FitCells(
+				w, h, available, fimage.MaxThumbnailCols, fimage.MaxThumbnailRows, a.imageCells(),
+			)
 		}
 		layouts = append(layouts, layout)
 	}

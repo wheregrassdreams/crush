@@ -11,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
+	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -124,8 +125,8 @@ func TestAssistantMessageImageFitsWidth(t *testing.T) {
 
 	layouts := item.imageLayouts(cappedMessageWidth(50))
 	require.Len(t, layouts, 1)
-	require.LessOrEqual(t, layouts[0].cols, maxImageCols)
-	require.Greater(t, layouts[0].rows, 0)
+	require.LessOrEqual(t, layouts[0].cols, fimage.MaxThumbnailCols)
+	require.GreaterOrEqual(t, layouts[0].rows, fimage.MinThumbnailRows)
 }
 
 // TestAssistantMessageImagesNoGraphicsNoCmds verifies a text-only terminal
@@ -165,4 +166,26 @@ func TestUserMessageRendersImageAttachmentChip(t *testing.T) {
 	out := ansi.Strip(item.RawRender(80))
 	require.Contains(t, out, "red.png")
 	require.Contains(t, out, "what is this?")
+}
+
+// TestAssistantMessageTinyImageLayout verifies an 8x8 image gets a usable
+// thumbnail box instead of the single cell it used to occupy.
+func TestAssistantMessageTinyImageLayout(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	msg := &message.Message{
+		ID:   "img-tiny",
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.BinaryContent{MIMEType: "image/png", Data: pngBytes(t)},
+		},
+	}
+	item := NewAssistantMessageItem(&sty, msg).(*AssistantMessageItem)
+	layouts := item.imageLayouts(cappedMessageWidth(80))
+	require.Len(t, layouts, 1)
+	require.GreaterOrEqual(t, layouts[0].cols, fimage.MinThumbnailCols)
+	require.GreaterOrEqual(t, layouts[0].rows, fimage.MinThumbnailRows)
+	require.LessOrEqual(t, layouts[0].cols, fimage.MaxThumbnailCols)
+	require.LessOrEqual(t, layouts[0].rows, fimage.MaxThumbnailRows)
 }
