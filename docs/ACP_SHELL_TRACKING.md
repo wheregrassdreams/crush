@@ -11,7 +11,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V2 | LSP | delete full vertical (≈5.5k LOC) | **done** (`41428e3`) | net −5,865 LOC; local diagnostics deferred post-V7 |
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **done** (`1c2471a`) | net −2,252 LOC; config editor; no mid-session changes |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
-| V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
+| V4 | skills / slash | migrate to `available_commands_update` | **done** (`edfcb6a`) | net −711 LOC; palette merges agent commands; no local fallback |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
 | V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
@@ -197,6 +197,60 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### V4 — skills become agent commands (`edfcb6a`)
+
+- New `internal/workspace/commands.go`: `AgentCommand{Name, Description, Hint}`,
+  `CommandsUpdate{SessionID}` and the optional `CommandHost` capability
+  (`Commands(sessionID) []AgentCommand`). No stubs: a workspace without it
+  simply contributes no agent commands.
+- `ACPWorkspace` stores one command list per session from
+  `session/update → available_commands_update`; the update is a replacement,
+  not a merge, and an empty list clears the set. DeleteSession drops the
+  entry. `applyUpdate` announces it with `CommandsUpdate`, including when a
+  resumed session replays one.
+- `internal/acp/client.go` now buffers session updates that arrive before
+  the first `Subscribe` (bounded at 64) and flushes them on subscribe.
+  Agents commonly advertise commands immediately after session/new, before
+  the client registers its channel; without this the first update is lost.
+  `TestClientBuffersUpdateBeforeSubscribe` pins it.
+- The slash/palette menu (`dialog.NewCommands`) reads `CommandHost` for the
+  session and merges each command into the system list as `/name` with the
+  agent's description. Selecting one emits `ActionInsertCommand`, which
+  closes the palette, inserts `/name ` into the composer, disengages bang
+  mode and focuses the editor; nothing is executed. `CommandsUpdate`
+  refreshes a palette that is already open.
+- Deleted every skills surface: sidebar section (and its ACP gate), landing
+  column (landing is now a single files column), compact-details column,
+  `model/skills.go` + glyph tests, `dialog/skills_toggles.go` + tests, the
+  "Toggle Skills" entry, `ActionAttachSkill`/`attachSkill` skill-file
+  reading, `Skill` plumbing in `ActionRunCustomCommand`, the
+  `pubsub.Event[skills.Event]` handler and all skill-toggle overrides. No
+  `internal/skills` import remains under `internal/ui/**`; `options.skills_paths`
+  is untouched in config (V6 owns the package).
+- `Workspace` loses `ListSkills`, `ReadSkill`, `SkillsDisabled`,
+  `SkillSetDisabled`, `SkillsEnabled`, `SkillSetConfigDisabled`;
+  `AppWorkspace` and `ACPWorkspace` lose the implementations.
+- Mock agent: after `session/new` it sends one
+  `available_commands_update` with `review` ("Review the current diff", hint
+  "paths or refs to review") and `test` ("Run the test suite"), ungated by
+  environment.
+- Verified: `go build ./...`; `go vet` on ui/workspace/acp;
+  `ACP_ECHO_AGENT=/tmp/acp-mockagent-v4 go test ./internal/workspace
+  -run TestACPWorkspace` (`ok 46.3s`, including the new
+  `TestACPWorkspaceCommands`: two advertised commands with descriptions and
+  hints, a second update replaces the list); `go test ./internal/ui/...
+  ./internal/acp/...`; `gofmt -l` empty. pty at 120×40 against a fresh mock:
+  landing and session sidebar contain no `Skills` section, `/` lists
+  `/review` and `/test` with their descriptions and no "Toggle Skills", and
+  selecting `/review` leaves `/review` in the composer with no new message.
+- Residual risks: agent commands have no local fallback, so a disconnected
+  agent leaves the palette with local commands only; `AvailableCommand.Input`
+  is stored as `Hint` but input prompts are not rendered (selection inserts
+  the bare `/name `); no command list is sent on `session/load` by this
+  client, so a resumed session shows the last cached list until the agent
+  advertises a new one; `commands.FromSkillCatalog` survives for the ACP
+  server side until V6.
 
 ### V3a — MCP config goes to the agent (`1c2471a`)
 
