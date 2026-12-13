@@ -14,7 +14,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **plan ready** (`/tmp/plan-v5-auth.md`) | net ≈ −4,500 LOC |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
-| V6a | frontend cutover | `toolmeta`, `bang`, `contextfiles`, ACP-only TUI | **plan ready** (`/tmp/plan-v6.md`) | runtime still present, unused |
+| V6a | frontend cutover | `toolmeta`, `bang`, `contextfiles`, ACP-only TUI | **packages ready** (`fda84ed`); wiring pending | `bang`/`contextfiles`/`envexpand` merged, not wired |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
 | V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
@@ -196,6 +196,32 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### V6 carve-outs — three packages (`fda84ed`, merged)
+
+Landed before any deletion, no UI wiring yet:
+
+- `internal/bang` (~1.2k with tests): `bash -c` runner for the `!` prompt with
+  per-session cwd/env persistence (state file, parsed not sourced: 512 vars /
+  256 KiB caps, NUL-framed, atomic rename), 1 MiB retained output cap,
+  process-group kill on cancel. No PTY, no permission, no block list by
+  design; output never reaches the agent.
+- `internal/contextfiles`: AGENTS/CRUSH/CLAUDE/GEMINI (+ `.local`) loader,
+  sorted defaults, `.cursor/rules`, 32K/file + 128K total caps, block is a
+  byte-exact copy of the upstream template.
+- `internal/envexpand`: standalone `${VAR}`/`$(cmd)` expansion;
+  `config/resolve.go` now uses it. `internal/shell`'s expand.go could not be
+  moved verbatim (it pulls in the interpreter and Turtle coreutils).
+
+Reality checks recorded: `!` was stateless (persistence is new), upstream
+context-file order was non-deterministic (new loader sorts), and
+`export -p` decoding is ~110 lines because bash emits two quoting styles.
+
+Wiring left for V6a: `ACPWorkspace` gains a `bang.Runner` and implements
+`AgentRunShellCommand`; context files load per session and go into
+`SystemPrompt` (append) on `session/new`, gated on the agent capability; pass
+user `options.context_paths` and global context paths; mock agent grows a
+`sysprompt:` echo probe.
 
 ### F1 — resume correctness (`1ba60fb`)
 
