@@ -123,6 +123,10 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 		updatedAt:    time.Now(),
 	}
 	a.mu.Unlock()
+	// Announce slash commands right after session/new. The client buffers
+	// updates that arrive before its subscriber exists, so this may race
+	// the response without being lost.
+	go a.sendAvailableCommands(acp.SessionId(id))
 	return acp.NewSessionResponse{
 		SessionId:     acp.SessionId(id),
 		ConfigOptions: modelConfigOptions(modelName),
@@ -134,6 +138,30 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 			},
 		},
 	}, nil
+}
+
+// sendAvailableCommands advertises the command set this mock agent supports.
+// A client inserts a selected command into the composer and sends it back as
+// a prompt; the agent is the only side that executes it.
+func (a *agent) sendAvailableCommands(sid acp.SessionId) {
+	_ = a.conn.SessionUpdate(context.Background(), acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
+			AvailableCommands: []acp.AvailableCommand{
+				{
+					Name:        "review",
+					Description: "Review the current diff",
+					Input: &acp.AvailableCommandInput{
+						Unstructured: &acp.UnstructuredCommandInput{Hint: "paths or refs to review"},
+					},
+				},
+				{
+					Name:        "test",
+					Description: "Run the test suite",
+				},
+			},
+		}},
+	})
 }
 
 func (a *agent) ListSessions(context.Context, acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {

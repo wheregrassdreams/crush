@@ -40,9 +40,6 @@ func (w *continueWorkspace) FileTrackerListReadFiles(context.Context, string) ([
 	return nil, nil
 }
 
-func (w *continueWorkspace) SkillsDisabled(context.Context) ([]string, error) { return nil, nil }
-func (w *continueWorkspace) SkillsEnabled(context.Context) ([]string, error)  { return nil, nil }
-
 func (w *continueWorkspace) SetCurrentSession(context.Context, string) error { return nil }
 
 // TestContinueLastSessionLoadsNewest proves that --continue takes the first

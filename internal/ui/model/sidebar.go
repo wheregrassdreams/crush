@@ -73,7 +73,6 @@ func (m *UI) updateSidebarScrollState() {
 	contentHeight := contentRect.Dy()
 
 	// Render all items without truncation; virtual scrolling handles overflow.
-	skillsSection := m.skillsInfo(contentWidth, len(m.skillStatusItems()), true)
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true)
 
 	// Build the scrollable content. The subagent section renders empty
@@ -92,9 +91,6 @@ func (m *UI) updateSidebarScrollState() {
 		sections = append(sections, subAgentSection, "")
 	}
 	sections = append(sections, filesSection)
-	if !workspace.IsACPFrontend(m.com.Workspace) {
-		sections = append(sections, "", skillsSection)
-	}
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
 
 	totalLines := strings.Count(content, "\n") + 1

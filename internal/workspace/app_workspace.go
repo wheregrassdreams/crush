@@ -19,7 +19,6 @@ import (
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
-	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
 )
 
@@ -377,16 +376,6 @@ func (w *AppWorkspace) InitializePrompt() (string, error) {
 	return agent.InitializePrompt(w.store)
 }
 
-func (w *AppWorkspace) ListSkills(_ context.Context) ([]skills.CatalogEntry, error) {
-	mgr := w.app.Skills
-	return skills.Catalog(mgr.ActiveSkills(), mgr.ResolvedPaths(), mgr.WorkingDir()), nil
-}
-
-func (w *AppWorkspace) ReadSkill(_ context.Context, skillID string) ([]byte, skills.SkillReadResult, error) {
-	mgr := w.app.Skills
-	return skills.ReadContent(mgr.ActiveSkills(), mgr.ResolvedPaths(), mgr.WorkingDir(), skillID)
-}
-
 // -- MCP operations --
 //
 // MCP servers belong to whichever backend runs them: ACP agents get the
@@ -408,28 +397,6 @@ func (w *AppWorkspace) MCPSetServerConfigDisabled(ctx context.Context, name stri
 // transport.
 func (w *AppWorkspace) MCPTransportSupport() MCPTransportSupport {
 	return MCPTransportSupport{Stdio: true, HTTP: true, SSE: true}
-}
-
-// SkillsDisabled returns the skills disabled for this repository.
-func (w *AppWorkspace) SkillsDisabled(ctx context.Context) ([]string, error) {
-	return w.app.Sessions.SkillsDisabled(ctx)
-}
-
-// SkillsEnabled returns the skills with a repository-scoped enabled
-// override (config-disabled skills re-enabled here).
-func (w *AppWorkspace) SkillsEnabled(ctx context.Context) ([]string, error) {
-	return w.app.Sessions.SkillsEnabled(ctx)
-}
-
-// SkillSetDisabled adds or removes a repository-scoped skill override.
-func (w *AppWorkspace) SkillSetDisabled(ctx context.Context, name string, disabled bool) error {
-	return w.app.Sessions.SetSkillDisabled(ctx, name, disabled, w.store.SkillConfigDisabled(name))
-}
-
-// SkillSetConfigDisabled toggles a skill's disabled flag in the global
-// config's options.disabled_skills list.
-func (w *AppWorkspace) SkillSetConfigDisabled(ctx context.Context, name string, disabled bool) error {
-	return w.store.SetSkillDisabledConfig(config.ScopeGlobal, name, disabled)
 }
 
 // -- Lifecycle --

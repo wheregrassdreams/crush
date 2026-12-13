@@ -17,7 +17,6 @@ import (
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/skills"
 )
 
 // Reasons the coder agent may be unavailable, returned by
@@ -175,8 +174,6 @@ type Workspace interface {
 	ProjectNeedsInitialization() (bool, error)
 	MarkProjectInitialized() error
 	InitializePrompt() (string, error)
-	ListSkills(ctx context.Context) ([]skills.CatalogEntry, error)
-	ReadSkill(ctx context.Context, skillID string) ([]byte, skills.SkillReadResult, error)
 
 	// MCP session config. Servers are sent to the agent at session/new;
 	// the workspace no longer runs or probes them. Only the disabled flag
@@ -184,12 +181,6 @@ type Workspace interface {
 	// editor can explain what will not be sent.
 	MCPSetServerConfigDisabled(ctx context.Context, name string, disabled bool) error
 	MCPTransportSupport() MCPTransportSupport
-
-	// Skills toggles
-	SkillsDisabled(ctx context.Context) ([]string, error)
-	SkillSetDisabled(ctx context.Context, name string, disabled bool) error
-	SkillsEnabled(ctx context.Context) ([]string, error)
-	SkillSetConfigDisabled(ctx context.Context, name string, disabled bool) error
 
 	// Events
 	Subscribe(program *tea.Program)

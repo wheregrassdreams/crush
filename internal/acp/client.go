@@ -95,9 +95,12 @@ type Client struct {
 	permissionWaiters   map[acp.SessionId]map[*permissionWaiter]struct{}
 	permissionCancelled map[acp.SessionId]struct{}
 
-	// Per-session update channels.
-	sessMu     sync.Mutex
-	sessionChs map[acp.SessionId]chan acp.SessionUpdate
+	// Per-session update channels and the updates that arrived before a
+	// subscriber existed. Agents commonly advertise slash commands right
+	// after session/new, before the client has registered its channel.
+	sessMu         sync.Mutex
+	sessionChs     map[acp.SessionId]chan acp.SessionUpdate
+	pendingUpdates map[acp.SessionId][]acp.SessionUpdate
 	// captures holds the replay updates of one session/load in flight. The
 	// agent sends them as notifications, so they must be collected here
 	// instead of racing the live channel.
@@ -118,6 +121,7 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 		cwd:                 ".",
 		log:                 slog.Default(),
 		sessionChs:          make(map[acp.SessionId]chan acp.SessionUpdate),
+		pendingUpdates:      make(map[acp.SessionId][]acp.SessionUpdate),
 		captures:            make(map[acp.SessionId]*replayCapture),
 		terminals:           newTerminalRegistry(),
 		elicitations:        make(map[acp.ElicitationId]struct{}),
@@ -194,6 +198,7 @@ func (c *Client) Close() error {
 		close(ch)
 		delete(c.sessionChs, id)
 	}
+	c.pendingUpdates = make(map[acp.SessionId][]acp.SessionUpdate)
 	c.sessMu.Unlock()
 	c.cancelPermissionRequests("")
 
@@ -320,6 +325,7 @@ func (c *Client) CloseSession(ctx context.Context, req acp.CloseSessionRequest) 
 		close(ch)
 		delete(c.sessionChs, req.SessionId)
 	}
+	delete(c.pendingUpdates, req.SessionId)
 	c.sessMu.Unlock()
 	c.cancelPermissionRequests(req.SessionId)
 	c.clearPermissionCancel(req.SessionId)
@@ -353,6 +359,15 @@ func (c *Client) Subscribe(sessionID acp.SessionId) (<-chan acp.SessionUpdate, e
 	if !ok {
 		return nil, fmt.Errorf("no session %s", sessionID)
 	}
+	// Deliver anything the agent announced before this subscriber
+	// existed, so an early available_commands_update is not lost.
+	for _, update := range c.pendingUpdates[sessionID] {
+		select {
+		case ch <- update:
+		default:
+		}
+	}
+	delete(c.pendingUpdates, sessionID)
 	return ch, nil
 }
 
@@ -377,10 +392,21 @@ func (cc *crushClient) SessionUpdate(_ context.Context, params acp.SessionNotifi
 		return nil
 	}
 	ch, ok := cc.client.sessionChs[params.SessionId]
-	cc.client.sessMu.Unlock()
 	if !ok {
+		// Hold the update until someone subscribes. The agent may be
+		// announcing commands before session/new even returned. The
+		// buffer is bounded like the live channel; an agent that floods
+		// an unknown session cannot grow it without limit.
+		const maxPending = 64
+		pending := cc.client.pendingUpdates[params.SessionId]
+		if len(pending) >= maxPending {
+			pending = pending[len(pending)-maxPending+1:]
+		}
+		cc.client.pendingUpdates[params.SessionId] = append(pending, params.Update)
+		cc.client.sessMu.Unlock()
 		return nil
 	}
+	cc.client.sessMu.Unlock()
 	select {
 	case ch <- params.Update:
 	default:

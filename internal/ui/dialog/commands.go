@@ -68,6 +68,9 @@ type Commands struct {
 	windowWidth int
 
 	customCommands []commands.CustomCommand
+	// agentCommands are the slash commands the connected agent advertises
+	// for the session shown here.
+	agentCommands []workspace.AgentCommand
 }
 
 var _ Dialog = (*Commands)(nil)
@@ -75,6 +78,11 @@ var _ Dialog = (*Commands)(nil)
 // NewCommands creates a new commands dialog. transparent is whether the
 // background color is currently off on screen.
 func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, transparent bool, customCommands []commands.CustomCommand) (*Commands, error) {
+	var agentCommands []workspace.AgentCommand
+	if host, ok := com.Workspace.(workspace.CommandHost); ok {
+		agentCommands = host.Commands(sessionID)
+	}
+
 	c := &Commands{
 		com:            com,
 		selected:       SystemCommands,
@@ -84,6 +92,7 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 		hasQueue:       hasQueue,
 		transparent:    transparent,
 		customCommands: customCommands,
+		agentCommands:  agentCommands,
 	}
 
 	help := help.New()
@@ -337,21 +346,11 @@ func (c *Commands) setCommandItems(commandType CommandType) {
 		}
 	case UserCommands:
 		for _, cmd := range c.customCommands {
-			var action Action
-			if cmd.Skill != nil {
-				action = ActionAttachSkill{ID: cmd.Skill.SkillFilePath, Name: cmd.Skill.Name}
-			} else {
-				action = ActionRunCustomCommand{
-					Content:   cmd.Content,
-					Arguments: cmd.Arguments,
-					Skill:     cmd.Skill,
-				}
+			action := ActionRunCustomCommand{
+				Content:   cmd.Content,
+				Arguments: cmd.Arguments,
 			}
-			item := NewCommandItem(c.com.Styles, "custom_"+cmd.ID, cmd.Name, "", action)
-			if cmd.Skill != nil {
-				item = item.WithDescription(cmd.Skill.Description)
-			}
-			commandItems = append(commandItems, item)
+			commandItems = append(commandItems, NewCommandItem(c.com.Styles, "custom_"+cmd.ID, cmd.Name, "", action))
 		}
 	}
 
@@ -376,6 +375,22 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		commands = append(commands, NewCommandItem(c.com.Styles, "summarize", "Summarize Session", "", ActionSummarize{SessionID: c.sessionID}))
 	}
 
+	// Agent-advertised slash commands. Selecting one only fills the
+	// composer: execution stays with the agent, which may prompt for
+	// input the frontend cannot know about.
+	for _, cmd := range c.agentCommands {
+		if cmd.Name == "" {
+			continue
+		}
+		item := NewCommandItem(c.com.Styles, "agent_"+cmd.Name, "/"+cmd.Name, "", ActionInsertCommand{
+			Text: "/" + cmd.Name + " ",
+		})
+		if cmd.Description != "" {
+			item = item.WithDescription(cmd.Description)
+		}
+		commands = append(commands, item)
+	}
+
 	// The agent owns authentication, so the entry only appears when it
 	// advertised at least one method.
 	if auth, ok := c.com.Workspace.(workspace.AuthHost); ok && len(auth.AuthMethods()) > 0 {
@@ -395,13 +410,6 @@ func (c *Commands) defaultCommands() []*CommandItem {
 	// antipattern.
 	if os.Getenv("EDITOR") != "" {
 		commands = append(commands, NewCommandItem(c.com.Styles, "open_external_editor", "Open External Editor", "ctrl+o", ActionExternalEditor{}))
-	}
-
-	// Toggle skills for this repository when any are configured.
-	if len(cfg.Options.SkillsPaths) > 0 {
-		commands = append(commands, NewCommandItem(c.com.Styles, "toggle_skills", "Toggle Skills", "", ActionOpenDialog{
-			DialogID: SkillsTogglesID,
-		}))
 	}
 
 	if c.hasTodos || c.hasQueue {
@@ -458,6 +466,15 @@ func (c *Commands) defaultCommands() []*CommandItem {
 func (c *Commands) SetCustomCommands(customCommands []commands.CustomCommand) {
 	c.customCommands = customCommands
 	if c.selected == UserCommands {
+		c.setCommandItems(c.selected)
+	}
+}
+
+// SetAgentCommands replaces the agent-advertised commands and refreshes the
+// view when the system commands are currently displayed.
+func (c *Commands) SetAgentCommands(agentCommands []workspace.AgentCommand) {
+	c.agentCommands = agentCommands
+	if c.selected == SystemCommands {
 		c.setCommandItems(c.selected)
 	}
 }

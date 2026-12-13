@@ -51,6 +51,43 @@ func TestClientSubscribe(t *testing.T) {
 	}
 }
 
+// TestClientBuffersUpdateBeforeSubscribe covers the window between the
+// session/new response and the client's first Subscribe: an agent that
+// advertises commands immediately must not lose the update.
+func TestClientBuffersUpdateBeforeSubscribe(t *testing.T) {
+	cli := &Client{
+		sessionChs:     make(map[acp.SessionId]chan acp.SessionUpdate),
+		pendingUpdates: make(map[acp.SessionId][]acp.SessionUpdate),
+	}
+	sid := acp.SessionId("sess-early")
+	update := acp.SessionUpdate{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
+		AvailableCommands: []acp.AvailableCommand{{Name: "review", Description: "Review the current diff"}},
+	}}
+	cc := &crushClient{client: cli}
+	require.NoError(t, cc.SessionUpdate(context.Background(), acp.SessionNotification{
+		SessionId: sid,
+		Update:    update,
+	}))
+	require.Len(t, cli.pendingUpdates[sid], 1, "the early update must be held")
+
+	// The session channel is registered after session/new returns.
+	cli.sessMu.Lock()
+	cli.sessionChs[sid] = make(chan acp.SessionUpdate, 1)
+	cli.sessMu.Unlock()
+
+	subCh, err := cli.Subscribe(sid)
+	require.NoError(t, err)
+	require.Empty(t, cli.pendingUpdates[sid], "the buffer is consumed on subscribe")
+
+	select {
+	case got := <-subCh:
+		require.NotNil(t, got.AvailableCommandsUpdate)
+		require.Len(t, got.AvailableCommandsUpdate.AvailableCommands, 1)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the buffered update")
+	}
+}
+
 func TestClientPermissionAutoAllow(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cli := &Client{log: log, autoAllow: true}

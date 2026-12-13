@@ -36,7 +36,6 @@ import (
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/skills"
 )
 
 // ErrACPUnsupported is returned by operations the external agent cannot
@@ -98,6 +97,7 @@ type ACPWorkspace struct {
 
 	mu            sync.Mutex
 	options       map[string][]acpsdk.SessionConfigOption
+	commands      map[string][]AgentCommand
 	modes         map[string]string
 	loaded        map[string]bool
 	replay        map[string]bool
@@ -156,6 +156,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		cwd:               cwd,
 		bang:              bang.New(dataDir),
 		options:           make(map[string][]acpsdk.SessionConfigOption),
+		commands:          make(map[string][]AgentCommand),
 		modes:             make(map[string]string),
 		loaded:            make(map[string]bool),
 		replay:            make(map[string]bool),
@@ -379,6 +380,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.replay, sessionID)
 	delete(w.busy, sessionID)
 	delete(w.options, sessionID)
+	delete(w.commands, sessionID)
 	delete(w.modes, sessionID)
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
@@ -1256,14 +1258,6 @@ func (w *ACPWorkspace) MarkProjectInitialized() error { return nil }
 // InitializePrompt returns an empty prompt.
 func (w *ACPWorkspace) InitializePrompt() (string, error) { return "", nil }
 
-// ListSkills is empty: the agent advertises its own commands.
-func (w *ACPWorkspace) ListSkills(context.Context) ([]skills.CatalogEntry, error) { return nil, nil }
-
-// ReadSkill reports that no skill exists locally.
-func (w *ACPWorkspace) ReadSkill(context.Context, string) ([]byte, skills.SkillReadResult, error) {
-	return nil, skills.SkillReadResult{}, nil
-}
-
 // --- MCP ---
 
 // MCPSetServerConfigDisabled persists the server's disabled flag. Servers are
@@ -1275,20 +1269,6 @@ func (w *ACPWorkspace) MCPSetServerConfigDisabled(_ context.Context, name string
 	}
 	return w.store.SetMCPServerDisabledConfig(config.ScopeGlobal, name, disabled)
 }
-
-// --- Skills toggles ---
-
-// SkillsDisabled returns nothing.
-func (w *ACPWorkspace) SkillsDisabled(context.Context) ([]string, error) { return nil, nil }
-
-// SkillSetDisabled is a no-op.
-func (w *ACPWorkspace) SkillSetDisabled(context.Context, string, bool) error { return nil }
-
-// SkillsEnabled returns nothing.
-func (w *ACPWorkspace) SkillsEnabled(context.Context) ([]string, error) { return nil, nil }
-
-// SkillSetConfigDisabled is a no-op.
-func (w *ACPWorkspace) SkillSetConfigDisabled(context.Context, string, bool) error { return nil }
 
 // --- Events ---
 
@@ -1363,6 +1343,8 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		w.applyToolCall(sessionID, u.ToolCall, emit)
 	case u.ToolCallUpdate != nil:
 		w.applyToolCallUpdate(sessionID, u.ToolCallUpdate, emit)
+	case u.AvailableCommandsUpdate != nil:
+		w.applyAvailableCommands(sessionID, u.AvailableCommandsUpdate.AvailableCommands, emit)
 	case u.ConfigOptionUpdate != nil:
 		w.applyConfigOptions(sessionID, u.ConfigOptionUpdate.ConfigOptions)
 	case u.CurrentModeUpdate != nil:
@@ -1403,6 +1385,29 @@ func (w *ACPWorkspace) applySessionInfo(sessionID string, update *acpsdk.Session
 	w.mu.Unlock()
 	if emit {
 		w.emit(pubsub.Event[session.Session]{Type: pubsub.UpdatedEvent, Payload: sess})
+	}
+}
+
+// Commands returns the commands the agent advertised for a session, in
+// advertisement order.
+func (w *ACPWorkspace) Commands(sessionID string) []AgentCommand {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]AgentCommand(nil), w.commands[sessionID]...)
+}
+
+// applyAvailableCommands stores one complete command list. The update is a
+// replacement, not a merge: the agent always sends the resulting set.
+func (w *ACPWorkspace) applyAvailableCommands(sessionID string, cmds []acpsdk.AvailableCommand, emit bool) {
+	list := commandsFromACP(cmds)
+	w.mu.Lock()
+	if w.commands == nil {
+		w.commands = make(map[string][]AgentCommand)
+	}
+	w.commands[sessionID] = list
+	w.mu.Unlock()
+	if emit {
+		w.emit(CommandsUpdate{SessionID: sessionID})
 	}
 }
 

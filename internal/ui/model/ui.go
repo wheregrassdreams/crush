@@ -44,7 +44,6 @@ import (
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
@@ -183,13 +182,6 @@ type (
 	// userCommandsLoadedMsg is sent when user commands are loaded.
 	userCommandsLoadedMsg struct {
 		Commands []commands.CustomCommand
-	}
-	// skillsOverridesLoadedMsg carries the repository-scoped skill toggle
-	// sets after a workspace fetch so the sidebar and the toggles dialog
-	// can filter without blocking on workspace calls during render.
-	skillsOverridesLoadedMsg struct {
-		disabled map[string]bool
-		enabled  map[string]bool
 	}
 	// sendMessageMsg is sent to send a message.
 	sendMessageMsg struct {
@@ -350,15 +342,6 @@ type UI struct {
 
 	// Chat components
 	chat *Chat
-
-	// skills
-	skillStates []*skills.SkillState
-	// skillsDisabledOverrides mirrors the repository-scoped disabled set
-	// so the sidebar can filter without blocking on workspace calls.
-	skillsDisabledOverrides map[string]bool
-	// skillsEnabledOverrides mirrors the repository-scoped enabled set
-	// (config-disabled skills re-enabled for this repository).
-	skillsEnabledOverrides map[string]bool
 
 	// sidebarLogo keeps a cached version of the sidebar sidebarLogo.
 	sidebarLogo string
@@ -567,7 +550,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		notifyWindowFocused: true,
 		initialSessionID:    initialSessionID,
 		continueLastSession: continueLast,
-		skillStates:         skills.GetLatestStates(),
 		promptStore:         newPromptStore(com.Config()),
 	}
 
@@ -782,12 +764,6 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 		if err != nil {
 			slog.Error("Failed to load custom commands", "error", err)
 		}
-		// Append user-invocable skills as commands.
-		skillEntries, err := m.com.Workspace.ListSkills(context.Background())
-		if err != nil {
-			slog.Error("Failed to load skill commands", "error", err)
-		}
-		customCommands = append(customCommands, commands.FromSkillCatalog(skillEntries)...)
 		return userCommandsLoadedMsg{Commands: customCommands}
 	}
 }
@@ -957,14 +933,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			commands.SetCustomCommands(m.customCommands)
 		}
 
-	case skillsOverridesLoadedMsg:
-		m.skillsDisabledOverrides = msg.disabled
-		m.skillsEnabledOverrides = msg.enabled
-		if dia := m.dialog.Dialog(dialog.SkillsTogglesID); dia != nil {
-			if toggles, ok := dia.(*dialog.SkillToggles); ok {
-				toggles.SetItems(m.skillsTogglesList())
-			}
-		}
 	case mcpConfigItemsMsg:
 		if dia := m.dialog.Dialog(dialog.MCPConfigID); dia != nil {
 			if editor, ok := dia.(*dialog.MCPConfig); ok {
@@ -1059,8 +1027,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.renderPills()
 	case workspace.FileChangesUpdate:
 		cmds = append(cmds, m.handleFileChanges(msg))
-	case pubsub.Event[skills.Event]:
-		m.skillStates = msg.Payload.States
+	case workspace.CommandsUpdate:
+		m.refreshAgentCommands(msg.SessionID)
 	case pubsub.Event[agenttools.ToolProgress]:
 		if m.session == nil {
 			break
@@ -2461,11 +2429,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, m.applyMCPConfigDelete(msg))
 	case dialog.ActionMCPConfigSave:
 		cmds = append(cmds, m.applyMCPConfigSave(msg))
-	case dialog.ActionToggleSkill:
-		// Sequence apply then refresh: the refresh must read the
-		// overrides after the toggle commits, or the dialog shows stale
-		// state.
-		cmds = append(cmds, tea.Sequence(m.applySkillToggle(msg), m.refreshSkillOverrides()))
 	case dialog.ActionInitializeProject:
 		if m.isAgentBusy() {
 			cmds = append(cmds, util.ReportWarn("Agent is busy, please wait before summarizing session..."))
@@ -2515,6 +2478,17 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			},
 		))
 
+	case dialog.ActionInsertCommand:
+		// A command the agent advertises is inserted into the composer,
+		// never sent: the agent owns execution and may want input hints
+		// the frontend cannot produce.
+		m.dialog.CloseDialog(dialog.CommandsID)
+		prevHeight := m.textarea.Height()
+		m.textarea.SetValue(msg.Text)
+		m.textarea.MoveToEnd()
+		m.syncBangModeFromTextarea()
+		m.focus = uiFocusEditor
+		cmds = append(cmds, m.textarea.Focus(), m.handleTextareaHeightChange(prevHeight))
 	case dialog.ActionRunCustomCommand:
 		if len(msg.Arguments) > 0 && msg.Args == nil {
 			m.dialog.CloseFrontDialog()
@@ -2532,15 +2506,8 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if msg.Args != nil {
 			content = commands.SubstituteArgs(content, msg.Args)
 		}
-		// If this is a skill command, format it using the skill's FormatInvocation method
-		if msg.Skill != nil {
-			content = msg.Skill.FormatInvocation()
-		}
 		cmds = append(cmds, m.sendMessage(content))
 		m.dialog.CloseFrontDialog()
-	case dialog.ActionAttachSkill:
-		m.dialog.CloseFrontDialog()
-		cmds = append(cmds, m.attachSkill(msg.ID, msg.Name))
 	default:
 		cmds = append(cmds, util.CmdHandler(msg))
 	}
@@ -4763,30 +4730,6 @@ func (m *UI) refreshStyles() {
 	}
 }
 
-// attachSkill reads a skill's content by ID and returns it as a markdown
-// attachment to be added to the attachment toolbar. The user can then
-// compose a message and send it with the skill attached.
-// The name parameter is used as a fallback when the server does not
-// return one.
-func (m *UI) attachSkill(skillID, name string) tea.Cmd {
-	return func() tea.Msg {
-		content, result, err := m.com.Workspace.ReadSkill(context.Background(), skillID)
-		if err != nil {
-			return util.NewErrorMsg(err)
-		}
-		fileName := result.Name
-		if fileName == "" {
-			fileName = name
-		}
-		return message.Attachment{
-			FilePath: fileName,
-			FileName: fileName,
-			MimeType: "text/markdown",
-			Content:  content,
-		}
-	}
-}
-
 // openThemeNewDialog opens the new theme naming dialog. The new theme
 // inherits its palette from the currently active theme.
 func (m *UI) openThemeNewDialog() {
@@ -5120,10 +5063,6 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openMCPConfigDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-	case dialog.SkillsTogglesID:
-		if cmd := m.openSkillsTogglesDialog(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 	case dialog.FilePickerID:
 		if cmd := m.openFilesDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -5202,6 +5141,28 @@ func modelConfigOption(options []workspace.ConfigOption) (workspace.ConfigOption
 		return *fallback, true
 	}
 	return workspace.ConfigOption{}, false
+}
+
+// refreshAgentCommands mirrors a changed agent command list into an open
+// command palette. The palette reads the capability itself when it opens, so
+// this only matters for a palette that is already on screen.
+func (m *UI) refreshAgentCommands(sessionID string) {
+	if m.session == nil || sessionID != m.session.ID {
+		return
+	}
+	dia := m.dialog.Dialog(dialog.CommandsID)
+	if dia == nil {
+		return
+	}
+	palette, ok := dia.(*dialog.Commands)
+	if !ok {
+		return
+	}
+	host, ok := m.com.Workspace.(workspace.CommandHost)
+	if !ok {
+		return
+	}
+	palette.SetAgentCommands(host.Commands(sessionID))
 }
 
 // openCommandsDialog opens the commands dialog.
@@ -5870,18 +5831,17 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	// Subagents take the leading column when any exist, since a running
 	// subagent is the one thing here that changes while you watch.
 	subAgents := m.subAgentStatuses()
-	// Files and skills are the only local panels left: MCP servers belong
-	// to the agent, so there is no client-side state to show.
-	columns := 2
+	// Files is the only local panel left: MCP servers and skills belong to
+	// the agent, so there is no client-side state to show.
+	columns := 1
 	if len(subAgents) > 0 {
 		columns++
 	}
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
 	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
 
-	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", skillsSection)
+	sections := filesSection
 	if len(subAgents) > 0 {
 		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
 	}

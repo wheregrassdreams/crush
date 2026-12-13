@@ -23,8 +23,7 @@ func (m *UI) selectedLargeModel() *workspace.AgentModel {
 }
 
 // landingView renders the landing page view showing the current working
-// directory, model information, and files/skills status in a two-column
-// layout.
+// directory, model information and modified files.
 func (m *UI) landingView() string {
 	t := m.com.Styles
 	width := m.layout.main.Dx()
@@ -38,7 +37,7 @@ func (m *UI) landingView() string {
 	infoSection := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
 	// An external ACP agent owns code intelligence, MCP servers and skills,
-	// so those columns would only ever read "None".
+	// so a resource column would only ever read "None".
 	if workspace.IsACPFrontend(m.com.Workspace) {
 		return lipgloss.NewStyle().
 			Width(width).
@@ -53,17 +52,12 @@ func (m *UI) landingView() string {
 		layout.Fill(1),
 	).Split(m.layout.main).Assign(new(image.Rectangle), &remainingHeightArea)
 
-	// Only the local runtime renders this page; MCP servers and channels
+	// Only the local runtime renders this page; MCP servers and skills
 	// belong to the agent in ACP mode and have no client-side status.
-	const columns = 2
-	resourceSectionWidth := min(30, (width-(columns-1))/columns)
+	resourceSectionWidth := min(30, width)
 	sectionHeight := max(1, remainingHeightArea.Dy())
 
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), resourceSectionWidth, sectionHeight, false)
-	skillsSection := m.skillsInfo(resourceSectionWidth, sectionHeight, false)
-	sections := []string{filesSection, " ", skillsSection}
-
-	content := lipgloss.JoinHorizontal(lipgloss.Left, sections...)
+	content := m.filesInfo(m.com.Workspace.WorkingDir(), resourceSectionWidth, sectionHeight, false)
 
 	return lipgloss.NewStyle().
 		Width(width).
