@@ -210,9 +210,30 @@ func TestRunStateFiltersShellOwnedVars(t *testing.T) {
 	}
 	require.True(t, names["BANG_KEPT"])
 	require.True(t, names["PATH"], "PATH should persist")
-	for _, banned := range []string{"PWD", "SHLVL", "_", stateEnvKey} {
+	require.True(t, names["PWD"], "PWD is kept when it names the persisted directory")
+	for _, banned := range []string{"SHLVL", "_", stateEnvKey} {
 		require.False(t, names[banned], "%s must not be persisted", banned)
 	}
+}
+
+// A logical working directory survives the next command: the shell sees the
+// path the user typed, not the symlink target.
+func TestRunCwdPersistsLogicalPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	link := filepath.Join(root, "link")
+	require.NoError(t, os.Mkdir(real, 0o755))
+	require.NoError(t, os.Symlink(real, link))
+
+	r := newTestRunner(t)
+	_, err := r.Run(t.Context(), "s1", "cd "+shQuote(link), nil)
+	require.NoError(t, err)
+
+	res, err := r.Run(t.Context(), "s1", "pwd", nil)
+	require.NoError(t, err)
+	require.Equal(t, link+"\n", res.Output)
 }
 
 func TestRunOutputCap(t *testing.T) {

@@ -7,6 +7,17 @@ against a real model without depending on any vendor CLI's configuration.
 A prompt is a plain chat turn: the agent streams the model's answer and never
 asks for permission. A model call is not a tool call.
 
+Every reply is prefixed with `[sysprompt=...]`, the first 24 characters of the
+`systemPrompt` the client sent on `session/new` (whitespace collapsed), or
+`none` when it sent none. That is the echo probe the context-file tests assert
+on: a workspace with an `AGENTS.md` produces
+`[sysprompt=# Project-Specific Conte]`.
+
+The agent advertises `sessionCapabilities.systemPrompt`. Set
+`ACP_MOCK_NO_SYSTEM_PROMPT=1` to make it look like an agent that does not, so
+the client-side capability gate can be tested: the client must then send no
+system prompt at all.
+
 Prefix a prompt with `tool:` to exercise the tool path: the agent emits one
 `tool_call` (`demo_write`, a fake file write), asks the client for permission,
 and only calls the gateway when the client allows it. That is exactly what the

@@ -13,12 +13,14 @@
 //
 // Working directory and exported environment persist across calls within
 // a session, because users expect `!cd /tmp` to stick like it does in a
-// terminal. State lives in a small file per session under the
-// application data directory, written by the shell itself after the
-// command finishes. Only exported variables are captured; shell
-// functions, aliases and non-exported variables are not. A command that
-// ends the shell (`exit`, `exec`) skips the state write, so that call's
-// cwd/env changes are not remembered.
+// terminal. The directory is kept as the shell saw it, so `pwd` prints
+// /tmp even where /tmp is a symlink to /private/tmp. State lives in a
+// small file per session under the application data directory, written
+// by the shell itself after the command finishes. Only exported
+// variables are captured; shell functions, aliases and non-exported
+// variables are not. A command that ends the shell (`exit`, `exec`)
+// skips the state write, so that call's cwd/env changes are not
+// remembered.
 //
 // State is never sourced or evaluated. Values are parsed byte for byte
 // and handed to the next process as environment entries, so a value that
@@ -281,12 +283,13 @@ func validEnvName(name string) bool {
 
 // filteredEnvName reports whether a variable is excluded from persisted
 // state: either owned by the runner, volatile, or able to alter how the
-// next shell starts.
+// next shell starts. PWD is handled separately by readState, which keeps it
+// only when it names the persisted working directory.
 func filteredEnvName(name string) bool {
 	switch name {
 	case stateEnvKey,
 		// Owned by the shell and re-derived on every start.
-		"PWD", "SHLVL", "_",
+		"SHLVL", "_",
 		// Read-only or process-specific.
 		"BASHOPTS", "SHELLOPTS", "UID", "EUID", "PPID", "GROUPS",
 		"BASH_ARGC", "BASH_ARGV", "BASH_VERSINFO", "FUNCNAME",

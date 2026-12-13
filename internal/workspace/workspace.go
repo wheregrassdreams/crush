@@ -35,7 +35,8 @@ var (
 )
 
 // ShellCommandResponse is the result of a shell command run by a workspace.
-// A workspace that cannot run shell commands returns [ErrACPUnsupported].
+// The command is always local to the frontend: it never becomes an agent
+// turn. A workspace with no shell of its own returns [ErrACPUnsupported].
 type ShellCommandResponse struct {
 	Output   string `json:"output"`
 	ExitCode int    `json:"exit_code"`
@@ -87,7 +88,7 @@ type Workspace interface {
 	// Agent
 	AgentRun(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error
 	AgentRunChannel(ctx context.Context, channel, sessionID, prompt string, attachments ...message.Attachment) error
-	AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (ShellCommandResponse, error)
+	AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string)) (ShellCommandResponse, error)
 	AgentCancel(sessionID string)
 	AgentIsBusy() bool
 	AgentIsSessionBusy(sessionID string) bool

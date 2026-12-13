@@ -39,7 +39,10 @@ func WithAutoAllowPermissions() ClientOption {
 	return func(c *Client) { c.autoAllow = true }
 }
 
-// WithSystemPrompt sets an append-only system prompt for new sessions.
+// WithSystemPrompt sets an append-only system prompt for new sessions. It is
+// sent only when the agent advertises sessionCapabilities.systemPrompt during
+// initialize; otherwise the option is dropped with one warning, because
+// sending it unadvertised violates the protocol.
 func WithSystemPrompt(text string) ClientOption {
 	return func(c *Client) { c.systemPrompt = text }
 }
@@ -81,6 +84,8 @@ type Client struct {
 	mu        sync.Mutex
 
 	systemPrompt        string
+	systemPromptOK      bool
+	promptWarnOnce      sync.Once
 	elicitationHandler  ElicitationHandler
 	permissionHandler   PermissionHandler
 	terminals           *terminalRegistry
@@ -210,6 +215,9 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 	if resp.AgentInfo != nil {
 		agentName = resp.AgentInfo.Name
 	}
+	// The spec forbids sending a system prompt unless the agent advertises
+	// support for it, so remember what it said.
+	c.systemPromptOK = resp.AgentCapabilities.SessionCapabilities.SystemPrompt != nil
 	c.log.Info("ACP client: initialized", "version", resp.ProtocolVersion, "agent", agentName)
 	return resp, nil
 }
@@ -218,9 +226,15 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 func (c *Client) NewSession(ctx context.Context, req acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	c.clearPermissionCancel("")
 	if req.SystemPrompt == nil && c.systemPrompt != "" {
-		req.SystemPrompt = &acp.SystemPrompt{
-			Mode:    acp.SystemPromptModeAppend,
-			Content: []acp.ContentBlock{acp.TextBlock(c.systemPrompt)},
+		if c.systemPromptOK {
+			req.SystemPrompt = &acp.SystemPrompt{
+				Mode:    acp.SystemPromptModeAppend,
+				Content: []acp.ContentBlock{acp.TextBlock(c.systemPrompt)},
+			}
+		} else {
+			c.promptWarnOnce.Do(func() {
+				c.log.Warn("ACP agent does not accept systemPrompt; the client system prompt is not sent")
+			})
 		}
 	}
 	resp, err := c.conn.NewSession(ctx, req)

@@ -76,7 +76,19 @@ func readState(path string) (state, bool) {
 	total := 0
 	for _, line := range strings.Split(blob, "\n") {
 		name, value, ok := parseExportLine(line)
-		if !ok || filteredEnvName(name) {
+		if !ok {
+			continue
+		}
+		if name == "PWD" {
+			// Keep the logical working directory: bash re-derives PWD
+			// from getcwd when it is absent, which resolves symlinks, so
+			// `cd /tmp` followed by `pwd` would print /private/tmp on
+			// macOS. Only a PWD naming the persisted directory is kept;
+			// bash ignores it if it does not match the real cwd.
+			if value != st.dir {
+				continue
+			}
+		} else if filteredEnvName(name) {
 			continue
 		}
 		entry := name + "=" + value

@@ -76,11 +76,13 @@ type File struct {
 // the system-prompt block plus the paths of every file it contains.
 //
 // cwd is searched for the default context paths, including directories
-// like .cursor/rules/ which are walked in lexical order. Each globalDirs
-// entry may be a directory, searched non-recursively for the same file
-// names, or an explicit file path. Paths are expanded for a leading ~
-// and, when they start with $, for environment variables; relative paths
-// are resolved against cwd.
+// like .cursor/rules/ which are walked in lexical order. extraPaths are
+// searched the same way and appended after the defaults; callers pass user
+// options.context_paths there, and duplicates of the defaults they usually
+// carry are dropped. Each globalDirs entry may be a directory, searched
+// non-recursively for the same file names, or an explicit file path. Paths
+// are expanded for a leading ~ and, when they start with $, for environment
+// variables; relative paths are resolved against cwd.
 //
 // Files are deduplicated case-insensitively by cleaned path, keep their
 // discovery order, and are skipped when unreadable. Content is capped at
@@ -90,11 +92,14 @@ type File struct {
 //
 // Block is empty when no files are found. Load never fails: a broken or
 // missing file simply does not contribute.
-func Load(cwd string, globalDirs []string) (Block string, Files []string) {
+func Load(cwd string, globalDirs []string, extraPaths ...string) (Block string, Files []string) {
 	cwd = absPath(cwdOrDot(cwd))
 
 	seen := make(map[string]bool)
-	project := discoverProject(cwd, seen)
+	project := discoverPaths(cwd, defaultContextPaths, seen)
+	if len(extraPaths) > 0 {
+		project = append(project, discoverPaths(cwd, extraPaths, seen)...)
+	}
 	global := discoverGlobal(globalDirs, cwd, seen)
 
 	entries := make([]entry, 0, len(project)+len(global))
@@ -166,12 +171,12 @@ type promptData struct {
 	GlobalOmitted      int
 }
 
-// discoverProject resolves the default context paths against cwd.
-// Directories are walked in lexical order; every regular file is
-// included, matching the old prompt builder.
-func discoverProject(cwd string, seen map[string]bool) []string {
+// discoverPaths resolves paths against cwd, in order. Directories are
+// walked in lexical order; every regular file is included, matching the
+// old prompt builder.
+func discoverPaths(cwd string, paths []string, seen map[string]bool) []string {
 	var out []string
-	for _, rel := range defaultContextPaths {
+	for _, rel := range paths {
 		full := resolve(cwd, rel)
 		info, err := os.Stat(full)
 		if err != nil {

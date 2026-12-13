@@ -963,7 +963,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// If a bang command was issued before the session finished
 		// loading, start it now that the chat list is stable.
 		if m.pendingBangCommand != "" {
-			cmds = append(cmds, m.runShellCommandInternal(m.pendingBangCommand, true))
+			cmds = append(cmds, m.runShellCommand(m.pendingBangCommand))
 			m.pendingBangCommand = ""
 		}
 		if hasInProgressTodo(m.session.Todos) {
@@ -5155,16 +5155,10 @@ func (m *UI) handleChannelMessage(ev mcp.Event) tea.Cmd {
 	return runCmd
 }
 
-// runShellCommand executes a shell command server-side without triggering
-// the LLM. The result is displayed as a tool-style item in the chat.
+// runShellCommand executes a shell command locally, without triggering the
+// LLM. The result is displayed as a tool-style item in the chat, and for the
+// ACP workspace it never reaches the agent.
 func (m *UI) runShellCommand(command string) tea.Cmd {
-	return m.runShellCommandInternal(command, false)
-}
-
-// runShellCommandInternal is the shared implementation for bang-mode shell
-// execution. isFirstMessage indicates the command is the first user message
-// in a newly created session, which triggers title generation.
-func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cmd {
 	var cmds []tea.Cmd
 	if !m.hasSession() {
 		newSession, err := m.createSession()
@@ -5228,7 +5222,7 @@ func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cm
 	m.turnOutcome = ""
 
 	cmds = append(cmds, func() tea.Msg {
-		resp, err := m.com.Workspace.AgentRunShellCommand(ctx, sessionID, command, contentWidth, onProgress, isFirstMessage)
+		resp, err := m.com.Workspace.AgentRunShellCommand(ctx, sessionID, command, contentWidth, onProgress)
 		close(streamCh)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return util.InfoMsg{

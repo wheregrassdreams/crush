@@ -251,6 +251,12 @@ func TestReadStateRejectsPartialWrites(t *testing.T) {
 
 	st, ok = readState(write("cwd\x00/tmp\x00env\x00declare -x PWD=\"/tmp\"\ndeclare -x KEPT=\"1\"\n\x00end\x00"))
 	require.True(t, ok)
-	require.Equal(t, []string{"KEPT=1"}, st.env)
+	require.Equal(t, []string{"KEPT=1", "PWD=/tmp"}, st.env)
 	require.Equal(t, "/tmp", st.dir)
+
+	// A PWD that does not name the persisted directory is dropped rather
+	// than handed to the next shell as a label for the wrong place.
+	st, ok = readState(write("cwd\x00/tmp\x00env\x00declare -x PWD=\"/elsewhere\"\ndeclare -x KEPT=\"1\"\n\x00end\x00"))
+	require.True(t, ok)
+	require.Equal(t, []string{"KEPT=1"}, st.env)
 }

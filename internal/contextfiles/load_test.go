@@ -324,3 +324,31 @@ func fileContents(t *testing.T, block string) []string {
 		rest = rest[end+len("\n</file>"):]
 	}
 }
+
+// User options.context_paths are searched like project files and merged
+// after the defaults.
+func TestLoadExtraContextPaths(t *testing.T) {
+	t.Parallel()
+
+	cwd := t.TempDir()
+	agents := write(t, filepath.Join(cwd, "AGENTS.md"), "project rules\n")
+	extra := write(t, filepath.Join(cwd, "docs", "style.md"), "style rules\n")
+
+	block, files := Load(cwd, nil, "docs/style.md")
+	require.Equal(t, []string{agents, extra}, files)
+	require.Contains(t, block, "style rules")
+	require.Len(t, fileContents(t, block), 2)
+}
+
+// options.context_paths carries the defaults too, because config prepends
+// them; passing them back must not duplicate anything.
+func TestLoadExtraContextPathsDeduplicatesDefaults(t *testing.T) {
+	t.Parallel()
+
+	cwd := t.TempDir()
+	agents := write(t, filepath.Join(cwd, "AGENTS.md"), "project rules\n")
+
+	block, files := Load(cwd, nil, "AGENTS.md", "CRUSH.md")
+	require.Equal(t, []string{agents}, files)
+	require.Len(t, fileContents(t, block), 1)
+}

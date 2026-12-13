@@ -60,11 +60,12 @@ type agent struct {
 
 // session tracks the model the client picked for one conversation.
 type session struct {
-	model     string
-	mode      string
-	cwd       string
-	title     string
-	updatedAt time.Time
+	model        string
+	mode         string
+	cwd          string
+	title        string
+	systemPrompt string
+	updatedAt    time.Time
 	// transcript is what session/load replays.
 	transcript []entry
 }
@@ -79,14 +80,20 @@ func main() {
 }
 
 func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp.InitializeResponse, error) {
+	caps := acp.SessionCapabilities{
+		List: &acp.SessionListCapabilities{},
+	}
+	// ACP_MOCK_NO_SYSTEM_PROMPT makes the agent look like one that does
+	// not advertise systemPrompt, so the client-side gate can be tested.
+	if os.Getenv("ACP_MOCK_NO_SYSTEM_PROMPT") == "" {
+		caps.SystemPrompt = &acp.SessionSystemPromptCapabilities{}
+	}
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       &acp.Implementation{Name: "mockagent", Version: "0.1.0"},
 		AgentCapabilities: acp.AgentCapabilities{
-			LoadSession: true,
-			SessionCapabilities: acp.SessionCapabilities{
-				List: &acp.SessionListCapabilities{},
-			},
+			LoadSession:         true,
+			SessionCapabilities: caps,
 		},
 	}, nil
 }
@@ -103,7 +110,14 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 	id := fmt.Sprintf("mock-%d", time.Now().UnixNano())
 	a.mu.Lock()
 	title := ""
-	a.sessions[id] = &session{model: modelName, mode: "code", cwd: params.Cwd, title: title, updatedAt: time.Now()}
+	a.sessions[id] = &session{
+		model:        modelName,
+		mode:         "code",
+		cwd:          params.Cwd,
+		title:        title,
+		systemPrompt: systemPromptText(params.SystemPrompt),
+		updatedAt:    time.Now(),
+	}
 	a.mu.Unlock()
 	return acp.NewSessionResponse{
 		SessionId:     acp.SessionId(id),
@@ -255,8 +269,9 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	a.mu.Lock()
 	sess := a.sessions[string(sid)]
 	model, mode := modelName, "code"
+	systemPrompt := ""
 	if sess != nil {
-		model, mode = sess.model, sess.mode
+		model, mode, systemPrompt = sess.model, sess.mode, sess.systemPrompt
 	}
 	a.mu.Unlock()
 
@@ -279,6 +294,10 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 			answer = "[model=" + model + "] [mode=" + mode + "] " + reply
 		}
 	}
+	// Echo the system prompt so a test can assert that session/new carried
+	// it. A gateway failure still gets the probe, so the assertion does not
+	// depend on the model being reachable.
+	answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
 
 	// Keep the transcript that session/load replays.
 	a.mu.Lock()
@@ -398,6 +417,37 @@ func chat(ctx context.Context, model, prompt string) (string, error) {
 		return "", fmt.Errorf("no content (error: %v)", out.Error)
 	}
 	return text, nil
+}
+
+// systemPromptText concatenates the text blocks of a client-provided system
+// prompt. The field is optional and this agent accepts only text blocks, so
+// anything else is ignored.
+func systemPromptText(prompt *acp.SystemPrompt) string {
+	if prompt == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, block := range prompt.Content {
+		if block.Text != nil {
+			sb.WriteString(block.Text.Text)
+		}
+	}
+	return sb.String()
+}
+
+// systemPromptProbe returns the leading 24 runes of the system prompt on one
+// line, or "none" when session/new carried none. Tests assert on it to prove
+// that context files reached the agent, or that they were gated.
+func systemPromptProbe(prompt string) string {
+	joined := strings.Join(strings.Fields(prompt), " ")
+	if joined == "" {
+		return "none"
+	}
+	runes := []rune(joined)
+	if len(runes) > 24 {
+		runes = runes[:24]
+	}
+	return string(runes)
 }
 
 // truncate shortens a title to n runes.

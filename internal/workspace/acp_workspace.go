@@ -28,8 +28,10 @@ import (
 
 	"github.com/charmbracelet/crush/internal/acp"
 	mcptools "github.com/charmbracelet/crush/internal/agent/tools/mcp"
+	"github.com/charmbracelet/crush/internal/bang"
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/contextfiles"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -50,6 +52,10 @@ type Capabilities struct {
 	LoadSession   bool
 	ListSessions  bool
 	DeleteSession bool
+	// SystemPrompt reports whether the agent accepts a client-provided
+	// system prompt on session/new. Sending one without this is a protocol
+	// violation, so context files are dropped when it is false.
+	SystemPrompt bool
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
@@ -71,6 +77,15 @@ type ACPWorkspace struct {
 	// caps holds what the agent advertised. It is written once during the
 	// handshake, before the workspace is shared, and read-only afterwards.
 	caps Capabilities
+
+	// bang runs the local `!` shell. It lives in the frontend: a bang
+	// command never reaches the agent, sends no session/prompt and asks no
+	// permission.
+	bang *bang.Runner
+
+	// promptWarnOnce keeps the "agent cannot take a system prompt" warning
+	// to one line per workspace instead of one per session.
+	promptWarnOnce sync.Once
 
 	// agentName is the display name the agent reported during initialize.
 	agentName string
@@ -121,10 +136,18 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		cfg = store.Config()
 		cwd = store.WorkingDir()
 	}
+	// The `!` shell keeps per-session cwd/env state under the data
+	// directory. bang.New falls back to the user cache directory, then the
+	// system temp directory, when it is empty.
+	dataDir := ""
+	if cfg != nil && cfg.Options != nil {
+		dataDir = cfg.Options.DataDirectory
+	}
 	w := &ACPWorkspace{
 		store:             store,
 		cfg:               cfg,
 		cwd:               cwd,
+		bang:              bang.New(dataDir),
 		options:           make(map[string][]acpsdk.SessionConfigOption),
 		modes:             make(map[string]string),
 		loaded:            make(map[string]bool),
@@ -184,6 +207,9 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		LoadSession:   resp.AgentCapabilities.LoadSession,
 		ListSessions:  resp.AgentCapabilities.SessionCapabilities.List != nil,
 		DeleteSession: resp.AgentCapabilities.SessionCapabilities.Delete != nil,
+		// A non-nil pointer is the agent's "I accept systemPrompt" signal;
+		// 'append' mode always comes with it.
+		SystemPrompt: resp.AgentCapabilities.SessionCapabilities.SystemPrompt != nil,
 	}
 	w.agentName = ""
 	if resp.AgentInfo != nil {
@@ -217,12 +243,27 @@ func (w *ACPWorkspace) nextID(prefix string) string {
 
 // --- Sessions ---
 
-// CreateSession asks the agent for a new session.
+// CreateSession asks the agent for a new session, handing it the project and
+// user context files as an append-only system prompt when the agent accepts
+// one.
 func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session.Session, error) {
-	resp, err := w.client.NewSession(ctx, acpsdk.NewSessionRequest{
+	req := acpsdk.NewSessionRequest{
 		Cwd:        w.cwd,
 		McpServers: []acpsdk.McpServer{},
-	})
+	}
+	// Context files are re-read on every session creation so edits to
+	// AGENTS.md and friends are picked up without a restart.
+	if prompt := w.systemPromptBlock(); prompt != "" {
+		if w.caps.SystemPrompt {
+			req.SystemPrompt = &acpsdk.SystemPrompt{
+				Mode:    acpsdk.SystemPromptModeAppend,
+				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
+			}
+		} else {
+			w.warnSystemPromptUnsupported()
+		}
+	}
+	resp, err := w.client.NewSession(ctx, req)
 	if err != nil {
 		return session.Session{}, err
 	}
@@ -489,9 +530,71 @@ func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
 	return message.Message{ID: id, SessionID: sessionID, Role: message.Assistant}
 }
 
-// AgentRunShellCommand is not available: the shell belongs to the TUI.
-func (w *ACPWorkspace) AgentRunShellCommand(_ context.Context, _, _ string, _ int, _ func(string), _ bool) (ShellCommandResponse, error) {
-	return ShellCommandResponse{}, ErrACPUnsupported
+// AgentRunShellCommand runs a `!` command in the local shell. It never
+// reaches the agent: no session/prompt is sent, no permission is asked and
+// the agent's turn is never cancelled. termWidth is unused because the local
+// runner has no PTY; it stays in the interface for the other implementation.
+func (w *ACPWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, _ int, onProgress func(string)) (ShellCommandResponse, error) {
+	res, err := w.bang.Run(ctx, sessionID, command, onProgress)
+	// A cancelled command still produced partial output worth keeping. 130
+	// is the conventional SIGINT status the transcript should show.
+	exitCode := res.ExitCode
+	if errors.Is(err, context.Canceled) {
+		exitCode = 130
+	}
+	w.appendLocalShell(sessionID, command, res.Output, exitCode)
+	return ShellCommandResponse{Output: res.Output, ExitCode: exitCode}, err
+}
+
+// appendLocalShell records a `!` command in the session's local transcript.
+// The output is display-only: the agent owns its context, so nothing here is
+// ever sent to it. The UI skips the stored copy of a command it ran live, so
+// the item is not rendered twice.
+func (w *ACPWorkspace) appendLocalShell(sessionID, command, output string, exitCode int) {
+	if sessionID == "" {
+		return
+	}
+	msg := message.Message{
+		ID:        w.nextID("msg"),
+		Role:      message.User,
+		SessionID: sessionID,
+		Parts: []message.ContentPart{message.ShellCommand{
+			Command:  command,
+			Output:   output,
+			ExitCode: exitCode,
+		}},
+		CreatedAt: time.Now().Unix(),
+	}
+	w.mu.Lock()
+	w.messages[sessionID] = append(w.messages[sessionID], msg)
+	w.mu.Unlock()
+	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: msg})
+}
+
+// systemPromptBlock renders the project and user context files for the
+// workspace directory. Extra context_paths from options.context_paths are
+// merged in as project files; the loader deduplicates the defaults they are
+// prepended with.
+func (w *ACPWorkspace) systemPromptBlock() string {
+	if w.cwd == "" {
+		return ""
+	}
+	var globalDirs, extra []string
+	if cfg := w.Config(); cfg != nil && cfg.Options != nil {
+		globalDirs = cfg.Options.GlobalContextPaths
+		extra = cfg.Options.ContextPaths
+	}
+	block, _ := contextfiles.Load(w.cwd, globalDirs, extra...)
+	return block
+}
+
+// warnSystemPromptUnsupported reports, once, that context files are being
+// dropped because the agent did not advertise systemPrompt support.
+func (w *ACPWorkspace) warnSystemPromptUnsupported() {
+	w.promptWarnOnce.Do(func() {
+		slog.Warn("ACP agent does not accept systemPrompt; context files are not sent",
+			"agent", w.agentName)
+	})
 }
 
 // AgentCancel asks the agent to stop the current turn.

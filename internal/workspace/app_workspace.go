@@ -123,7 +123,7 @@ func (w *AppWorkspace) AgentRunChannel(ctx context.Context, channel, sessionID, 
 	return err
 }
 
-func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (ShellCommandResponse, error) {
+func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string)) (ShellCommandResponse, error) {
 	var persist shell.PersistFunc
 	if sessionID != "" {
 		persist = func(cmd, output string, exitCode int) error {
@@ -156,12 +156,6 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 		if persistErr := persist(command, result.Output, result.ExitCode); persistErr != nil {
 			slog.Error("Failed to persist shell command output", "error", persistErr, "command", command)
 		}
-	}
-
-	// Generate a title from the shell command if it was the first message.
-	if isFirstMessage && w.app.Agent() != nil {
-		titleCtx := context.WithoutCancel(ctx)
-		w.app.Agent().GenerateTitle(titleCtx, sessionID, "$ "+command)
 	}
 
 	return ShellCommandResponse{
