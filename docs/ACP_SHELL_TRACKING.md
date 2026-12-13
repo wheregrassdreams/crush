@@ -16,7 +16,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
 | V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
 | V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot | **done** (`3c84626`) | UI no longer depends on `agent`/`app` |
-| V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
+| V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **done** (`14e786d`) | −39.3k non-test / −36.7k test .go LOC; fantasy gone |
 | V7a | session UI + history | switcher/titles, local prompt history, derived modified files | **done** (`3bcbbdb`) | `internal/db`/`history`/`filetracker` still present for V7b |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
 | F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **done** (`1ba60fb`) | prerequisite for V7a |
@@ -407,6 +407,33 @@ Wiring left for V6a: `ACPWorkspace` gains a `bang.Runner` and implements
 `SystemPrompt` (append) on `session/new`, gated on the agent capability; pass
 user `options.context_paths` and global context paths; mock agent grows a
 `sysprompt:` echo probe.
+
+### V6b — runtime deletion (`195cd00`..`14e786d`)
+
+Ten commits, each build/vet/test green:
+
+| Commit | Change |
+|---|---|
+| `195cd00` | Hyper provider descriptor moved into `config`; `provider.json` follows |
+| `98f3675` | ACP server track, `crush acp`, `test/acp/` deleted; `acp connect` keeps `CRUSH_ACP_LOG` (tag `acp-server-final`) |
+| `1b3c99c` | `internal/app`, `internal/appworkspace`, `internal/update`, `crush run|session|stats`, local workspace setup deleted |
+| `0ae926f` | `internal/agent/**` (tools, prompts, templates, coordinator, subagents, hooks decorator), `internal/notify`, `message.ToAIMessage`/fantasy types and subagent UI deleted; `workspace.RunComplete` replaces `notify.RunComplete` |
+| `3ebf389` | hooks engine, `config.Hooks`/`ValidateHooks`, shellconfig hook builtin, transcript hook indicator deleted |
+| `79af150` | `internal/shell`, `internal/shellconfig`, crushrc, `options.coreutils` deleted; JSON only |
+| `1021a43` | `internal/pinentry`, `internal/sshaskpass`, their dialogs/actions/stubs and options deleted |
+| `8c2b394` | dead `internal/skills`, `FromSkillCatalog`, `options.skills_*` deleted |
+| `a2d82fe` | last removed-runtime palette entry (`Summarize Session`) gone |
+| `14e786d` | `go mod tidy`: fantasy + provider SDKs, turtle, gojq, goquery, Tangerg/acp, pty, vcr gone |
+
+Evidence:
+
+- `go build ./...`; `go vet ./internal/ui/... ./internal/workspace/... ./internal/acpclient/... ./internal/cmd/... ./internal/toolmeta/...`; `go test ./...` all pass.
+- `ACP_ECHO_AGENT=/tmp/acp-mockagent-v4 go test ./internal/workspace -run TestACPWorkspace` → `ok 52.9s`.
+- `go list -deps . | grep -E 'charm.land/fantasy|crush/internal/(agent|app|appworkspace|server)$'` empty.
+- pty 120×40 against `/tmp/acp-mockagent-v4`: landing renders (`via mockagent`), `!pwd` → `/tmp/v6bproj`, `/` lists `/review` and `/test`, no panic.
+- `gofmt -l .` empty. Deleted 39,332 non-test + 36,745 test `.go` LOC across 333 files.
+
+Intentionally kept for later slices: `internal/discover` + catwalk (V5b owns provider config), `internal/db`/`projects`/`history`/`filetracker` and `internal/event`/posthog (V7b), `internal/fsext` pruning (defer), `mvdan.cc/sh` (envexpand).
 
 ### F1 — resume correctness (`1ba60fb`)
 
