@@ -23,7 +23,7 @@ internal/
 
 Everything else goes: the agent runtime, providers, LSP, MCP, skills,
 hooks, shellconfig, database and migrations, history, file tracker,
-client/server mode, telemetry, pinentry/SSH askpass, stats, login, models,
+client/server mode, telemetry, pinentry/SSH askpass, stats, models,
 channels, subagents.
 
 ## Disposition: migrate, rebuild, or delete

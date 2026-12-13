@@ -12,7 +12,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
-| V5a | model picker + auth UI | migrate to config options + `authenticate` | **plan ready** (`/tmp/plan-v5-auth.md`) | net ≈ −4,500 LOC |
+| V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
 | V6a | frontend cutover | `toolmeta`, `bang`, `contextfiles`, ACP-only TUI | **packages ready** (`fda84ed`); wiring pending | `bang`/`contextfiles`/`envexpand` merged, not wired |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
@@ -291,6 +291,68 @@ has no reset path.
   concurrently edited by F1), and `docs/server/*` (already stale after V1).
 - Next: V2 must merge before V3a/V5a/V6 touch `ui`, `workspace` and `config`;
   V6's delete list shrinks by the 10 tool `.go` + 6 `.md` + `lspManager` plum.
+
+### V5a — model picker + auth (`3659ab3`)
+
+- New `internal/workspace/config_options.go`: `ConfigOption`,
+  `ConfigOptionValue`, `ConfigOptionGroup`, and the optional capabilities
+  `ConfigHost` (`ConfigOptions`, `SetConfigOption`) and `AuthHost`
+  (`AuthMethods`, `Authenticate`). `ACPWorkspace` implements both; no
+  stubs and no `ErrACPUnsupported`.
+- `Initialize` now advertises session config-option support (including
+  boolean options) with terminal auth off, and keeps `AgentInfo.Name` plus
+  the advertised `AuthMethods`. `applyConfigOptions` stores the whole
+  option set per session and emits it, so the UI refreshes before the busy
+  probe. `SetConfigOption` keeps the caller's option ID, sends the boolean
+  variant for boolean options and folds the response's option set back.
+  `AgentModel` reports the current value label as `CatwalkCfg.Name` (and
+  the initialize agent name in `Agent`); `AgentModel` invents no model
+  before a session exists.
+- `Config()` reads through `config.ConfigStore`, and `SetConfigField`
+  persists client-local `options.*` keys, so theme, mouse, transparency and
+  notification changes stick in ACP mode instead of silently disappearing
+  behind a stale pointer.
+- The model picker reads one `workspace.ConfigOption` built from the
+  agent's advertisement: ungrouped values or grouped ones, labels,
+  descriptions and the current value; selecting sends
+  `ActionSelectConfigOption{OptionID, Value}`. `ModelType` (large/small),
+  the Tab toggle, recent models and the "Configured" badge are gone, as is
+  the onboarding branch. With no session there is no option, so the UI
+  reports "Start a conversation to choose a model" (decision 9.1a).
+- One `dialog/auth.go` lists the agent's `AuthMethods` (terminal methods
+  render as instructions only) and runs `authenticate`; it is reachable
+  from the command palette when methods exist and from a failed session
+  creation, which reports `agent requires authentication` instead of a raw
+  transport error.
+- Deleted: `internal/login`, `internal/logout`, `cmd/login.go`,
+  `cmd/logout.go`, their tests and root wiring; the seven provider dialogs
+  (`oauth*.go`, `api_key_input.go`, `auth_method.go`), the reasoning dialog
+  and the thinking/reasoning-effort palette entries; Hyper credits
+  (header, sidebar, model info, polling, messages) and provider-keyed
+  themes (`ThemeKeyForProvider`/`ThemeForProvider`/`ThemeForKey`,
+  `HypercrushObsidiana`); the model-selection onboarding state and dialog
+  draw helpers. The `Workspace` interface loses `ShouldOnboard`,
+  `UpdatePreferredModel`, `SetProviderAPIKey`, `ImportCopilot`,
+  `RefreshOAuthToken` and `GetDefaultSmallModel`.
+- Verified: `go build ./...`; `go vet` on ui/workspace/acp; UI and ACP
+  suites; `ACP_ECHO_AGENT=/tmp/mockagent/mockagent go test
+  ./internal/workspace -run TestACPWorkspace`; the new
+  `TestACPWorkspaceConfigOptions` (both advertised values, labels,
+  response fold-back, `AgentModel().CatwalkCfg.Name`, unknown option ID
+  error, empty auth list) and `TestACPWorkspaceConfigTracksStoreWrites`;
+  dialog tests that the picker builds from `ConfigHost` (not
+  `config.Providers`) and that the auth list runs the chosen method; pty
+  boot shows `Charm™` with no `HYPERCRUSH`, `Configured` or panic;
+  `gofmt -l` empty.
+- Residual risks: the landing screen and sidebar show no model until the
+  first session, because `configOptions` only arrive in `session/new`;
+  `authenticate` is opaque and cannot be cancelled, so `esc` dismisses the
+  dialog while the request keeps running agent-side; terminal methods are
+  instructions only (the client does not advertise `auth.terminal`); ACP
+  has no logout, so `crush logout` has no replacement; `SetConfigFields`
+  and `RemoveConfigField` stay no-ops; mockagent advertises no auth
+  methods, so the auth flow is unit-tested only; `AppWorkspace` keeps its
+  provider stack until V5b/V6.
 
 ## Incident and resolution (resolved)
 
