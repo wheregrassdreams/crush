@@ -23,9 +23,10 @@ import (
 // loadSessionMsg is a message indicating that a session and its files have
 // been loaded.
 type loadSessionMsg struct {
-	session  *session.Session
-	files    []SessionFile
-	messages []message.Message
+	session   *session.Session
+	files     []SessionFile
+	subagents []workspace.Subagent
+	messages  []message.Message
 }
 
 // SessionFile is one file the agent reported as modified in a session.
@@ -55,6 +56,7 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 		}
 
 		sessionFiles := m.loadSessionFiles(sessionID)
+		subagents := m.loadSessionSubagents(sessionID)
 
 		// Read the transcript here, not in Update: a long session is tens
 		// of megabytes and would freeze the event loop while it loads.
@@ -64,9 +66,10 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 		}
 
 		return loadSessionMsg{
-			session:  &session,
-			files:    sessionFiles,
-			messages: messages,
+			session:   &session,
+			files:     sessionFiles,
+			subagents: subagents,
+			messages:  messages,
 		}
 	}
 	return tea.Batch(load, m.reportCurrentSession(sessionID))
@@ -108,6 +111,27 @@ func (m *UI) loadSessionFiles(sessionID string) []SessionFile {
 		files = append(files, file)
 	}
 	return files
+}
+
+// loadSessionSubagents reads the child sessions the agent announced for a
+// parent. A workspace without the SubagentHost capability has no data, so the
+// section stays hidden instead of inventing entries.
+func (m *UI) loadSessionSubagents(sessionID string) []workspace.Subagent {
+	host, ok := m.com.Workspace.(workspace.SubagentHost)
+	if !ok {
+		return nil
+	}
+	return host.Subagents(sessionID)
+}
+
+// handleSubagentsUpdate refreshes the subagent rows after the workspace
+// reports a child announcement or state change for the current session.
+// Unlike files there is no diff to compute, so this stays on the update loop.
+func (m *UI) handleSubagentsUpdate(update workspace.SubagentsUpdate) {
+	if m.session == nil || update.SessionID != m.session.ID {
+		return
+	}
+	m.sessionSubagents = m.loadSessionSubagents(update.SessionID)
 }
 
 // handleFileChanges refreshes the modified-file list after the workspace

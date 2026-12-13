@@ -124,6 +124,11 @@ type ACPWorkspace struct {
 	// It is in memory only: a resumed session starts without usage until the
 	// agent reports it again.
 	usage map[string]SessionUsage
+	// subagents holds the child sessions each parent announced. It is in
+	// memory only: session/load replays no subagent history, so a resumed
+	// session starts empty.
+	subagents   map[string]map[string]Subagent
+	subagentSeq uint64
 	// loadLocks serializes session/load per session so two callers cannot
 	// replay the same transcript at once.
 	loadLocks map[string]*sync.Mutex
@@ -176,6 +181,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		titleOverride:     make(map[string]string),
 		files:             make(map[string]map[string]modifiedFile),
 		usage:             make(map[string]SessionUsage),
+		subagents:         make(map[string]map[string]Subagent),
 		loadLocks:         make(map[string]*sync.Mutex),
 		pending:           make(map[string]*pendingPermission),
 		events:            make(chan tea.Msg, 512),
@@ -205,22 +211,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 			Name:    "crush",
 			Version: "acp-frontend",
 		},
-		ClientCapabilities: acpsdk.ClientCapabilities{
-			// ACP defines no client-side prompt capabilities: the agent
-			// advertises what it accepts (agentCapabilities.
-			// promptCapabilities.image) and this frontend follows it, so
-			// there is nothing to declare for images here.
-			//
-			// Declaring boolean support lets the agent send on/off
-			// options; terminal auth stays off because this frontend
-			// cannot relaunch the agent in an interactive terminal.
-			Session: &acpsdk.ClientSessionCapabilities{
-				ConfigOptions: &acpsdk.SessionConfigOptionsCapabilities{
-					Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
-				},
-			},
-			Auth: acpsdk.AuthCapabilities{Terminal: false},
-		},
+		ClientCapabilities: clientCapabilities(),
 	})
 	if err != nil {
 		w.cancel()
@@ -258,6 +249,28 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 // Callers use it to hide affordances the agent cannot serve instead of
 // calling a method that answers with method-not-found.
 func (w *ACPWorkspace) Capabilities() Capabilities { return w.caps }
+
+// clientCapabilities returns what this frontend advertises during
+// initialize. ACP defines no client-side prompt capabilities: the agent
+// advertises what it accepts (agentCapabilities.promptCapabilities.image) and
+// this frontend follows it, so there is nothing to declare for images here.
+//
+// Declaring boolean config-option support lets the agent send on/off options;
+// terminal auth stays off because this frontend cannot relaunch the agent in
+// an interactive terminal. Subagents is an object even though it currently has
+// no fields: omitting it means "this client cannot render child sessions", and
+// a compliant agent then sends no subagent_update at all.
+func clientCapabilities() acpsdk.ClientCapabilities {
+	return acpsdk.ClientCapabilities{
+		Session: &acpsdk.ClientSessionCapabilities{
+			ConfigOptions: &acpsdk.SessionConfigOptionsCapabilities{
+				Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
+			},
+		},
+		Auth:      acpsdk.AuthCapabilities{Terminal: false},
+		Subagents: &acpsdk.SubagentCapabilities{},
+	}
+}
 
 // emit queues an event for the TUI. It never blocks: a stalled UI must not
 // stall the agent.
@@ -404,6 +417,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.titleOverride, sessionID)
 	delete(w.files, sessionID)
 	delete(w.usage, sessionID)
+	delete(w.subagents, sessionID)
 	delete(w.loadLocks, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
@@ -1426,6 +1440,8 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		w.applyPlan(sessionID, u.Plan.Entries, emit)
 	case u.UsageUpdate != nil:
 		w.applyUsage(sessionID, u.UsageUpdate, emit)
+	case u.SubagentUpdate != nil:
+		w.applySubagentUpdate(sessionID, u.SubagentUpdate, emit)
 	}
 }
 

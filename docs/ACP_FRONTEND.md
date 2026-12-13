@@ -148,6 +148,7 @@ row plus a test, not a hunt through the UI.
 | `current_mode_update` | agent mode |
 | `config_option_update` | model/option labels |
 | `usage_update` | token/cost counters |
+| `subagent_update` | child sessions in the sidebar |
 | `session_info_update` | session title/timestamps |
 | `request_permission` (request) | `permission.Request` → modal |
 | elicitation (request) | `question.Request` → form |

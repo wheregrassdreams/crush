@@ -44,6 +44,12 @@ Set `ACP_MOCK_USAGE=1` to make the agent send a `usage_update` (1234 of
 200000 tokens, 0.0123 USD) on every prompt turn, which exercises the client's
 usage fold and its `/usage` display.
 
+Set `ACP_MOCK_SUBAGENTS=1` to announce two child sessions right after
+`session/new` (`Explore parser`, running, and `Write tests`, idle), then send
+a state-only patch 1.5 seconds later that turns the first child into
+"needs action". A client that merges patches keeps the title; one that resets
+on every update loses it. This exercises the sidebar's Agents section.
+
 ## Build and run
 
 ```sh

@@ -74,7 +74,8 @@ func (m *UI) updateSidebarScrollState() {
 
 	// Build the scrollable content. The subagent section renders empty
 	// until something is dispatched, so it takes no space in a session
-	// that never uses them.
+	// that never uses them. It must stay before the files section: the
+	// file-hover row math assumes files is last.
 	sections := []string{
 		title,
 		"",
@@ -82,6 +83,9 @@ func (m *UI) updateSidebarScrollState() {
 		"",
 		m.modelInfo(contentWidth),
 		"",
+	}
+	if agentsSection := m.subagentsInfo(contentWidth, 6); agentsSection != "" {
+		sections = append(sections, agentsSection, "")
 	}
 	sections = append(sections, filesSection)
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)

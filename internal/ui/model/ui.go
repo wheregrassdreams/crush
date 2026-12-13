@@ -202,9 +202,10 @@ type (
 
 // UI represents the main user interface model.
 type UI struct {
-	com          *common.Common
-	session      *session.Session
-	sessionFiles []SessionFile
+	com              *common.Common
+	session          *session.Session
+	sessionFiles     []SessionFile
+	sessionSubagents []workspace.Subagent
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -891,6 +892,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.session = msg.session
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
+		m.sessionSubagents = msg.subagents
 		// Session switch: the memoized busy state and queued prompts
 		// belong to the previous session. Drop them and re-fetch
 		// off-thread so the queue pill and esc behavior track the new
@@ -1056,6 +1058,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.renderPills()
 	case workspace.FileChangesUpdate:
 		cmds = append(cmds, m.handleFileChanges(msg))
+	case workspace.SubagentsUpdate:
+		m.handleSubagentsUpdate(msg)
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
 	case pubsub.Event[permission.PermissionRequest]:
@@ -5591,6 +5595,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.session = nil
 	m.sidebarOffset = 0
 	m.sessionFiles = nil
+	m.sessionSubagents = nil
 	m.sessionFileReads = nil
 	m.setState(uiLanding, uiFocusEditor)
 	m.textarea.Focus()

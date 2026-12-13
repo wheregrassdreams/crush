@@ -143,6 +143,9 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 	// updates that arrive before its subscriber exists, so this may race
 	// the response without being lost.
 	go a.sendAvailableCommands(acp.SessionId(id))
+	if os.Getenv("ACP_MOCK_SUBAGENTS") == "1" {
+		go a.sendSubagents(acp.SessionId(id))
+	}
 	return acp.NewSessionResponse{
 		SessionId:     acp.SessionId(id),
 		ConfigOptions: modelConfigOptions(modelName),
@@ -176,6 +179,43 @@ func (a *agent) sendAvailableCommands(sid acp.SessionId) {
 					Description: "Run the test suite",
 				},
 			},
+		}},
+	})
+}
+
+// sendSubagents announces two children after session/new: one running and
+// one idle, then a state-only patch after a short delay. The patch carries no
+// title, so a client that merges instead of replacing keeps the title, and a
+// client that resets on every update loses it.
+func (a *agent) sendSubagents(sid acp.SessionId) {
+	add := func(child, title, description string, state acp.StateUpdate) {
+		_ = a.conn.SessionUpdate(context.Background(), acp.SessionNotification{
+			SessionId: sid,
+			Update: acp.SessionUpdate{SubagentUpdate: &acp.SessionSubagentUpdate{
+				SessionId:   acp.SessionId(child),
+				Title:       acp.PatchSet(title),
+				Description: acp.PatchSet(description),
+				Cwd:         acp.PatchSet("/tmp/project"),
+				Capabilities: acp.PatchSet(acp.SubagentSessionCapabilities{
+					Cancel: &acp.SessionCancelCapabilities{},
+				}),
+				State: acp.PatchSet(state),
+			}},
+		})
+	}
+	add("mock-child-1", "Explore parser", "map parser entry points",
+		acp.StateUpdate{Running: &acp.StateUpdateRunning{State: "running"}})
+	add("mock-child-2", "Write tests", "cover parser errors",
+		acp.StateUpdate{Idle: &acp.StateUpdateIdle{EndTurn: &acp.StateUpdateIdleEndTurn{}}})
+
+	time.Sleep(1500 * time.Millisecond)
+	_ = a.conn.SessionUpdate(context.Background(), acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{SubagentUpdate: &acp.SessionSubagentUpdate{
+			SessionId: acp.SessionId("mock-child-1"),
+			State: acp.PatchSet(acp.StateUpdate{
+				RequiresAction: &acp.StateUpdateRequiresAction{State: "requires_action"},
+			}),
 		}},
 	})
 }
