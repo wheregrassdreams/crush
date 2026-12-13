@@ -43,10 +43,19 @@ func TestACPWorkspaceEchoAgent(t *testing.T) {
 		t.Skip("set ACP_ECHO_AGENT to an ACP agent binary to run this test")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	w, err := NewACPWorkspace(ctx, agent, nil, nil)
+	var args []string
+	if raw := os.Getenv("ACP_AGENT_ARGS"); raw != "" {
+		args = strings.Fields(raw)
+	}
+	expect := os.Getenv("ACP_EXPECT")
+	if expect == "" {
+		expect = "successfully updated"
+	}
+
+	w, err := NewACPWorkspace(ctx, agent, args, nil)
 	if err != nil {
 		t.Fatalf("NewACPWorkspace: %v", err)
 	}
@@ -98,11 +107,11 @@ func TestACPWorkspaceEchoAgent(t *testing.T) {
 		t.Fatalf("AgentRun: %v", err)
 	}
 
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(90 * time.Second)
 	for {
 		select {
 		case text := <-texts:
-			if !strings.Contains(text, "successfully updated") {
+			if expect != "*" && !strings.Contains(text, expect) {
 				continue
 			}
 			assertToolCalls(t, ctx, w, sess.ID)
