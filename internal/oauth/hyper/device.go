@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/oauth"
 )
 
@@ -135,7 +134,6 @@ func pollOnce(ctx context.Context, deviceCode string) (TokenResponse, error) {
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "crush")
-	req.Header.Set("x-crush-id", event.GetID())
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)

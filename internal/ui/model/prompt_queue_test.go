@@ -72,10 +72,8 @@ func newQueueUI(t *testing.T) (*UI, *queueWorkspace) {
 // agentRunSubmittedMsg without applying it.
 func submit(t *testing.T, m *UI, prompt string) agentRunSubmittedMsg {
 	t.Helper()
-	batch, ok := m.sendMessage(prompt)().(tea.BatchMsg)
-	require.True(t, ok)
 	var submitted *agentRunSubmittedMsg
-	for _, cmd := range batch {
+	for _, cmd := range batchCommands(m.sendMessage(prompt)) {
 		if cmd == nil {
 			continue
 		}
@@ -85,6 +83,17 @@ func submit(t *testing.T, m *UI, prompt string) agentRunSubmittedMsg {
 	}
 	require.NotNil(t, submitted)
 	return *submitted
+}
+
+// batchCommands runs cmd and normalizes its result into the individual
+// commands a Bubble Tea batch would have carried. The submission path may
+// return a single command directly when no other work is queued.
+func batchCommands(cmd tea.Cmd) []tea.Cmd {
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		return batch
+	}
+	return []tea.Cmd{func() tea.Msg { return msg }}
 }
 
 // fetch applies a queue fetch of the workspace's current queue.
@@ -99,7 +108,7 @@ func TestQueuedPrompt_ShowsOnSubmit(t *testing.T) {
 	require.Equal(t, []string{"next"}, m.promptQueue.Items(), "the pill shows before the agent enqueues")
 
 	// The agent enqueues it; the confirming fetch shows it once.
-	for _, cmd := range batch().(tea.BatchMsg) {
+	for _, cmd := range batchCommands(batch) {
 		if cmd == nil {
 			continue
 		}
