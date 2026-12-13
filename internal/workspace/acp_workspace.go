@@ -9,10 +9,10 @@ package workspace
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,8 +81,12 @@ type ACPWorkspace struct {
 // NewACPWorkspace starts the external agent and completes the ACP handshake.
 // The returned workspace owns the subprocess: Shutdown stops it.
 func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store *config.ConfigStore) (*ACPWorkspace, error) {
-	cfg := store.Config()
-	cwd := store.WorkingDir()
+	var cfg *config.Config
+	cwd, _ := os.Getwd()
+	if store != nil {
+		cfg = store.Config()
+		cwd = store.WorkingDir()
+	}
 	w := &ACPWorkspace{
 		store:     store,
 		cfg:       cfg,
@@ -946,10 +950,8 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	var name string
 	var isError bool
 	out := ""
-	if update.RawOutput.Value != nil {
-		if b, err := json.Marshal(update.RawOutput.Value); err == nil {
-			out = string(b)
-		}
+	if raw, ok := update.RawOutput.Value(); ok && len(raw) > 0 {
+		out = string(raw)
 	}
 	for i, part := range msg.Parts {
 		if tc, ok := part.(message.ToolCall); ok && tc.ID == id {
@@ -963,7 +965,7 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 			name = v
 		}
 	}
-	if update.Status.Value != nil && strings.Contains(strings.ToLower(fmt.Sprint(update.Status.Value)), "fail") {
+	if v, ok := update.Status.Value(); ok && strings.Contains(strings.ToLower(string(v)), "fail") {
 		isError = true
 	}
 	msg.Parts = append(msg.Parts, message.ToolResult{
