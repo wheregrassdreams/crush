@@ -12,7 +12,8 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
-| V5 | providers / auth | migrate to config options + `authenticate` | inventory | fantasy/oauth/api-key UI go |
+| V5a | model picker + auth UI | migrate to config options + `authenticate` | **plan ready** (`/tmp/plan-v5-auth.md`) | net ≈ −4,500 LOC |
+| V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
 | V6 | agent runtime | delete; rebuild `!`; `systemPrompt` | planned | biggest deletion |
 | V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
@@ -86,6 +87,31 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
   the data directory (`internal/prompthistory`).
 - Deletions ≈ −7.2k LOC; `internal/message/message.go` is entirely the SQL
   service and goes, while `Message` lives in `content.go`.
+
+### V5 (models / auth)
+
+- Split **V5a** (UI + workspace capabilities, builds today, net ≈ −4,500 LOC)
+  and **V5b** (fantasy providers, oauth, `app`/`agent` wiring; blocked on V6).
+- Model picker: `dialog/models.go` reads `config.Providers`; it must read a
+  `ConfigOption` list from a new `workspace.ConfigHost`. Delete `ModelType`
+  (large/small), the Tab toggle, recents (and its `SetConfigField` write), the
+  "Configured" badge, and the onboarding branch (ACP never onboards).
+- `ACPWorkspace` gaps: `Initialize` discards `AgentInfo`/`AuthMethods` and
+  sends no `ClientCapabilities`; `applyConfigOptions` keeps only the current
+  value, not the option set; `UpdatePreferredModel` hardcodes the `"model"`
+  option id and drops the response; `AgentModel` leaves `CatwalkCfg.Name`
+  empty so the sidebar shows nothing; `PermissionSetMode` invents `"ask"`/
+  `"code"` instead of using agent-advertised modes.
+- Auth: replace 7 dialogs (oauth + 4 provider flows + api-key + auth-method)
+  with one `dialog/auth.go` over `authenticate`; `crush login|logout`,
+  `internal/login`, `internal/logout` die. Hyper credits, provider-keyed
+  themes and reasoning/thinking commands go with them.
+- Trap repeated from V3: `ACPWorkspace.Config()` returns a stale `w.cfg`
+  pointer after any config write, so the theme dialog silently does not stick.
+  Three-line fix, land it in V5a.
+- Correction: `internal/ui/model/model_selection.go` and
+  `internal/ui/dialog/credential_layout.go` do not exist; the flow is in
+  `ui.go`, layout helpers in `dialog/common.go` and `dialog/dialog.go`.
 
 ## Completed slices
 
