@@ -440,7 +440,9 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, NewCommandHintItem(c.com.Styles, "agent_hint",
 			"Agent commands appear after the first message.", "agent", "/"))
 	}
-	commands = append(commands, c.agentCommandItems()...)
+	for _, item := range c.agentCommandItems() {
+		commands = append(commands, item)
+	}
 
 	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
 	commands = append(commands,
