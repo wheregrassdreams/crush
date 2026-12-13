@@ -8,7 +8,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | Slice | Feature | Disposition | Status | Notes |
 |---|---|---|---|---|
 | V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
-| V2 | LSP | delete (+ optional local diagnostics later) | inventory | smallest; validates the process |
+| V2 | LSP | delete full vertical (≈5.5k LOC) | **plan ready** (`/tmp/plan-v2-lsp.md`) | agent tools use `lsp.Manager`; local diagnostics deferred post-V7 |
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
@@ -112,6 +112,42 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 - Correction: `internal/ui/model/model_selection.go` and
   `internal/ui/dialog/credential_layout.go` do not exist; the flow is in
   `ui.go`, layout helpers in `dialog/common.go` and `dialog/dialog.go`.
+
+### V2 (LSP)
+
+- Delete the full vertical, not just panels: `internal/lsp` (2,324 LOC) has 23
+  non-test importers and 15 `agent/tools` files use `*lsp.Manager` (8 LSP
+  tools, diagnostics, references, notify helpers). Leaving the package would
+  just hand the work to V6.
+- In ACP mode the landing and sidebar already hide LSP columns; the only LSP
+  pixels left are the compact-details panel (`ctrl+b`/`ctrl+d`), a 4-column
+  block that must become 3.
+- False positives to keep: `tools.LSParams`/`tools.LSPermissionsParams` are the
+  `ls` tool, and `styles.LSP*Icon` are generic glyphs used elsewhere.
+- `workspace.LSPEvent` has zero producers (dead code). Workspace drops 4
+  methods and 3 types (91 → 87).
+- Ordering trap: `internal/lsp` imports `config`, so `config.LSP` must go
+  after the package.
+- No ACP equivalent. Client-local diagnostics are out of scope and would come
+  back later as the optional `LSPHost`.
+
+## Conflict matrix (who touches what)
+
+| File / area | V2 | V3a | V5a | V7a | F1 |
+|---|---|---|---|---|---|
+| `internal/ui/model/ui.go` | ✓ | ✓✓ | ✓✓ | ✓ | — |
+| `internal/ui/model/{sidebar,landing}.go` | ✓ | ✓ | — | ✓ | — |
+| `internal/ui/dialog/*` | — | ✓ | ✓✓ | ✓ | — |
+| `internal/workspace/workspace.go` | ✓ | ✓ | ✓ | — | ✓ |
+| `internal/workspace/acp_workspace.go` | ✓ | ✓ | ✓ | ✓ | ✓✓ |
+| `internal/agent/tools/*` | ✓✓ | — | — | — | — |
+| `internal/config` | ✓ | ✓ | ✓ | — | — |
+| `internal/cmd/root.go` | — | — | ✓ | ✓ | ✓ |
+
+**Rule:** `ui.go`, `sidebar`, `landing`, `dialog` and `config` are the
+serialization point. Only one UI slice may run at a time. Slices that touch
+disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
+run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
 
