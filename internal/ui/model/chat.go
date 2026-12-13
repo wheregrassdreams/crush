@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"image"
 	"slices"
 	"strings"
@@ -111,10 +112,11 @@ type Chat struct {
 	// the chat viewport (used to place the tooltip). hoverItem is -1 when
 	// nothing is hovered. hoverID guards against the item being removed
 	// while the pointer rests on it.
-	hoverItem int
-	hoverID   string
-	hoverX    int
-	hoverY    int
+	hoverItem  int
+	hoverID    string
+	hoverImage int // image index within hoverItem, -1 when not an image
+	hoverX     int
+	hoverY     int
 
 	// Pending single click action (delayed to detect double-click)
 	pendingClickID int // Incremented on each click to invalidate old pending clicks
@@ -187,6 +189,7 @@ func NewChat(com *common.Common, scrollbarMode string) *Chat {
 	c.mouseDownItem = -1
 	c.mouseDragItem = -1
 	c.hoverItem = -1
+	c.hoverImage = -1
 	return c
 }
 
@@ -1112,6 +1115,19 @@ func (m *Chat) HandleMouseDown(x, y int) (bool, tea.Cmd) {
 		return false, nil
 	}
 
+	// A click on an image thumbnail opens the preview overlay instead of
+	// starting a text selection. The item reports rectangles in raw-render
+	// coordinates, so the message left padding is removed from the viewport
+	// X first.
+	if previewable, ok := m.list.ItemAt(itemIdx).(chat.ImageHoverable); ok {
+		if index, hit := previewable.ImageAt(x-chat.MessageLeftPaddingTotal, itemY); hit {
+			m.list.SetSelected(itemIdx)
+			return true, func() tea.Msg {
+				return chat.ImagePreviewMsg{ItemID: previewable.ID(), Index: index}
+			}
+		}
+	}
+
 	// Increment pending click ID to invalidate any previous pending clicks.
 	m.pendingClickID++
 	clickID := m.pendingClickID
@@ -1257,37 +1273,82 @@ func (m *Chat) SetHover(x, y int) bool {
 		return m.ClearHover()
 	}
 
-	itemIdx, _ := m.list.ItemIndexAtPosition(x, y)
-	var (
-		target   chat.Hoverable
-		targetID string
-	)
-	if itemIdx >= 0 {
-		if item, ok := m.list.ItemAt(itemIdx).(chat.Hoverable); ok {
-			target = item
-			if id, ok := item.(chat.Identifiable); ok {
-				targetID = id.ID()
-			}
-		}
-	}
+	itemIdx, targetID, target, image, imageIndex := m.hoverTargetAt(x, y)
 
 	// Same target: only the pointer cell moved. Tooltip placement reads it
 	// from RenderState, so the caller can decide to repaint on its own.
-	if target != nil && itemIdx == m.hoverItem && targetID == m.hoverID {
+	if itemIdx >= 0 && itemIdx == m.hoverItem && targetID != "" && targetID == m.hoverID {
 		m.hoverX, m.hoverY = x, y
 		return false
 	}
 
 	changed := m.clearHoverItem()
 	m.hoverX, m.hoverY = x, y
-	if target != nil {
+	switch {
+	case image != nil:
 		m.hoverItem = itemIdx
 		m.hoverID = targetID
+		m.hoverImage = imageIndex
+		// The tooltip appears on a new image target even when the item
+		// reports no visual change of its own.
+		image.SetImageHovered(imageIndex)
+		changed = true
+	case target != nil:
+		m.hoverItem = itemIdx
+		m.hoverID = targetID
+		m.hoverImage = -1
 		if target.SetHovered(true) {
+			changed = true
+		}
+		if targetID != "" {
+			// A tooltip target changed; repaint even if the card's accent
+			// did not.
 			changed = true
 		}
 	}
 	return changed
+}
+
+// hoverTargetAt resolves the interactive target at a viewport cell. Images
+// win over item-level hover because their rectangles are smaller and more
+// specific; a message that renders images therefore hovers per thumbnail
+// instead of highlighting the whole card. It returns itemIdx -1 when the
+// cell is not over anything interactive.
+func (m *Chat) hoverTargetAt(x, y int) (itemIdx int, targetID string, target chat.Hoverable, image chat.ImageHoverable, imageIndex int) {
+	itemIdx, itemY := m.list.ItemIndexAtPosition(x, y)
+	if itemIdx < 0 {
+		return -1, "", nil, nil, -1
+	}
+	item := m.list.ItemAt(itemIdx)
+	if img, ok := item.(chat.ImageHoverable); ok {
+		if index, hit := img.ImageAt(x-chat.MessageLeftPaddingTotal, itemY); hit {
+			return itemIdx, imageHoverTargetID(item, index), nil, img, index
+		}
+	}
+	if h, ok := item.(chat.Hoverable); ok {
+		if id, ok := item.(chat.Identifiable); ok {
+			targetID = id.ID()
+		}
+		return itemIdx, targetID, h, nil, -1
+	}
+	return -1, "", nil, nil, -1
+}
+
+// imageHoverTargetID returns the frame-cache key for one image thumbnail. It
+// extends the item id with the image index so moving between two images of
+// the same message counts as a target change.
+func imageHoverTargetID(item list.Item, index int) string {
+	id, ok := item.(chat.Identifiable)
+	if !ok {
+		return fmt.Sprintf("#image-%d", index)
+	}
+	return fmt.Sprintf("%s#image-%d", id.ID(), index)
+}
+
+// hoverBaseID strips the image suffix from a hover target id.
+func hoverBaseID(targetID string) string {
+	base, _, _ := strings.Cut(targetID, "#image-")
+	return base
 }
 
 // ClearHover removes the hover highlight and hides any tooltip. It reports
@@ -1299,19 +1360,34 @@ func (m *Chat) ClearHover() bool {
 }
 
 // clearHoverItem clears the stored item's highlight, guarding against the
-// item having been removed or reordered since it was hovered.
+// item having been removed or reordered since it was hovered. It clears an
+// image hover through the same item, so the image and tool-card paths share
+// one target slot.
 func (m *Chat) clearHoverItem() bool {
 	if m.hoverItem < 0 {
+		m.hoverImage = -1
 		return false
 	}
 	changed := false
-	if item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable); ok {
-		if id, ok := item.(chat.Identifiable); !ok || id.ID() == m.hoverID {
-			changed = item.SetHovered(false)
+	baseID := hoverBaseID(m.hoverID)
+	item := m.list.ItemAt(m.hoverItem)
+	matches := func() bool {
+		id, ok := item.(chat.Identifiable)
+		return !ok || id.ID() == baseID
+	}
+	switch {
+	case m.hoverImage >= 0:
+		if image, ok := item.(chat.ImageHoverable); ok && matches() {
+			changed = image.SetImageHovered(-1)
+		}
+	case item != nil:
+		if hoverable, ok := item.(chat.Hoverable); ok && matches() {
+			changed = hoverable.SetHovered(false)
 		}
 	}
 	m.hoverItem = -1
 	m.hoverID = ""
+	m.hoverImage = -1
 	return changed
 }
 
@@ -1323,33 +1399,31 @@ func (m *Chat) HoverTargetAt(x, y int) string {
 	if m.list.Len() == 0 {
 		return ""
 	}
-	itemIdx, _ := m.list.ItemIndexAtPosition(x, y)
-	if itemIdx < 0 {
-		return ""
-	}
-	item, ok := m.list.ItemAt(itemIdx).(chat.Hoverable)
-	if !ok {
-		return ""
-	}
-	if id, ok := item.(chat.Identifiable); ok {
-		return id.ID()
-	}
-	return ""
+	_, targetID, _, _, _ := m.hoverTargetAt(x, y)
+	return targetID
 }
 
 // HoverTargetID returns the ID of the hovered item when it implements
 // [chat.Hoverable], or "" otherwise. It keys the frame cache so a tooltip is
 // never served for the wrong item.
 func (m *Chat) HoverTargetID() string {
-	if m.hoverItem < 0 {
+	if m.hoverItem < 0 || m.hoverID == "" {
 		return ""
 	}
-	item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable)
-	if !ok {
+	item := m.list.ItemAt(m.hoverItem)
+	baseID := hoverBaseID(m.hoverID)
+	if id, ok := item.(chat.Identifiable); ok && id.ID() != baseID {
 		return ""
 	}
-	if id, ok := item.(chat.Identifiable); !ok || id.ID() != m.hoverID {
-		return ""
+	switch {
+	case m.hoverImage >= 0:
+		if _, ok := item.(chat.ImageHoverable); !ok {
+			return ""
+		}
+	default:
+		if _, ok := item.(chat.Hoverable); !ok {
+			return ""
+		}
 	}
 	return m.hoverID
 }
@@ -1371,11 +1445,21 @@ func (m *Chat) HoverTooltip(maxWidth int) (string, bool) {
 	if maxWidth <= 0 || m.HoverTargetID() == "" {
 		return "", false
 	}
-	item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable)
-	if !ok {
-		return "", false
+	item := m.list.ItemAt(m.hoverItem)
+	var info chat.HoverInfo
+	if m.hoverImage >= 0 {
+		image, ok := item.(chat.ImageHoverable)
+		if !ok {
+			return "", false
+		}
+		info = image.ImageHoverInfo(m.hoverImage)
+	} else {
+		hoverable, ok := item.(chat.Hoverable)
+		if !ok {
+			return "", false
+		}
+		info = hoverable.HoverInfo()
 	}
-	info := item.HoverInfo()
 	if info.Title == "" {
 		return "", false
 	}

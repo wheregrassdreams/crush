@@ -2,20 +2,19 @@ package chat
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"image"
-	_ "image/jpeg" // register JPEG format for image.DecodeConfig.
-	_ "image/png"  // register PNG format for image.DecodeConfig.
-	"io"
+	_ "image/jpeg" // register JPEG format for image.Decode.
+	_ "image/png"  // register PNG format for image.Decode.
+	"path/filepath"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/charmbracelet/crush/internal/message"
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
+	"github.com/charmbracelet/x/ansi"
 	_ "golang.org/x/image/webp" // register WebP format for image.DecodeConfig.
 )
 
@@ -48,6 +47,41 @@ type ImageTransmitter interface {
 	ImageCmds(width int) []tea.Cmd
 }
 
+// ImageHoverable is implemented by message items whose image thumbnails are
+// interactive. The same region table serves pointer hover, the hover
+// tooltip and the click hit-test, so image and tool-card hover share the
+// chat's pointer plumbing instead of running a second pass.
+type ImageHoverable interface {
+	MessageItem
+	// ImageAt returns the image part index at the given item-local
+	// coordinates, where the origin is the item's raw render.
+	ImageAt(x, y int) (index int, ok bool)
+	// PreviewImages returns the message's images for the overlay.
+	PreviewImages() []fimage.Preview
+	// ImageHoverInfo returns the tooltip content for one image.
+	ImageHoverInfo(index int) HoverInfo
+	// SetImageHovered marks one image as hovered, or clears the hover when
+	// index is negative. It reports whether the hover index changed.
+	SetImageHovered(index int) bool
+}
+
+// ImagePreviewMsg asks the UI to open the preview overlay for one image of
+// a message. It is emitted from the chat mouse handler.
+type ImagePreviewMsg struct {
+	ItemID string
+	Index  int
+}
+
+// ImageRegion is the on-screen rectangle of one image inside a message's
+// rendered output, in raw-render coordinates.
+type ImageRegion struct {
+	Index int
+	Line  int
+	Col   int
+	Cols  int
+	Rows  int
+}
+
 // imageLayout is the computed placement of one image part.
 type imageLayout struct {
 	part   message.BinaryContent
@@ -57,30 +91,13 @@ type imageLayout struct {
 	marker string
 }
 
-// imageContentID returns a content-addressed cache id for an image payload.
-// The UI image cache is keyed by this id plus the cell geometry, so the same
-// bytes at a different size are cached separately and distinct bytes never
-// share a slot.
-func imageContentID(bc message.BinaryContent) string {
-	sum := sha256.New()
-	_, _ = io.WriteString(sum, bc.MIMEType)
-	_, _ = sum.Write([]byte{0})
-	_, _ = sum.Write(bc.Data)
-	return "acp-" + hex.EncodeToString(sum.Sum(nil)[:16])
-}
-
-// imageMarker is the textual fallback shown when the terminal has no
-// graphics support, and while a graphics transmission is still in flight.
-func imageMarker(bc message.BinaryContent) string {
-	mime := bc.MIMEType
-	if mime == "" {
-		mime = "unknown"
+// previewName returns the display name of an image part, or "" when the
+// agent did not report one.
+func previewName(bc message.BinaryContent) string {
+	if bc.Path == "" {
+		return ""
 	}
-	w, h, ok := fimage.PixelSize(bc.Data)
-	if !ok {
-		return fmt.Sprintf("[image: %s]", mime)
-	}
-	return fmt.Sprintf("[image: %s, %dx%d]", mime, w, h)
+	return filepath.Base(bc.Path)
 }
 
 // imageIDs returns the content ids of the message's image parts, recomputing
@@ -103,7 +120,7 @@ func (a *AssistantMessageItem) imageIDs(parts []message.BinaryContent) []string 
 	lens := make([]int, len(parts))
 	mimes := make([]string, len(parts))
 	for i, part := range parts {
-		ids[i] = imageContentID(part)
+		ids[i] = fimage.ContentID(part.MIMEType, part.Data)
 		lens[i] = len(part.Data)
 		mimes[i] = part.MIMEType
 	}
@@ -127,7 +144,7 @@ func (a *AssistantMessageItem) imageLayouts(width int) []imageLayout {
 		layout := imageLayout{
 			part:   part,
 			id:     ids[i],
-			marker: imageMarker(part),
+			marker: fimage.Marker(part.MIMEType, part.Data),
 		}
 		if w, h, ok := fimage.PixelSize(part.Data); ok {
 			layout.cols, layout.rows = fimage.FitCells(
@@ -167,9 +184,12 @@ func (a *AssistantMessageItem) cachedImages(width int) string {
 
 	srcHash, extra := a.imageKeyForLayouts(layouts)
 	if a.imageSec.hit(width, srcHash, extra) {
+		// The section-relative regions were recorded with the cached
+		// render under the same key, so they are still valid.
 		return a.imageSec.out
 	}
-	out := a.renderImages(layouts)
+	out, regions := a.renderImages(layouts)
+	a.imageSectionRegions = regions
 	a.imageSec.store(width, srcHash, extra, out, 0)
 	return out
 }
@@ -211,20 +231,114 @@ func (a *AssistantMessageItem) imageKeyForLayouts(layouts []imageLayout) (uint64
 
 // renderImages draws the image section. Each image renders as terminal
 // graphics when supported and already uploaded, and as a textual marker
-// otherwise. Multiple images are separated by a blank line.
-func (a *AssistantMessageItem) renderImages(layouts []imageLayout) string {
+// otherwise. Multiple images are separated by a blank line. It also records
+// each block's rectangle relative to the start of the section, for preview
+// hit-testing.
+func (a *AssistantMessageItem) renderImages(layouts []imageLayout) (string, []ImageRegion) {
 	blocks := make([]string, 0, len(layouts))
-	for _, layout := range layouts {
-		block := layout.marker
-		if a.imagesEnabled() && layout.cols > 0 &&
-			fimage.HasTransmitted(layout.id, layout.cols, layout.rows) {
-			if rendered := a.imageSupport.Encoding.Render(layout.id, layout.cols, layout.rows); rendered != "" {
-				block = rendered
-			}
+	regions := make([]ImageRegion, 0, len(layouts))
+	line := 0
+	for i, layout := range layouts {
+		if i > 0 {
+			line++
 		}
+		block, cols, rows := a.renderImageBlock(layout)
+		regions = append(regions, ImageRegion{
+			Index: i,
+			Line:  line,
+			Col:   0,
+			Cols:  cols,
+			Rows:  rows,
+		})
 		blocks = append(blocks, block)
+		line += rows
 	}
-	return strings.Join(blocks, "\n\n")
+	return strings.Join(blocks, "\n\n"), regions
+}
+
+// renderImageBlock renders one image and reports the cell rectangle it
+// occupies. A block that is not yet transmitted, or that has no graphics
+// support, is the textual marker and occupies a single line.
+func (a *AssistantMessageItem) renderImageBlock(layout imageLayout) (block string, cols, rows int) {
+	block = layout.marker
+	cols = max(1, ansi.StringWidth(layout.marker))
+	rows = 1
+	if a.imagesEnabled() && layout.cols > 0 &&
+		fimage.HasTransmitted(layout.id, layout.cols, layout.rows) {
+		if rendered := a.imageSupport.Encoding.Render(layout.id, layout.cols, layout.rows); rendered != "" {
+			block = rendered
+			cols = layout.cols
+			rows = max(1, countLines(block))
+		}
+	}
+	return block, cols, rows
+}
+
+// setImageRegionOffset records the absolute line of each image inside the
+// assembled message content. offset is the line the image section starts on,
+// or -1 when the message has no images.
+func (a *AssistantMessageItem) setImageRegionOffset(offset int) {
+	a.imageRegions = a.imageRegions[:0]
+	if offset < 0 {
+		return
+	}
+	for _, region := range a.imageSectionRegions {
+		region.Line += offset
+		a.imageRegions = append(a.imageRegions, region)
+	}
+}
+
+// ImageAt returns the image part index at the given raw-render coordinates,
+// if one is there.
+func (a *AssistantMessageItem) ImageAt(x, y int) (int, bool) {
+	for _, region := range a.imageRegions {
+		if y >= region.Line && y < region.Line+max(1, region.Rows) &&
+			x >= region.Col && x < region.Col+region.Cols {
+			return region.Index, true
+		}
+	}
+	return 0, false
+}
+
+// PreviewImages returns the message's images for the preview overlay.
+func (a *AssistantMessageItem) PreviewImages() []fimage.Preview {
+	parts := a.message.BinaryContent()
+	images := make([]fimage.Preview, 0, len(parts))
+	for _, part := range parts {
+		images = append(images, fimage.Preview{
+			MIMEType: part.MIMEType,
+			Data:     part.Data,
+			Name:     previewName(part),
+		})
+	}
+	return images
+}
+
+// ImageHoverInfo implements [ImageHoverable].
+func (a *AssistantMessageItem) ImageHoverInfo(index int) HoverInfo {
+	images := a.PreviewImages()
+	if index < 0 || index >= len(images) {
+		return HoverInfo{}
+	}
+	image := images[index]
+	meta := "Click to preview"
+	if image.Name != "" {
+		meta = image.Name + " · " + meta
+	}
+	return HoverInfo{
+		Title:  fmt.Sprintf("Image #%d", index+1),
+		Detail: fimage.Describe(image),
+		Meta:   meta,
+	}
+}
+
+// SetImageHovered implements [ImageHoverable].
+func (a *AssistantMessageItem) SetImageHovered(index int) bool {
+	if a.imageHover == index {
+		return false
+	}
+	a.imageHover = index
+	return true
 }
 
 // ImageCmds implements [ImageTransmitter]. It returns one command per image

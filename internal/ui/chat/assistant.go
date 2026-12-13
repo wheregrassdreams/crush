@@ -260,6 +260,13 @@ type AssistantMessageItem struct {
 	imageIDsCache   []string
 	imageLensCache  []int
 	imageMimesCache []string
+	// imageSectionRegions holds each image block's rectangle relative to
+	// the start of the image section, and imageRegions the same rectangles
+	// shifted to the assembled message's line numbers.
+	imageSectionRegions []ImageRegion
+	imageRegions        []ImageRegion
+	// imageHover is the image index under the pointer, or -1.
+	imageHover int
 }
 
 var _ Expandable = (*AssistantMessageItem)(nil)
@@ -274,6 +281,7 @@ func NewAssistantMessageItem(sty *styles.Styles, message *message.Message, opts 
 		focusableMessageItem:     newFocusableMessageItem(v),
 		message:                  message,
 		sty:                      sty,
+		imageHover:               -1,
 	}
 	for _, opt := range opts {
 		if opt.ImageSupport != nil {
@@ -472,13 +480,19 @@ func (a *AssistantMessageItem) renderMessageContent(width int) (string, int) {
 
 	// Images render above the text that describes them. A message can
 	// carry several: each image is its own block, separated by a blank
-	// line.
+	// line. The image section's starting line is needed to map image
+	// rectangles from section-relative to message-relative coordinates.
+	imageOffset := -1
 	if images := a.cachedImages(width); images != "" {
 		if len(messageParts) > 0 {
+			imageOffset = lipgloss.Height(strings.Join(messageParts, "\n")) + 1
 			messageParts = append(messageParts, "")
+		} else {
+			imageOffset = 0
 		}
 		messageParts = append(messageParts, images)
 	}
+	a.setImageRegionOffset(imageOffset)
 
 	if content != "" {
 		if len(messageParts) > 0 {
@@ -1008,6 +1022,8 @@ func (a *AssistantMessageItem) clearCache() {
 	a.imageIDsCache = nil
 	a.imageLensCache = nil
 	a.imageMimesCache = nil
+	a.imageSectionRegions = nil
+	a.imageRegions = nil
 	a.streamingContent.Reset()
 	a.streamingThinking.Reset()
 	a.streamingPlan.Reset()

@@ -822,6 +822,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				assistant.ImageTransmitted()
 			}
 		}
+	case chat.ImagePreviewMsg:
+		cmds = append(cmds, m.openImagePreview(msg))
+	case dialog.ImagePreviewReadyMsg:
+		// The upload landed; repaint so the card shows the image instead
+		// of its fallback.
+		m.invalidateFrames()
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[workspace.RunComplete]:
@@ -1096,6 +1102,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateLayoutAndSize()
 		if m.state == uiChat && m.chat.Follow() {
 			m.chat.ScrollToBottom()
+		}
+		// Let an open overlay re-fit to the new screen; the image preview
+		// uploads a new size and returns the command through ActionCmd.
+		if m.dialog.HasDialogs() {
+			if cmd := m.handleDialogMsg(msg); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 	case tea.KeyboardEnhancementsMsg:
 		m.keyenh = msg
@@ -1596,6 +1609,34 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 	return m, tea.Batch(cmds...)
+}
+
+// openImagePreview opens the modal preview for one image of a message. The
+// image data was already decoded by the item for rendering, so opening is
+// cheap; the upload itself runs in the returned command.
+func (m *UI) openImagePreview(request chat.ImagePreviewMsg) tea.Cmd {
+	item := m.chat.MessageItem(request.ItemID)
+	if item == nil {
+		return nil
+	}
+	previewable, ok := item.(chat.ImageHoverable)
+	if !ok {
+		return nil
+	}
+	images := previewable.PreviewImages()
+	if len(images) == 0 {
+		return nil
+	}
+	// A click ends the pointer hover: the overlay owns the screen now.
+	m.clearChatHover()
+	m.dialog.CloseDialog(dialog.ImagePreviewID)
+	preview, cmd := dialog.NewImagePreview(m.com, images, request.Index, dialog.ImagePreviewOptions{
+		Support: &m.imageSupport,
+		Width:   m.caps.Columns,
+		Height:  m.caps.Rows,
+	})
+	m.dialog.OpenDialog(preview)
+	return cmd
 }
 
 // syncImageSupport refreshes the image capabilities chat items read from the
