@@ -379,6 +379,23 @@ func (m *Chat) Len() int {
 	return m.list.Len()
 }
 
+// ImageCmds returns the commands that upload image parts which have been
+// laid out but not yet transmitted. The UI drains this from its update tail
+// so a capability change, a resize, or a newly arrived image reaches the
+// terminal without any item doing IO on the update loop.
+func (m *Chat) ImageCmds() []tea.Cmd {
+	var cmds []tea.Cmd
+	width := m.list.Width()
+	for i := range m.list.Len() {
+		item, ok := m.list.ItemAt(i).(chat.ImageTransmitter)
+		if !ok {
+			continue
+		}
+		cmds = append(cmds, item.ImageCmds(width)...)
+	}
+	return cmds
+}
+
 // Restyle drops cached rendered output on every message item so it
 // re-renders with the current styles once drawn. Styles never change
 // layout, so the list keeps its heights and only visible items render on

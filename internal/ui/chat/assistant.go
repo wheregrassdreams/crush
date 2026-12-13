@@ -241,12 +241,31 @@ type AssistantMessageItem struct {
 	// from streamingContent because it renders through the plan
 	// renderer, whose cached prefix is not interchangeable.
 	streamingPlan streamingMarkdown
+
+	// imageSupport is shared with the UI and updated as terminal
+	// capability events arrive. Nil means images render as text markers.
+	imageSupport *ImageSupport
+	// imageSec caches the rendered image section. Its key folds the image
+	// content ids, the cell placement and the upload state.
+	imageSec assistantSection
+	// imageWidth is the last width the image section was laid out at.
+	// A zero value means the item has never rendered.
+	imageWidth int
+	// imageTried records uploads already attempted (including failures)
+	// so a render tick never retries an undecodable image forever.
+	imageTried map[string]bool
+	// imageIDsCache caches the content hash of each image part so
+	// streaming text does not re-hash the payload. The parallel lens and
+	// mime slices detect a changed part set.
+	imageIDsCache   []string
+	imageLensCache  []int
+	imageMimesCache []string
 }
 
 var _ Expandable = (*AssistantMessageItem)(nil)
 
 // NewAssistantMessageItem creates a new AssistantMessageItem.
-func NewAssistantMessageItem(sty *styles.Styles, message *message.Message) MessageItem {
+func NewAssistantMessageItem(sty *styles.Styles, message *message.Message, opts ...ItemOptions) MessageItem {
 	v := list.NewVersioned()
 	a := &AssistantMessageItem{
 		Versioned:                v,
@@ -255,6 +274,11 @@ func NewAssistantMessageItem(sty *styles.Styles, message *message.Message) Messa
 		focusableMessageItem:     newFocusableMessageItem(v),
 		message:                  message,
 		sty:                      sty,
+	}
+	for _, opt := range opts {
+		if opt.ImageSupport != nil {
+			a.imageSupport = opt.ImageSupport
+		}
 	}
 
 	// Summary messages are generated outside a regular turn, so the turn
@@ -389,6 +413,7 @@ func (a *AssistantMessageItem) prefixCacheKey(cappedWidth int) uint64 {
 	thinkSrc, thinkExtra := a.thinkingKey()
 	contentSrc, contentExtra := a.contentKey()
 	errSrc, errExtra := a.errorKey()
+	imgSrc, imgExtra := a.imageKey(cappedWidth)
 	h := fnv.New64a()
 	var buf [8]byte
 	writeU64 := func(v uint64) {
@@ -404,6 +429,8 @@ func (a *AssistantMessageItem) prefixCacheKey(cappedWidth int) uint64 {
 	writeU64(contentExtra)
 	writeU64(errSrc)
 	writeU64(errExtra)
+	writeU64(imgSrc)
+	writeU64(imgExtra)
 	writeU64(a.compositionKey())
 	fingerprint := h.Sum64()
 	var focusBit uint64
@@ -443,8 +470,18 @@ func (a *AssistantMessageItem) renderMessageContent(width int) (string, int) {
 		messageParts = append(messageParts, a.cachedThinking(width))
 	}
 
+	// Images render above the text that describes them. A message can
+	// carry several: each image is its own block, separated by a blank
+	// line.
+	if images := a.cachedImages(width); images != "" {
+		if len(messageParts) > 0 {
+			messageParts = append(messageParts, "")
+		}
+		messageParts = append(messageParts, images)
+	}
+
 	if content != "" {
-		if thinking != "" {
+		if len(messageParts) > 0 {
 			messageParts = append(messageParts, "")
 		}
 		messageParts = append(messageParts, a.cachedContent(width))
@@ -967,6 +1004,10 @@ func (a *AssistantMessageItem) clearCache() {
 	a.thinkingSec.reset()
 	a.contentSec.reset()
 	a.errorSec.reset()
+	a.imageSec.reset()
+	a.imageIDsCache = nil
+	a.imageLensCache = nil
+	a.imageMimesCache = nil
 	a.streamingContent.Reset()
 	a.streamingThinking.Reset()
 	a.streamingPlan.Reset()

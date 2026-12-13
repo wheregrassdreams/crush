@@ -10,6 +10,7 @@ package workspace
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1274,23 +1275,15 @@ func (w *ACPWorkspace) pump(sessionID string) {
 func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emit bool) {
 	switch {
 	case u.AgentMessageChunk != nil:
-		text := contentText(u.AgentMessageChunk.Content)
-		if text == "" {
-			return
-		}
-		w.appendText(sessionID, message.Assistant, text, false, emit)
+		w.applyAgentChunk(sessionID, u.AgentMessageChunk.Content, false, emit)
 	case u.AgentThoughtChunk != nil:
-		text := contentText(u.AgentThoughtChunk.Content)
-		if text == "" {
-			return
-		}
-		w.appendText(sessionID, message.Assistant, text, true, emit)
+		w.applyAgentChunk(sessionID, u.AgentThoughtChunk.Content, true, emit)
 	case u.UserMessageChunk != nil:
 		// Live prompts are rendered locally, so only replay rebuilds them.
 		// w.replay is cleared once the replayed transcript is applied; a
 		// live echo afterwards must not duplicate the prompt.
 		if w.isReplaying(sessionID) {
-			w.appendReplayUser(sessionID, contentText(u.UserMessageChunk.Content), emit)
+			w.applyReplayUserChunk(sessionID, u.UserMessageChunk.Content, emit)
 		}
 	case u.ToolCall != nil:
 		w.applyToolCall(sessionID, u.ToolCall, emit)
@@ -1370,6 +1363,107 @@ func contentText(block acpsdk.ContentBlock) string {
 		return block.Text.Text
 	}
 	return ""
+}
+
+// contentImage decodes the payload of an image content block. Agents send
+// images base64-encoded, either padded or raw, so both forms are accepted.
+// Undecodable data is dropped with a warning instead of failing the turn.
+func contentImage(block acpsdk.ContentBlock) (message.BinaryContent, bool) {
+	if block.Image == nil || block.Image.Data == "" {
+		return message.BinaryContent{}, false
+	}
+	data, err := base64.StdEncoding.DecodeString(block.Image.Data)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(block.Image.Data)
+	}
+	if err != nil {
+		slog.Warn("ACP: dropping undecodable image content",
+			"mime", block.Image.MimeType, "error", err)
+		return message.BinaryContent{}, false
+	}
+	if len(data) == 0 {
+		return message.BinaryContent{}, false
+	}
+	return message.BinaryContent{
+		Path:     "",
+		MIMEType: block.Image.MimeType,
+		Data:     data,
+	}, true
+}
+
+// applyAgentChunk folds one streamed agent content block into the message
+// being streamed. Text and image blocks share the same message, so an agent
+// that sends an image before its explanation keeps both.
+func (w *ACPWorkspace) applyAgentChunk(sessionID string, block acpsdk.ContentBlock, reasoning bool, emit bool) {
+	if text := contentText(block); text != "" {
+		w.appendText(sessionID, message.Assistant, text, reasoning, emit)
+	}
+	if reasoning {
+		// Reasoning is text-only; an image in a thought chunk has no
+		// sensible rendering, so it is ignored.
+		return
+	}
+	if image, ok := contentImage(block); ok {
+		w.appendImage(sessionID, message.Assistant, image, emit)
+	}
+}
+
+// applyReplayUserChunk rebuilds one replayed user content block.
+func (w *ACPWorkspace) applyReplayUserChunk(sessionID string, block acpsdk.ContentBlock, emit bool) {
+	if text := contentText(block); text != "" {
+		w.appendReplayUser(sessionID, text, emit)
+	}
+	if image, ok := contentImage(block); ok {
+		w.appendReplayImage(sessionID, image, emit)
+	}
+}
+
+// appendImage attaches an image part to the last message with the given
+// role, creating it during replay when the transcript has none yet.
+func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, image message.BinaryContent, emit bool) {
+	w.mu.Lock()
+	var idx int
+	switch role {
+	case message.Assistant:
+		idx = w.lastAssistantLocked(sessionID)
+	case message.User:
+		idx = w.lastUserLocked(sessionID)
+	default:
+		w.mu.Unlock()
+		return
+	}
+	if idx < 0 && w.replay[sessionID] {
+		w.messages[sessionID] = append(w.messages[sessionID], message.Message{
+			ID:        w.nextID("msg"),
+			Role:      role,
+			SessionID: sessionID,
+			CreatedAt: time.Now().Unix(),
+		})
+		idx = len(w.messages[sessionID]) - 1
+	}
+	if idx < 0 {
+		w.mu.Unlock()
+		return
+	}
+	msg := &w.messages[sessionID][idx]
+	msg.Parts = append(msg.Parts, image)
+	msg.UpdatedAt = time.Now().Unix()
+	snapshot := *msg
+	w.mu.Unlock()
+	if emit {
+		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
+	}
+}
+
+// lastUserLocked returns the index of the most recent user message.
+func (w *ACPWorkspace) lastUserLocked(sessionID string) int {
+	msgs := w.messages[sessionID]
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == message.User {
+			return i
+		}
+	}
+	return -1
 }
 
 // lastAssistant returns the index of the assistant message being streamed.
@@ -1729,6 +1823,13 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
 	}
+}
+
+// appendReplayImage rebuilds an image part on the replayed user prompt. The
+// image block can arrive before or after its text block, so it attaches to
+// the most recent user message instead of opening a new turn.
+func (w *ACPWorkspace) appendReplayImage(sessionID string, image message.BinaryContent, emit bool) {
+	w.appendImage(sessionID, message.User, image, emit)
 }
 
 // permissionTimeoutFromEnv reads ACP_PERMISSION_TIMEOUT_SECONDS, defaulting

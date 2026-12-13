@@ -452,7 +452,7 @@ func formatHypercreditSavings(v float64) string {
 //
 // For assistant messages with tool calls, pass a toolResults map to link results.
 // Use BuildToolResultMap to create this map from all messages in a session.
-func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults map[string]message.ToolResult, workingDir string) []MessageItem {
+func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults map[string]message.ToolResult, workingDir string, opts ...ItemOptions) []MessageItem {
 	switch msg.Role {
 	case message.User:
 		if msg.Content().Hidden {
@@ -475,7 +475,7 @@ func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults m
 	case message.Assistant:
 		var items []MessageItem
 		if ShouldRenderAssistantMessage(msg) {
-			items = append(items, NewAssistantMessageItem(sty, msg))
+			items = append(items, NewAssistantMessageItem(sty, msg, opts...))
 		}
 		for _, tc := range msg.ToolCalls() {
 			var result *message.ToolResult
@@ -516,7 +516,7 @@ func ShouldRenderAssistantMessage(msg *message.Message) bool {
 	// A tool-only turn renders no assistant body, but an error, refusal,
 	// or truncation banner still has to appear, so those finishes force
 	// the message to render.
-	return !hasToolCalls || content != "" || thinking != "" || msg.IsThinking() || msg.IsErrorLike() || msg.IsTruncated() || isCancelled
+	return !hasToolCalls || content != "" || thinking != "" || len(msg.BinaryContent()) > 0 || msg.IsThinking() || msg.IsErrorLike() || msg.IsTruncated() || isCancelled
 }
 
 // BuildToolResultMap creates a map of tool call IDs to their results from a list of messages.

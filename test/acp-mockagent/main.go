@@ -38,6 +38,11 @@ var metaEcho = envOr("ACP_MOCK_META", "") == "1"
 // chunkDelay paces the streamed reply so clients can be cancelled mid-turn.
 var chunkDelay = time.Duration(envInt("ACP_MOCK_CHUNK_DELAY_MS", 20)) * time.Millisecond
 
+// redSquarePNG is an 8x8 opaque red PNG, base64-encoded. The agent emits it
+// as an image content block when the prompt contains "image:", which lets a
+// client exercise inbound image rendering without a real model.
+const redSquarePNG = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII="
+
 func envInt(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		var n int
@@ -357,6 +362,12 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	}
 	a.mu.Unlock()
 
+	// Exercise inbound image rendering: the image block lands before the
+	// text reply, the way a vision model reports what it is looking at.
+	if err := a.emitInboundImage(turnCtx, sid, prompt); err != nil {
+		return acp.PromptResponse{}, err
+	}
+
 	// Stream the answer in small chunks so the client must render
 	// incrementally.
 	for _, part := range chunk(answer, 24) {
@@ -376,6 +387,19 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	}
 
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+// emitInboundImage sends one small PNG when the prompt asks for an image.
+func (a *agent) emitInboundImage(ctx context.Context, sid acp.SessionId, prompt string) error {
+	if !strings.Contains(prompt, "image:") {
+		return nil
+	}
+	return a.conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+			Content: acp.ImageBlock(redSquarePNG, "image/png"),
+		}},
+	})
 }
 
 // runDemoTool emits one tool call and asks the client for permission. It

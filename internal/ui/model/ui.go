@@ -305,6 +305,11 @@ type UI struct {
 	// caps hold different terminal capabilities that we query for.
 	caps common.Capabilities
 
+	// imageSupport is the live image capability set shared with chat
+	// items. Items hold a pointer to it so a late Kitty graphics report
+	// still upgrades images already in the transcript.
+	imageSupport chat.ImageSupport
+
 	// Editor components
 	textarea textarea.Model
 
@@ -773,6 +778,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.beginFrameUpdate()
 	// Update terminal capabilities
 	m.caps.Update(msg)
+	if m.chat != nil && m.syncImageSupport() {
+		// A capability flip changes how images render (markers vs
+		// graphics): drop the cached frames so the transcript redraws.
+		m.chat.Restyle()
+		m.invalidateFrames()
+	}
 	m.trackTurnOutcome(msg)
 	switch msg := msg.(type) {
 	case tea.EnvMsg:
@@ -789,6 +800,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.notifyWindowFocused = true
 	case tea.BlurMsg:
 		m.notifyWindowFocused = false
+	case chat.ImageTransmittedMsg:
+		if item := m.chat.MessageItem(msg.ItemID); item != nil {
+			if assistant, ok := item.(*chat.AssistantMessageItem); ok {
+				assistant.ImageTransmitted()
+			}
+		}
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[workspace.RunComplete]:
@@ -1508,6 +1525,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// sole place the clock is armed so a tick never sits inside a caller's
 	// tea.Sequence.
 	if m.state == uiChat {
+		// Any update may have laid out a message with images that still
+		// need uploading. Items report only in-flight work, so this is a
+		// cheap no-op for image-free transcripts.
+		cmds = append(cmds, m.chat.ImageCmds()...)
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1522,6 +1543,30 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 	return m, tea.Batch(cmds...)
+}
+
+// syncImageSupport refreshes the image capabilities chat items read from the
+// shared ImageSupport pointer. It reports whether the set changed, so the
+// caller can drop cached fallback renders.
+func (m *UI) syncImageSupport() bool {
+	prev := m.imageSupport
+	m.imageSupport.Graphics = m.caps.SupportsKittyGraphics() || m.caps.SupportsSixelGraphics()
+	if m.caps.SupportsKittyGraphics() {
+		m.imageSupport.Encoding = fimage.EncodingKitty
+	} else {
+		m.imageSupport.Encoding = fimage.EncodingBlocks
+	}
+	cellW, cellH := m.caps.CellSize()
+	m.imageSupport.CellSize = fimage.CellSize{Width: cellW, Height: cellH}
+	_, m.imageSupport.Tmux = m.caps.Env.LookupEnv("TMUX")
+	return m.imageSupport != prev
+}
+
+// chatItemOptions returns the constructor options every chat message item
+// gets. The image support pointer is shared, not copied, so capability
+// events apply to items that already exist.
+func (m *UI) chatItemOptions() chat.ItemOptions {
+	return chat.ItemOptions{ImageSupport: &m.imageSupport}
 }
 
 // ensureAnimating arms the shared clock while a visible transcript item is
@@ -1570,15 +1615,15 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 		switch msg.Role {
 		case message.User:
 			m.lastUserMessageTime = msg.CreatedAt
-			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir())...)
+			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir(), m.chatItemOptions())...)
 		case message.Assistant:
-			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir())...)
+			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir(), m.chatItemOptions())...)
 			if chat.ShouldShowAssistantInfo(msg) {
 				infoItem := chat.NewAssistantInfoItem(m.com.Styles, msg, m.com.Config(), time.Unix(m.lastUserMessageTime, 0))
 				items = append(items, infoItem)
 			}
 		default:
-			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir())...)
+			items = append(items, chat.ExtractMessageItems(m.com.Styles, msg, toolResultMap, m.com.Workspace.WorkingDir(), m.chatItemOptions())...)
 		}
 	}
 
@@ -1657,11 +1702,11 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 			return nil
 		}
 		m.lastUserMessageTime = msg.CreatedAt
-		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
+		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir(), m.chatItemOptions())
 		m.chat.AppendMessages(items...)
 		m.chat.ScrollToBottom()
 	case message.Assistant:
-		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
+		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir(), m.chatItemOptions())
 		m.setMessagePlanFlags(items)
 		m.chat.AppendMessages(items...)
 		if m.chat.Follow() {
