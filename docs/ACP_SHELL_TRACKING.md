@@ -14,7 +14,8 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
-| V6a | frontend cutover | `toolmeta`, `bang`, `contextfiles`, ACP-only TUI | **packages ready** (`fda84ed`); wiring pending | `bang`/`contextfiles`/`envexpand` merged, not wired |
+| V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
+| V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot, delete `AppWorkspace` usage | **planned** | must precede V6b |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
 | V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
@@ -196,6 +197,30 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### V6a-1 — `!` and context files (`c3105be`, merged)
+
+- `Workspace.AgentRunShellCommand` lost `isFirstMessage`; `ACPWorkspace` runs
+  `!` through `bang.Runner` (cwd/env persist, output stored as a local
+  `message.ShellCommand` and never sent to the agent, cancel kills the child
+  process group only).
+- Context files load per session and go into `session/new.systemPrompt`
+  (append) only when the agent advertises
+  `AgentCapabilities.SessionCapabilities.SystemPrompt`; `session/load` sends
+  none, so no double append. `acp.WithSystemPrompt` is now gated too (it was
+  an unconditional spec violation).
+- `contextfiles.Load` grew a variadic `extraPaths` for `options.context_paths`;
+  defaults are deduped.
+- Mock agent advertises the capability (unless `ACP_MOCK_NO_SYSTEM_PROMPT=1`)
+  and prefixes replies with `[sysprompt=…]`.
+- Corrections: `bang.New(dataDir)` and `Run(ctx, session, cmd, onProgress)`
+  (no width); `contextfiles` returns one rendered block, not two lists. A real
+  bug was fixed in `bang`: `PWD` was filtered, so `cd /tmp` then `pwd` resolved
+  through `getcwd` to `/private/tmp`; state now keeps `PWD` when it names the
+  persisted directory.
+- Left: a session created by an older agent has no context files (prompt is
+  only sent on `session/new`); `toolmeta` carve and the ACP-only boot are
+  V6a-2.
 
 ### V5a — models and auth (`5b533d9`, merged `947ba87`)
 
