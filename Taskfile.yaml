@@ -61,14 +61,6 @@ tasks:
       - task: build
       - "./crush{{exeExt}} {{.CLI_ARGS}} {{if .RACE}}2>race.log{{end}}"
 
-  run:catwalk:
-    desc: Run build with local Catwalk
-    env:
-      CATWALK_URL: http://localhost:8080
-    cmds:
-      - task: build
-      - ./crush{{exeExt}} {{.CLI_ARGS}}
-
   run:onboarding:
     desc: Run build with custom config to test onboarding
     env:
@@ -143,21 +135,6 @@ tasks:
     cmds:
       - go tool pprof -http :6061 'http://localhost:6060/debug/pprof/allocs'
 
-  schema:
-    desc: Generate JSON schema for configuration
-    cmds:
-      - go run main.go schema > schema.json
-      - echo "Generated schema.json"
-    generates:
-      - schema.json
-
-  hyper:
-    desc: Update Hyper embedded provider.json
-    cmds:
-      - go generate ./internal/agent/hyper/...
-    generates:
-      - ./internal/agent/hyper/provider.json
-
   release:
     desc: Create and push a new tag following semver
     vars:
@@ -185,19 +162,3 @@ tasks:
       - git tag -d nightly || true
       - git fetch --tags
 
-  deps:
-    desc: Update Fantasy and Catwalk
-    env:
-      # The Go proxy takes a bit of time to see the latest release. Setting
-      # these bypass it to ensure we can update to a release from a minute ago.
-      GOPROXY: direct
-      GONOSUMDB: charm.land/*
-    cmds:
-      - go get charm.land/fantasy@latest
-      - go get charm.land/catwalk/v3@latest
-      - go mod tidy
-
-  sqlc:
-    desc: Generate code using SQLC
-    cmds:
-      - sqlc generate

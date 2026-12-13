@@ -31,7 +31,6 @@
             git # Version control
             gh # GitHub CLI
             svu # Semantic version utility
-            sqlc # SQL code generator
           ];
 
           shellHook = ''
