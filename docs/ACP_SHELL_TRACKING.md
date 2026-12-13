@@ -14,7 +14,9 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5 | providers / auth | migrate to config options + `authenticate` | inventory | fantasy/oauth/api-key UI go |
 | V6 | agent runtime | delete; rebuild `!`; `systemPrompt` | planned | biggest deletion |
-| V7 | persistence | migrate `session/list` + `load`; derive modified files | inventory | SQLite and tracker go |
+| V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
+| V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
+| F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **in progress** (worktree `crush-acp-f1`) | prerequisite for V7a |
 
 ## Parallelism rules
 
@@ -56,6 +58,34 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
   `null` and breaks an ACP e2e fixture.
 - Env/arg/url/header expansion stays client-side: ACP performs no expansion, so
   the `Resolved*` helpers survive V3a.
+
+### V7 (sessions/persistence)
+
+- Split **V7a** (UI/workspace/cmd migrate, build green) and **V7b** (delete
+  `internal/db`, history, tracker; blocked on V6 because `agent`/`app`/`acp
+  server` still read them).
+- Bugs found in the current ACP workspace, worth fixing before the UI work:
+  - `CreateSession` writes `UnixMilli` while the session UI formats seconds
+    (`time.Unix(UpdatedAt, 0)`), so rows render as year ~57000.
+  - `mergeAgentSessions` skips IDs already known, so agent titles and
+    `UpdatedAt`/`Cwd` never reach the UI; `ListSessions` is oldest-first, so
+    `-C` resumes the oldest session.
+  - `Initialize` discards `AgentCapabilities`, so `loadSession`/`list`/
+    `delete` cannot be gated; a `-32601` becomes a dead sessions dialog.
+  - Replay is broken under load: the pump starts after `session/load`, the
+    per-session channel silently drops when full, `replay` is never reset (a
+    live user chunk duplicates the prompt), and `loaded` is set before the RPC
+    so one failure bricks the session.
+  - `resumeCommand` omits `--acp-agent`, so relaunch falls back to the local
+    backend.
+  - `session_info_update` is unhandled and the UI always passes the title
+    "New Session".
+  - Modified files: `ACPWorkspace` ignores `ToolCall.Locations`, `Kind` and
+    `ToolCallContent.Diff`.
+- Prompt history currently scans every session; replacement is one JSONL in
+  the data directory (`internal/prompthistory`).
+- Deletions ≈ −7.2k LOC; `internal/message/message.go` is entirely the SQL
+  service and goes, while `Message` lives in `content.go`.
 
 ## Completed slices
 
