@@ -9,7 +9,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 |---|---|---|---|---|
 | V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
 | V2 | LSP | delete full vertical (≈5.5k LOC) | **done** (`41428e3`) | net −5,865 LOC; local diagnostics deferred post-V7 |
-| V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
+| V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **done** (`1c2471a`) | net −2,252 LOC; config editor; no mid-session changes |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
@@ -197,6 +197,50 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### V3a — MCP config goes to the agent (`1c2471a`)
+
+- `session/new` now carries the configured servers (`mcpServers`) instead of
+  an empty slice, and `session/load` re-sends the same complete list (per
+  spec, so reopening a session re-applies the current config). The mapper
+  `buildMcpServers` is pure: stdio/http/sse mapping, `disabled` entries
+  omitted, transport gate from `Initialize`'s `McpCapabilities`, and an
+  always-non-nil slice (nil marshals to `null` and breaks the e2e fixtures).
+  Resolution failures abort the session; skipped entries log one warning.
+- `Initialize` captures the agent's MCP capabilities, `MCPSetServerConfigDisabled`
+  is store-backed (ACP may have no store and returns `ErrACPUnsupported`), and
+  `SetConfigField(s)`/`RemoveConfigField` now persist `options.*` and `mcp.*`
+  instead of silently dropping them. `Config()` reads through the store, so
+  the editor sees its own writes.
+- `Workspace` shrank from 17 MCP methods to `MCPSetServerConfigDisabled` +
+  `MCPTransportSupport`; `MCPResourceContents` is gone. `AppWorkspace` keeps
+  only those two, so the legacy runtime still compiles (dies in V6).
+- Deleted the whole frontend surface: MCP status/toggles/auth/channels dialogs
+  and models, the Docker catalog renderer and commands, channel message
+  rendering/injection, MCP prompt tabs and palette entries, and `@` resource
+  completion. Landing/sidebar/compact details now show only Files and Skills
+  (local mode); ACP mode renders no MCP/channel column at all.
+- New `dialog/mcp_config.go` + `model/mcp_config.go`: "MCP Servers" in the
+  palette. Add/edit/toggle/delete through `SetConfigFields` /
+  `RemoveConfigField` / `MCPSetServerConfigDisabled`; name, transport,
+  command/args/env or url/headers/disabled are editable. Every screen carries
+  "Changes apply to new sessions. A running session keeps its servers.";
+  unsupported transports stay listed with the reason ("not sent").
+- Proof: `test/acp-mockagent` records `NewSessionRequest.McpServers` and
+  prefixes replies with `[mcp=N]`. `TestACPWorkspaceMCPServersPayload` loads a
+  three-entry config and asserts `[mcp=2]` (the disabled entry is absent),
+  running against `ACP_ECHO_AGENT`.
+- Tests: 10 `TestBuildMCPServers*` cases (stdio/http/sse, gating, disabled,
+  unknown transport, empty-but-non-nil, resolution), dialog add/cycle/toggle/
+  delete/validation/round-trip/draw, and editor field mapping.
+- Residual risks: edits only reach the agent at the next `session/new` (ACP
+  has no mid-session server add/remove); MCP OAuth is the agent's concern and
+  the client no longer offers it; deprecated config keys (`oauth`,
+  `channel_enabled`, tool filters, timeout) are still decoded but otherwise
+  ignored until V3b; channel events are no longer subscribed by the UI even
+  though `RoutesChannelEvents`/`AgentRunChannel` remain on the interface for
+  V6. Runtime deletion (`internal/agent/tools/mcp`, OAuth, DB overrides) is
+  V3b.
 
 ### V7a — sessions, prompt history, modified files (`3bcbbdb`)
 
