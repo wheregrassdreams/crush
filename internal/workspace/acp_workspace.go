@@ -27,6 +27,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	acp "github.com/charmbracelet/crush/internal/acpclient"
+	"github.com/charmbracelet/crush/internal/agents"
 	"github.com/charmbracelet/crush/internal/bang"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/contextfiles"
@@ -89,6 +90,16 @@ type ACPWorkspace struct {
 
 	// agentName is the display name the agent reported during initialize.
 	agentName string
+	// agentInfo is the full identity and raw _meta captured from the
+	// initialize response. It is written once during the handshake,
+	// before the workspace is shared, and read-only afterwards.
+	agentInfo AgentInfo
+	// agentProfile is the presentation profile detected from the reported
+	// name. NativeQueue on it is set only from the negotiated extensions.
+	agentProfile *agents.Profile
+	// agentExtensions holds the extension names the agent echoed in
+	// _meta.crush.extensions and the client declared.
+	agentExtensions []string
 	// auth holds the authentication methods the agent advertised during
 	// initialize. It is written once during the handshake and read-only
 	// afterwards.
@@ -229,9 +240,26 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		PromptImages: resp.AgentCapabilities.PromptCapabilities.Image,
 	}
 	w.agentName = ""
+	w.agentInfo = AgentInfo{
+		// Keep both _meta maps raw: the response-level one carries the
+		// extension echo, the capability-level one lets the frontend
+		// inspect anything an agent attaches to agentCapabilities.
+		Meta:             cloneMeta(resp.Meta),
+		CapabilitiesMeta: cloneMeta(resp.AgentCapabilities.Meta),
+	}
 	if resp.AgentInfo != nil {
 		w.agentName = resp.AgentInfo.Name
+		w.agentInfo.Name = resp.AgentInfo.Name
+		if resp.AgentInfo.Title != nil {
+			w.agentInfo.Title = *resp.AgentInfo.Title
+		}
+		w.agentInfo.Version = resp.AgentInfo.Version
 	}
+	// Identity only selects presentation hints. The queue flag comes from the
+	// extension echo below, never from the name.
+	w.agentProfile = agents.Detect(resp.AgentInfo, agents.MetaJSON(w.agentInfo.Meta))
+	w.agentExtensions = agents.Extensions(agents.MetaJSON(w.agentInfo.Meta))
+	w.agentProfile.NativeQueue = agents.NativeQueue(agents.MetaJSON(w.agentInfo.Meta))
 	w.auth = authMethodsFromACP(resp.AuthMethods)
 	w.mcpSupport = MCPTransportSupport{
 		Stdio: true,
@@ -262,6 +290,10 @@ func (w *ACPWorkspace) Capabilities() Capabilities { return w.caps }
 // a compliant agent then sends no subagent_update at all.
 func clientCapabilities() acpsdk.ClientCapabilities {
 	return acpsdk.ClientCapabilities{
+		// Declare the client's extensions in the "crush" _meta namespace.
+		// The agent opts in by echoing the names it supports; nothing is
+		// assumed from its name.
+		Meta: agents.ClientMeta(),
 		Session: &acpsdk.ClientSessionCapabilities{
 			ConfigOptions: &acpsdk.SessionConfigOptionsCapabilities{
 				Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
