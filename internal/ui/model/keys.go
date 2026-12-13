@@ -67,6 +67,11 @@ type KeyMap struct {
 		ScrollRight    key.Binding
 		FocusSidebar   key.Binding
 		FocusChat      key.Binding
+		// FocusMessage moves the keyboard cursor between messages and
+		// Activate runs the focused item's default action (expand a tool
+		// card).
+		FocusMessage key.Binding
+		Activate     key.Binding
 	}
 
 	Initialize struct {
@@ -309,6 +314,14 @@ func DefaultKeyMap() KeyMap {
 	km.Chat.FocusChat = key.NewBinding(
 		key.WithKeys("h", "left"),
 		key.WithHelp("h/←", "focus chat"),
+	)
+	km.Chat.FocusMessage = key.NewBinding(
+		key.WithKeys("ctrl+n", "ctrl+p"),
+		key.WithHelp("ctrl+n/p", "messages"),
+	)
+	km.Chat.Activate = key.NewBinding(
+		key.WithKeys("enter"),
+		key.WithHelp("enter", "expand"),
 	)
 	km.Initialize.Yes = key.NewBinding(
 		key.WithKeys("y", "Y"),

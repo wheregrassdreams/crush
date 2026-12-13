@@ -1118,7 +1118,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// A click starts a selection/focus interaction; it is not hover.
+		// Drop the keyboard message cursor first: a click on a message
+		// re-establishes it on that item, a click elsewhere leaves none.
 		m.clearChatHover()
+		m.chat.ClearMessageFocus()
 
 		// Clicking a modified-file row opens it in the external editor.
 		if m.state == uiChat && !m.isCompact {
@@ -2833,6 +2836,18 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		case uiFocusMain:
 			switch {
+			case key.Matches(msg, m.keyMap.Chat.ClearHighlight):
+				m.chat.ClearMessageFocus()
+			case key.Matches(msg, m.keyMap.Chat.FocusMessage):
+				delta := 1
+				if msg.String() == "ctrl+p" {
+					delta = -1
+				}
+				if m.chat.FocusMessage(delta) {
+					m.markScrollOnly()
+				}
+			case key.Matches(msg, m.keyMap.Chat.Activate):
+				m.chat.ToggleFocusedToolExpanded()
 			case key.Matches(msg, m.keyMap.ShiftTab):
 				if cmd := m.toggleInputMode(); cmd != nil {
 					cmds = append(cmds, cmd)
@@ -3190,6 +3205,9 @@ func (m *UI) handleChatHover(msg tea.MouseMotionMsg) {
 
 	if m.chat.SetHover(x, y) {
 		m.invalidateFrames()
+		// Hover wins visually: resting on a different message drops the
+		// keyboard cursor rather than moving it to the pointer.
+		m.chat.ClearMessageFocusIfHoveredElsewhere()
 	}
 	// Hover is the only thing this update changed; the chat's render state
 	// (including the tooltip cell) keys the cached frames.
@@ -3414,6 +3432,8 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.UpDownOneItem,
 				k.Chat.PageUp,
 				k.Chat.PageDown,
+				k.Chat.FocusMessage,
+				k.Chat.Activate,
 				k.Chat.Copy,
 			)
 			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
@@ -3575,6 +3595,8 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.Chat.FocusSidebar,
 				},
 				[]key.Binding{
+					k.Chat.FocusMessage,
+					k.Chat.Activate,
 					k.Chat.Copy,
 					k.Chat.ClearHighlight,
 				},
@@ -4737,6 +4759,7 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 
 // sendMessageInternal can hide a generated continuation from the chat.
 func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...message.Attachment) tea.Cmd {
+	m.chat.ClearMessageFocus()
 	if err := m.com.Workspace.AgentReadyErr(); err != nil {
 		return util.ReportError(err)
 	}

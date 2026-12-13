@@ -902,6 +902,163 @@ func (m *Chat) MessageItemAt(i int) chat.MessageItem {
 	return item
 }
 
+// FocusMessage moves the keyboard message cursor by delta focusable message
+// items, skipping separators and non-focusable info items, and clamping at
+// the ends (no wrap). On first use the cursor starts at the hovered item when
+// there is one, otherwise at the last message in view.
+//
+// It returns whether the cursor moved (or appeared). The focused message is
+// scrolled fully into view; focusing the last message re-enables follow so a
+// streaming tail stays visible.
+func (m *Chat) FocusMessage(delta int) bool {
+	if delta == 0 || m.list.Len() == 0 {
+		return false
+	}
+
+	changed := false
+	if m.list.Selected() < 0 {
+		base := -1
+		if m.hoverItem >= 0 && m.isSelectable(m.hoverItem) {
+			base = m.hoverItem
+		} else {
+			base = m.lastSelectableInView()
+		}
+		if base < 0 {
+			return false
+		}
+		m.list.SetSelected(base)
+		changed = true
+	}
+
+	step := 1
+	if delta < 0 {
+		step = -1
+		delta = -delta
+	}
+	for range delta {
+		next := m.nextSelectable(m.list.Selected(), step)
+		if next < 0 {
+			break // Clamp at the ends instead of wrapping.
+		}
+		m.list.SetSelected(next)
+		changed = true
+	}
+
+	if changed {
+		m.scrollMessageFocusIntoView()
+	}
+	return changed
+}
+
+// ClearMessageFocus removes the keyboard message cursor. It reports whether
+// a cursor was active.
+func (m *Chat) ClearMessageFocus() bool {
+	if m.list.Selected() < 0 {
+		return false
+	}
+	m.list.SetSelected(-1)
+	return true
+}
+
+// ClearMessageFocusIfHoveredElsewhere drops the keyboard cursor when the
+// pointer rests on a different message. The hovered item keeps the accent,
+// so hover wins visually without moving focus to the pointer.
+func (m *Chat) ClearMessageFocusIfHoveredElsewhere() {
+	if m.hoverItem < 0 {
+		return
+	}
+	if selected := m.list.Selected(); selected >= 0 && selected != m.hoverItem {
+		m.list.SetSelected(-1)
+	}
+}
+
+// ToggleFocusedToolExpanded toggles the focused tool card, the same
+// expand/collapse path a click uses. Enter on any other item is a no-op.
+func (m *Chat) ToggleFocusedToolExpanded() bool {
+	item := m.list.SelectedItem()
+	if item == nil {
+		return false
+	}
+	if _, ok := item.(chat.ToolMessageItem); !ok {
+		return false
+	}
+	expandable, ok := item.(chat.Expandable)
+	if !ok {
+		return false
+	}
+	wasFollowing := m.follow
+	expandable.ToggleExpanded()
+	if wasFollowing {
+		m.ScrollToBottom()
+	}
+	return true
+}
+
+// scrollMessageFocusIntoView keeps the message cursor on screen. The last
+// message re-enables follow mode so a streaming reply stays visible while it
+// grows; other messages use the list's ensure-visible logic.
+func (m *Chat) scrollMessageFocusIntoView() {
+	idx := m.list.Selected()
+	if idx < 0 {
+		return
+	}
+	if idx == m.list.Len()-1 {
+		m.follow = true
+		m.ScrollToBottom()
+		return
+	}
+	m.ScrollToSelected()
+}
+
+// lastSelectableInView returns the last focusable message in the viewport,
+// or -1.
+func (m *Chat) lastSelectableInView() int {
+	startIdx, endIdx := m.list.VisibleItemIndices()
+	for i := endIdx; i >= startIdx; i-- {
+		if m.isSelectable(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// nextSelectable walks from idx in direction step until it finds a focusable
+// message. It returns -1 at the list edge.
+func (m *Chat) nextSelectable(idx, step int) int {
+	if idx < 0 {
+		if step > 0 {
+			return m.firstSelectable()
+		}
+		return m.lastSelectable()
+	}
+	for i := idx + step; i >= 0 && i < m.list.Len(); i += step {
+		if m.isSelectable(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// firstSelectable returns the first focusable message, or -1.
+func (m *Chat) firstSelectable() int {
+	for i := 0; i < m.list.Len(); i++ {
+		if m.isSelectable(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastSelectable returns the last focusable message, or -1.
+func (m *Chat) lastSelectable() int {
+	for i := m.list.Len() - 1; i >= 0; i-- {
+		if m.isSelectable(i) {
+			return i
+		}
+	}
+	return -1
+}
+
 // ToggleExpandedSelectedItem expands the selected message item if it is expandable.
 func (m *Chat) ToggleExpandedSelectedItem() {
 	if expandable, ok := m.list.SelectedItem().(chat.Expandable); ok {

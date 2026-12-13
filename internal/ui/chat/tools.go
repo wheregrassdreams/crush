@@ -446,8 +446,13 @@ func (t *baseToolMessageItem) Render(width int) string {
 		lines[i] = prefix + ln
 	}
 	out := strings.Join(lines, "\n")
-	if t.hovered && !t.isCompact {
-		out = addHoverHint(t.sty, out, width)
+	if !t.isCompact {
+		switch {
+		case t.hovered:
+			out = addFooterHint(t.sty, out, width, hoverExpandHint)
+		case t.focused:
+			out = addFooterHint(t.sty, out, width, focusedExpandHint)
+		}
 	}
 	if useCache {
 		t.setCachedPrefixedRender(out, width, key)
@@ -681,15 +686,18 @@ func primaryToolParam(input string) string {
 	return ""
 }
 
-// hoverHint is appended to the last line of a hovered card's output. Keeping
-// it on the existing footer line means hovering never changes the card's
-// height, so the transcript below does not jump.
-const hoverHint = " · click to expand"
+// Expand affordances are appended to the last line of a card's output.
+// Keeping them on the existing footer line means hover and message focus
+// never change the card's height, so the transcript below does not jump.
+const (
+	hoverExpandHint   = " · click to expand"
+	focusedExpandHint = " · enter to expand"
+)
 
-// addHoverHint appends the hover affordance to the last line of a rendered
-// card, truncating that line if it is too wide. Lines are ANSI-aware.
-func addHoverHint(sty *styles.Styles, rendered string, width int) string {
-	hint := sty.Tool.HoverHint.Render(hoverHint)
+// addFooterHint appends an affordance to the last line of a rendered card,
+// truncating that line if it is too wide. Lines are ANSI-aware.
+func addFooterHint(sty *styles.Styles, rendered string, width int, text string) string {
+	hint := sty.Tool.HoverHint.Render(text)
 	hintWidth := lipgloss.Width(hint)
 	if hintWidth >= width || width <= 0 {
 		return rendered
