@@ -27,6 +27,7 @@ func NewModelsList(sty *styles.Styles, groups ...ModelGroup) *ModelsList {
 		t:      sty,
 	}
 	f.RegisterRenderCallback(list.FocusedRenderCallback(f.List))
+	f.RegisterRenderCallback(list.HoverRenderCallback(f.List))
 	return f
 }
 

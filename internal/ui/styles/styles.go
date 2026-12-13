@@ -523,6 +523,7 @@ type Styles struct {
 
 		NormalItem   lipgloss.Style
 		SelectedItem lipgloss.Style
+		HoveredItem  lipgloss.Style // Row under the pointer; never moves the selection.
 		InputPrompt  lipgloss.Style
 
 		// PromptMessage is the friendly description of what an

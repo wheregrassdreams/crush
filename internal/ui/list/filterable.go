@@ -32,6 +32,7 @@ func NewFilterableList(items ...FilterableItem) *FilterableList {
 		items: items,
 	}
 	f.RegisterRenderCallback(FocusedRenderCallback(f.List))
+	f.RegisterRenderCallback(HoverRenderCallback(f.List))
 	f.SetItems(items...)
 	return f
 }

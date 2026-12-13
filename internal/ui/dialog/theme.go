@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"image"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -38,6 +39,9 @@ type Theme struct {
 	help  help.Model
 	list  *list.FilterableList
 	input textinput.Model
+	// listArea is the list's screen rectangle, refreshed on every Draw so
+	// pointer motion can be mapped back to a row.
+	listArea image.Rectangle
 
 	mode          themesMode
 	selectedIndex int
@@ -94,6 +98,7 @@ type ThemeItem struct {
 	m          fuzzy.Match
 	cache      map[int]string
 	focused    bool
+	hovered    bool
 	hideInfo   bool
 
 	mode        themesMode
@@ -278,6 +283,12 @@ func (th *Theme) selectPrevTheme() {
 
 func (th *Theme) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseMotionMsg:
+		if th.mode == themesModeNormal && !th.listArea.Empty() {
+			hoverListItem(th.list.List, th.listArea, msg)
+		} else {
+			th.list.ClearHover()
+		}
 	case tea.KeyPressMsg:
 		switch th.mode {
 		case themesModeDeleting:
@@ -516,8 +527,15 @@ func (th *Theme) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	view := rc.Render()
 
+	th.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
+
 	DrawCenterCursor(scr, area, view, cur)
 	return cur
+}
+
+// HandlesHover implements [HoverDialog].
+func (th *Theme) HandlesHover() bool {
+	return th.mode == themesModeNormal && hasHoverableItem(th.list.List)
 }
 
 // canRenameSelected reports whether the currently selected theme item
@@ -725,6 +743,18 @@ func (r *ThemeItem) SetFocused(focused bool) {
 	r.focused = focused
 }
 
+// SetHovered implements [list.Hoverable].
+func (r *ThemeItem) SetHovered(hovered bool) {
+	if r.hovered == hovered {
+		return
+	}
+	r.cache = nil
+	r.hovered = hovered
+	if r.Versioned != nil {
+		r.Bump()
+	}
+}
+
 func (r *ThemeItem) SetMatch(m fuzzy.Match) {
 	if !sameFuzzyMatch(r.m, m) {
 		r.cache = nil
@@ -775,9 +805,11 @@ func (r *ThemeItem) Render(width int) string {
 	if r.hideInfo {
 		info = ""
 	}
+	hovered := r.hovered && r.mode == themesModeNormal && !r.focused
 	s := ListItemStyles{
 		ItemBlurred:     r.t.Dialog.NormalItem,
 		ItemFocused:     r.t.Dialog.SelectedItem,
+		ItemHovered:     r.t.Dialog.HoveredItem,
 		InfoTextBlurred: r.t.Dialog.Sessions.InfoBlurred,
 		InfoTextFocused: r.t.Dialog.Sessions.InfoFocused,
 	}
@@ -798,5 +830,5 @@ func (r *ThemeItem) Render(width int) string {
 		}
 	}
 
-	return renderItem(s, r.label, info, r.focused, width, r.cache, &r.m)
+	return renderItem(s, r.label, info, r.focused, hovered, width, r.cache, &r.m)
 }

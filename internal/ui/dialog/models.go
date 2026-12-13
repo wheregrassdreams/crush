@@ -143,10 +143,19 @@ func (m *Models) HandleMsg(msg tea.Msg) Action {
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(m.listArea) {
 			m.list.ScrollBy(int(msg.DeltaY))
 		}
+	case tea.MouseMotionMsg:
+		if !m.listArea.Empty() {
+			hoverListItem(m.list.List, m.listArea, msg)
+		}
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
 	}
 	return nil
+}
+
+// HandlesHover implements [HoverDialog].
+func (m *Models) HandlesHover() bool {
+	return hasHoverableItem(m.list.List)
 }
 
 // handleMouseClick selects a model item under the pointer and selects it
@@ -244,33 +253,7 @@ func (m *Models) updateListArea(
 	bodyWidth int,
 	bodyHeight int,
 ) {
-	viewWidth, viewHeight := lipgloss.Size(view)
-	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
-	bodyViewTop := dialogArea.Max.Y -
-		viewStyle.GetMarginBottom() -
-		viewStyle.GetBorderBottomSize() -
-		viewStyle.GetPaddingBottom() -
-		lipgloss.Height(helpView) -
-		lipgloss.Height(bodyView)
-	bodyMin := image.Pt(
-		dialogArea.Min.X+
-			viewStyle.GetMarginLeft()+
-			viewStyle.GetBorderLeftSize()+
-			viewStyle.GetPaddingLeft()+
-			bodyStyle.GetMarginLeft()+
-			bodyStyle.GetBorderLeftSize()+
-			bodyStyle.GetPaddingLeft(),
-		bodyViewTop+
-			bodyStyle.GetMarginTop()+
-			bodyStyle.GetBorderTopSize()+
-			bodyStyle.GetPaddingTop(),
-	)
-	m.listArea = image.Rect(
-		bodyMin.X,
-		bodyMin.Y,
-		bodyMin.X+bodyWidth,
-		bodyMin.Y+bodyHeight,
-	).Intersect(dialogArea).Intersect(area)
+	m.listArea = dialogListArea(area, view, bodyView, helpView, viewStyle, bodyStyle, bodyWidth, bodyHeight)
 }
 
 // ShortHelp returns the short help view.

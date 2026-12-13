@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"image"
 	"os"
 	"strings"
 
@@ -64,6 +65,9 @@ type Commands struct {
 	help  help.Model
 	input textinput.Model
 	list  *list.FilterableList
+	// listArea is the list's screen rectangle, refreshed on every Draw so
+	// pointer motion can be mapped back to a row.
+	listArea image.Rectangle
 
 	windowWidth int
 
@@ -163,6 +167,8 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			c.spinner, cmd = c.spinner.Update(msg)
 			return ActionCmd{Cmd: cmd}
 		}
+	case tea.MouseMotionMsg:
+		hoverListItem(c.list.List, c.listArea, msg)
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, c.keyMap.Close):
@@ -295,9 +301,16 @@ func (c *Commands) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	view := rc.Render()
 
+	c.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, c.list.Height())
+
 	cur := c.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
 	return cur
+}
+
+// HandlesHover implements [HoverDialog].
+func (c *Commands) HandlesHover() bool {
+	return hasHoverableItem(c.list.List)
 }
 
 // ShortHelp implements [help.KeyMap].

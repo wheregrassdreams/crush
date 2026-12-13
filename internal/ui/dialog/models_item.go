@@ -34,6 +34,18 @@ func (m *ModelGroup) AppendItems(items ...*ModelItem) {
 	m.Items = append(m.Items, items...)
 }
 
+// SetHovered implements [list.Hoverable].
+func (m *ModelItem) SetHovered(hovered bool) {
+	if m.hovered == hovered {
+		return
+	}
+	m.cache = nil
+	m.hovered = hovered
+	if m.Versioned != nil {
+		m.Bump()
+	}
+}
+
 // Render implements [list.Item].
 func (m *ModelGroup) Render(width int) string {
 	title := " " + m.Title + " "
@@ -56,6 +68,7 @@ type ModelItem struct {
 	t       *styles.Styles
 	m       fuzzy.Match
 	focused bool
+	hovered bool
 }
 
 // Value returns the option value this item stands for.
@@ -98,13 +111,15 @@ func (m *ModelItem) Render(width int) string {
 			info += " · current"
 		}
 	}
+	hovered := m.hovered && !m.focused
 	styles := ListItemStyles{
 		ItemBlurred:     m.t.Dialog.NormalItem,
 		ItemFocused:     m.t.Dialog.SelectedItem,
+		ItemHovered:     m.t.Dialog.HoveredItem,
 		InfoTextBlurred: m.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: m.t.Dialog.ListItem.InfoFocused,
 	}
-	return renderItem(styles, m.label, info, m.focused, width, m.cache, &m.m)
+	return renderItem(styles, m.label, info, m.focused, hovered, width, m.cache, &m.m)
 }
 
 // SetFocused implements ListItem.

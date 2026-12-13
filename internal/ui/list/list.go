@@ -47,6 +47,11 @@ type List struct {
 	// dragItems are the items inside an active selection drag, whose
 	// entries are dropped when the drag begins and again when it ends.
 	dragItems map[Item]struct{}
+
+	// hoverItem is the item under the pointer, nil when nothing is
+	// hovered. It is an item rather than an index so the highlight follows
+	// the row when the list scrolls.
+	hoverItem Item
 }
 
 // listCacheEntry is the per-item entry in the list-level render memo.
@@ -630,6 +635,7 @@ func (l *List) SetItems(items ...Item) {
 	l.selectedIdx = min(l.selectedIdx, len(l.items)-1)
 	l.offsetIdx = min(l.offsetIdx, len(l.items)-1)
 	l.offsetLine = 0
+	l.pruneHover(items)
 	l.retainCacheFor(items)
 	l.totalHeightValid = false
 }
@@ -655,6 +661,9 @@ func (l *List) RemoveItem(idx int) {
 	// items stay valid because they are keyed by pointer, not index.
 	delete(l.cache, removed)
 	delete(l.dragItems, removed)
+	if l.hoverItem == removed {
+		l.hoverItem = nil
+	}
 
 	// Adjust selection if needed
 	if l.selectedIdx == idx {

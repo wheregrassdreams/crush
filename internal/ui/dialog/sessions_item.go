@@ -51,6 +51,7 @@ type SessionItem struct {
 	cache            map[int]string
 	updateTitleInput textinput.Model
 	focused          bool
+	hovered          bool
 	hideInfo         bool
 }
 
@@ -127,9 +128,11 @@ func (s *SessionItem) Render(width int) string {
 	if s.hideInfo {
 		info = ""
 	}
+	hovered := s.hovered && s.sessionsMode == sessionsModeNormal && !s.focused
 	styles := ListItemStyles{
 		ItemBlurred:     s.t.Dialog.NormalItem,
 		ItemFocused:     s.t.Dialog.SelectedItem,
+		ItemHovered:     s.t.Dialog.HoveredItem,
 		InfoTextBlurred: s.t.Dialog.Sessions.InfoBlurred,
 		InfoTextFocused: s.t.Dialog.Sessions.InfoFocused,
 	}
@@ -150,17 +153,18 @@ func (s *SessionItem) Render(width int) string {
 		}
 	}
 
-	return renderItem(styles, session.DisplayTitle(s.Session), info, s.focused, width, s.cache, &s.m)
+	return renderItem(styles, session.DisplayTitle(s.Session), info, s.focused, hovered, width, s.cache, &s.m)
 }
 
 type ListItemStyles struct {
 	ItemBlurred     lipgloss.Style
 	ItemFocused     lipgloss.Style
+	ItemHovered     lipgloss.Style
 	InfoTextBlurred lipgloss.Style
 	InfoTextFocused lipgloss.Style
 }
 
-func renderItem(t ListItemStyles, title string, info string, focused bool, width int, cache map[int]string, m *fuzzy.Match) string {
+func renderItem(t ListItemStyles, title string, info string, focused, hovered bool, width int, cache map[int]string, m *fuzzy.Match) string {
 	if cache == nil {
 		cache = make(map[int]string)
 	}
@@ -171,8 +175,11 @@ func renderItem(t ListItemStyles, title string, info string, focused bool, width
 	}
 
 	style := t.ItemBlurred
-	if focused {
+	switch {
+	case focused:
 		style = t.ItemFocused
+	case hovered:
+		style = t.ItemHovered
 	}
 
 	// Build content to the width left after the item style's own padding,
@@ -190,7 +197,7 @@ func renderItem(t ListItemStyles, title string, info string, focused bool, width
 			info = ansi.Truncate(info, max(0, maxInfo-2), "…")
 		}
 		infoText = fmt.Sprintf(" %s ", info)
-		if focused {
+		if focused || hovered {
 			infoText = t.InfoTextFocused.Render(infoText)
 		} else {
 			infoText = t.InfoTextBlurred.Render(infoText)
@@ -244,6 +251,18 @@ func (s *SessionItem) SetFocused(focused bool) {
 	}
 	s.cache = nil
 	s.focused = focused
+	if s.Versioned != nil {
+		s.Bump()
+	}
+}
+
+// SetHovered sets the pointer hover state.
+func (s *SessionItem) SetHovered(hovered bool) {
+	if s.hovered == hovered {
+		return
+	}
+	s.cache = nil
+	s.hovered = hovered
 	if s.Versioned != nil {
 		s.Bump()
 	}

@@ -235,10 +235,21 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(s.sessionListArea()) {
 			s.list.ScrollBy(int(msg.DeltaY))
 		}
+	case tea.MouseMotionMsg:
+		if s.sessionsMode == sessionsModeNormal && !s.sessionListArea().Empty() {
+			hoverListItem(s.list.List, s.sessionListArea(), msg)
+		} else {
+			s.list.ClearHover()
+		}
 	case tea.MouseClickMsg:
 		return s.handleMouseClick(msg)
 	}
 	return nil
+}
+
+// HandlesHover implements [HoverDialog].
+func (s *Session) HandlesHover() bool {
+	return s.sessionsMode == sessionsModeNormal && hasHoverableItem(s.list.List)
 }
 
 func (s *Session) handleMouseClick(msg tea.MouseClickMsg) Action {
@@ -353,33 +364,7 @@ func (s *Session) updateSessionListArea(
 	bodyWidth int,
 	bodyHeight int,
 ) {
-	viewWidth, viewHeight := lipgloss.Size(view)
-	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
-	bodyViewTop := dialogArea.Max.Y -
-		viewStyle.GetMarginBottom() -
-		viewStyle.GetBorderBottomSize() -
-		viewStyle.GetPaddingBottom() -
-		lipgloss.Height(helpView) -
-		lipgloss.Height(bodyView)
-	bodyMin := image.Pt(
-		dialogArea.Min.X+
-			viewStyle.GetMarginLeft()+
-			viewStyle.GetBorderLeftSize()+
-			viewStyle.GetPaddingLeft()+
-			bodyStyle.GetMarginLeft()+
-			bodyStyle.GetBorderLeftSize()+
-			bodyStyle.GetPaddingLeft(),
-		bodyViewTop+
-			bodyStyle.GetMarginTop()+
-			bodyStyle.GetBorderTopSize()+
-			bodyStyle.GetPaddingTop(),
-	)
-	s.bodyArea = image.Rect(
-		bodyMin.X,
-		bodyMin.Y,
-		bodyMin.X+bodyWidth,
-		bodyMin.Y+bodyHeight,
-	).Intersect(dialogArea).Intersect(area)
+	s.bodyArea = dialogListArea(area, view, bodyView, helpView, viewStyle, bodyStyle, bodyWidth, bodyHeight)
 }
 
 func (s *Session) sessionListArea() image.Rectangle {

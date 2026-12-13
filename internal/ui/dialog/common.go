@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"cmp"
+	"image"
 	"image/color"
 	"strings"
 
@@ -26,6 +27,68 @@ func dialogInputTextWidth(t *styles.Styles, input textinput.Model, contentWidth 
 		t.Dialog.InputPrompt.GetHorizontalFrameSize()-
 		lipgloss.Width(input.Prompt)-
 		cursorPadding)
+}
+
+// hasHoverableItem reports whether the list holds any row that accepts
+// hover. Dialogs use it for [HoverDialog.HandlesHover]: motion tracking is
+// only worth requesting while there is something to highlight.
+func hasHoverableItem(l *list.List) bool {
+	for i := 0; i < l.Len(); i++ {
+		if _, ok := l.ItemAt(i).(list.Hoverable); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// hoverListItem updates the hover target of a dialog list from a mouse
+// event. area is the list's screen rectangle; the list width is clamped so
+// the scrollbar column is not treated as a row.
+func hoverListItem(l *list.List, area image.Rectangle, msg tea.MouseMotionMsg) bool {
+	area.Max.X = min(area.Max.X, area.Min.X+l.Width())
+	if !image.Pt(msg.X, msg.Y).In(area) {
+		return l.ClearHover()
+	}
+	return l.HoverAt(msg.X-area.Min.X, msg.Y-area.Min.Y)
+}
+
+// dialogListArea computes the screen rectangle of a dialog's list body from
+// the rendered dialog view. The list is laid out from the bottom of the
+// dialog so a body that shrinks with its content stays anchored above the
+// help line.
+func dialogListArea(
+	area image.Rectangle,
+	view, bodyView, helpView string,
+	viewStyle, bodyStyle lipgloss.Style,
+	bodyWidth, bodyHeight int,
+) image.Rectangle {
+	viewWidth, viewHeight := lipgloss.Size(view)
+	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
+	bodyViewTop := dialogArea.Max.Y -
+		viewStyle.GetMarginBottom() -
+		viewStyle.GetBorderBottomSize() -
+		viewStyle.GetPaddingBottom() -
+		lipgloss.Height(helpView) -
+		lipgloss.Height(bodyView)
+	bodyMin := image.Pt(
+		dialogArea.Min.X+
+			viewStyle.GetMarginLeft()+
+			viewStyle.GetBorderLeftSize()+
+			viewStyle.GetPaddingLeft()+
+			bodyStyle.GetMarginLeft()+
+			bodyStyle.GetBorderLeftSize()+
+			bodyStyle.GetPaddingLeft(),
+		bodyViewTop+
+			bodyStyle.GetMarginTop()+
+			bodyStyle.GetBorderTopSize()+
+			bodyStyle.GetPaddingTop(),
+	)
+	return image.Rect(
+		bodyMin.X,
+		bodyMin.Y,
+		bodyMin.X+bodyWidth,
+		bodyMin.Y+bodyHeight,
+	).Intersect(dialogArea).Intersect(area)
 }
 
 // sizer is satisfied by any list type that can report its total content

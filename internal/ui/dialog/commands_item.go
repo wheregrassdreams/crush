@@ -23,6 +23,7 @@ type CommandItem struct {
 	m           fuzzy.Match
 	cache       map[int]string
 	focused     bool
+	hovered     bool
 	hideInfo    bool
 }
 
@@ -82,6 +83,18 @@ func (c *CommandItem) SetFocused(focused bool) {
 	}
 }
 
+// SetHovered implements [list.Hoverable].
+func (c *CommandItem) SetHovered(hovered bool) {
+	if c.hovered == hovered {
+		return
+	}
+	c.cache = nil
+	c.hovered = hovered
+	if c.Versioned != nil {
+		c.Bump()
+	}
+}
+
 // SetMatch implements ListItem.
 func (c *CommandItem) SetMatch(m fuzzy.Match) {
 	if sameFuzzyMatch(c.m, m) {
@@ -124,9 +137,11 @@ func (c *CommandItem) SetHideInfo(v bool) {
 
 // Render implements ListItem.
 func (c *CommandItem) Render(width int) string {
+	hovered := c.hovered && !c.focused
 	styles := ListItemStyles{
 		ItemBlurred:     c.t.Dialog.NormalItem,
 		ItemFocused:     c.t.Dialog.SelectedItem,
+		ItemHovered:     c.t.Dialog.HoveredItem,
 		InfoTextBlurred: c.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: c.t.Dialog.ListItem.InfoFocused,
 	}
@@ -134,11 +149,13 @@ func (c *CommandItem) Render(width int) string {
 	if c.hideInfo {
 		shortcut = ""
 	}
-	rendered := renderItem(styles, c.title, shortcut, c.focused, width, c.cache, &c.m)
+	rendered := renderItem(styles, c.title, shortcut, c.focused, hovered, width, c.cache, &c.m)
 	if c.description != "" {
 		descStyle := c.t.Dialog.SecondaryText
 		if c.focused {
 			descStyle = c.t.Dialog.SelectedItem
+		} else if hovered {
+			descStyle = c.t.Dialog.HoveredItem
 		}
 		contentWidth := max(0, width-descStyle.GetHorizontalFrameSize()+1)
 		description := ansi.Truncate(strings.TrimSpace(c.description), contentWidth, "...")

@@ -318,7 +318,7 @@ func (a *AuthItem) Render(width int) string {
 		InfoTextBlurred: a.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: a.t.Dialog.ListItem.InfoFocused,
 	}
-	return renderItem(styles, a.title, a.info, a.focused, width, a.cache, &a.m)
+	return renderItem(styles, a.title, a.info, a.focused, false, width, a.cache, &a.m)
 }
 
 // lipglossJoin joins lines vertically at the given width.
