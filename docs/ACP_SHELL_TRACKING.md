@@ -197,6 +197,27 @@ run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
 
+### V5a — models and auth (`5b533d9`, merged `947ba87`)
+
+- New `workspace.ConfigHost`/`AuthHost` capabilities (`config_options.go`);
+  `ACPWorkspace` keeps the whole advertised option set, folds the response of
+  `session/set_config_option` back, sends `ClientCapabilities`, stores
+  `AgentInfo`/`AuthMethods`, and reports `CatwalkCfg.Name` so the sidebar shows
+  the model label.
+- Picker is built from `ConfigHost`, not `config.Providers`; before the first
+  session it says "Start a conversation to choose a model". Auth is one
+  `dialog/auth.go` over `authenticate`.
+- Deleted: 7 auth dialogs, `internal/login`, `internal/logout`,
+  `crush login|logout`, Hyper credits and branding, provider-keyed themes,
+  reasoning/thinking commands, large/small model types, recents, onboarding.
+  The `Workspace` interface lost six provider methods.
+- Fixed the stale `Config()` pointer; client-local `options.*` writes now
+  persist.
+- Residual risks: no model label before the first session (ACP only delivers
+  options in `session/new`); `authenticate` cannot be cancelled (5-minute
+  bound); terminal auth is instructions only; no logout; `SetConfigFields`/
+  `SetCompactMode` remain no-ops; `usage_update` unhandled.
+
 ### V6 carve-outs — three packages (`fda84ed`, merged)
 
 Landed before any deletion, no UI wiring yet:
