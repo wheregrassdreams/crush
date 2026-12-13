@@ -281,12 +281,6 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 		}
 	}
 
-	// Validate hooks after all config merging is complete so workspace
-	// hooks also get their matcher regexes compiled.
-	if err := cfg.ValidateHooks(); err != nil {
-		return nil, fmt.Errorf("invalid hook configuration: %w", err)
-	}
-
 	if err := cfg.ValidatePrompts(); err != nil {
 		return nil, fmt.Errorf("invalid prompt configuration: %w", err)
 	}
