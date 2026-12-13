@@ -167,19 +167,6 @@ func DefaultCommon(ws workspace.Workspace) *Common {
 	}
 }
 
-// largeModelProviderID returns the provider ID of the currently selected
-// large model, or the empty string if none is set or the workspace is nil.
-func largeModelProviderID(ws workspace.Workspace) string {
-	if ws == nil {
-		return ""
-	}
-	cfg := ws.Config()
-	if cfg == nil {
-		return ""
-	}
-	return cfg.Models[config.SelectedModelTypeLarge].Provider
-}
-
 // NewCommon returns common UI configurations using the given theme.
 func NewCommon(ws workspace.Workspace, themeName string) *Common {
 	s := LoadThemeStyles(themeName)
@@ -209,12 +196,6 @@ func LoadThemeStyles(name string) styles.Styles {
 // file.
 func ThemeStylesFromConfig(cfg *config.Config) styles.Styles {
 	return LoadThemeStyles(ThemeNameFromConfig(cfg))
-}
-
-// IsHyper reports whether the currently selected large model is provided
-// by Hyper.
-func (c *Common) IsHyper() bool {
-	return largeModelProviderID(c.Workspace) == "hyper"
 }
 
 // CenterRect returns a new [Rectangle] centered within the given area with the

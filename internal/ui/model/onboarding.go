@@ -32,13 +32,13 @@ func (m *UI) markProjectInitializedCmd() tea.Cmd {
 func (m *UI) updateInitializeView(msg tea.KeyPressMsg) (cmds []tea.Cmd) {
 	switch {
 	case key.Matches(msg, m.keyMap.Initialize.Enter):
-		if m.onboarding.yesInitializeSelected {
+		if m.initializeYesSelected {
 			cmds = append(cmds, m.initializeProject())
 		} else {
 			cmds = append(cmds, m.skipInitializeProject())
 		}
 	case key.Matches(msg, m.keyMap.Initialize.Switch):
-		m.onboarding.yesInitializeSelected = !m.onboarding.yesInitializeSelected
+		m.initializeYesSelected = !m.initializeYesSelected
 	case key.Matches(msg, m.keyMap.Initialize.Yes):
 		cmds = append(cmds, m.initializeProject())
 	case key.Matches(msg, m.keyMap.Initialize.No):
@@ -91,8 +91,8 @@ func (m *UI) initializeView() string {
 	prompt := s.Content.Render("Would you like to initialize now?")
 
 	buttons := common.ButtonGroup(m.com.Styles, []common.ButtonOpts{
-		{Text: "Yep!", Selected: m.onboarding.yesInitializeSelected},
-		{Text: "Nope", Selected: !m.onboarding.yesInitializeSelected},
+		{Text: "Yep!", Selected: m.initializeYesSelected},
+		{Text: "Nope", Selected: !m.initializeYesSelected},
 	}, " ")
 
 	// max width 60 so the text is compact

@@ -8,6 +8,7 @@
 package workspace
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,7 +32,6 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
@@ -72,8 +72,15 @@ type ACPWorkspace struct {
 	// handshake, before the workspace is shared, and read-only afterwards.
 	caps Capabilities
 
+	// agentName is the display name the agent reported during initialize.
+	agentName string
+	// auth holds the authentication methods the agent advertised during
+	// initialize. It is written once during the handshake and read-only
+	// afterwards.
+	auth []AuthMethod
+
 	mu            sync.Mutex
-	models        map[string]string
+	options       map[string][]acpsdk.SessionConfigOption
 	modes         map[string]string
 	loaded        map[string]bool
 	replay        map[string]bool
@@ -118,7 +125,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		store:             store,
 		cfg:               cfg,
 		cwd:               cwd,
-		models:            make(map[string]string),
+		options:           make(map[string][]acpsdk.SessionConfigOption),
 		modes:             make(map[string]string),
 		loaded:            make(map[string]bool),
 		replay:            make(map[string]bool),
@@ -157,6 +164,17 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 			Name:    "crush",
 			Version: "acp-frontend",
 		},
+		ClientCapabilities: acpsdk.ClientCapabilities{
+			// Declaring boolean support lets the agent send on/off
+			// options; terminal auth stays off because this frontend
+			// cannot relaunch the agent in an interactive terminal.
+			Session: &acpsdk.ClientSessionCapabilities{
+				ConfigOptions: &acpsdk.SessionConfigOptionsCapabilities{
+					Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
+				},
+			},
+			Auth: acpsdk.AuthCapabilities{Terminal: false},
+		},
 	})
 	if err != nil {
 		w.cancel()
@@ -167,6 +185,11 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		ListSessions:  resp.AgentCapabilities.SessionCapabilities.List != nil,
 		DeleteSession: resp.AgentCapabilities.SessionCapabilities.Delete != nil,
 	}
+	w.agentName = ""
+	if resp.AgentInfo != nil {
+		w.agentName = resp.AgentInfo.Name
+	}
+	w.auth = authMethodsFromACP(resp.AuthMethods)
 
 	// Sessions the agent already knows about become resumable entries.
 	w.mergeAgentSessions(w.ctx)
@@ -296,7 +319,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.loaded, sessionID)
 	delete(w.replay, sessionID)
 	delete(w.busy, sessionID)
-	delete(w.models, sessionID)
+	delete(w.options, sessionID)
 	delete(w.modes, sessionID)
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
@@ -499,16 +522,22 @@ func (w *ACPWorkspace) AgentIsSessionBusy(sessionID string) bool {
 // UI is viewing, when the agent advertises one.
 func (w *ACPWorkspace) AgentModel() AgentModel {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	model := w.models[w.current]
-	if model == "" {
-		return AgentModel{Agent: "acp"}
+	options := w.options[w.sessionIDLocked()]
+	w.mu.Unlock()
+	agent := cmp.Or(w.agentName, "acp")
+	option, ok := modelOption(configOptionsFromACP(options))
+	if !ok {
+		return AgentModel{Agent: agent}
 	}
+	value := option.CurrentValue()
 	return AgentModel{
-		Agent: "acp",
+		Agent: agent,
+		// The sidebar renders CatwalkCfg.Name; the protocol only carries
+		// the label, so it is the best display name available.
+		CatwalkCfg: catwalk.Model{Name: value.Label},
 		ModelCfg: config.SelectedModel{
 			Provider: "acp",
-			Model:    model,
+			Model:    value.Value,
 		},
 	}
 }
@@ -547,11 +576,6 @@ func (w *ACPWorkspace) InitCoderAgent(context.Context) error { return nil }
 
 // InitCoderAgentNonInteractive is a no-op.
 func (w *ACPWorkspace) InitCoderAgentNonInteractive(context.Context) error { return nil }
-
-// GetDefaultSmallModel returns the zero model.
-func (w *ACPWorkspace) GetDefaultSmallModel(string) config.SelectedModel {
-	return config.SelectedModel{}
-}
 
 // --- Permissions ---
 
@@ -773,11 +797,15 @@ func (w *ACPWorkspace) ListSessionHistory(context.Context, string) ([]history.Fi
 
 // --- Config ---
 
-// Config returns the loaded configuration so UI panels can render.
-func (w *ACPWorkspace) Config() *config.Config { return w.cfg }
-
-// ShouldOnboard reports false: there is nothing to set up locally.
-func (w *ACPWorkspace) ShouldOnboard() bool { return false }
+// Config returns the loaded configuration so UI panels can render. It reads
+// through the store because in-place writes swap the live config pointer;
+// the pointer cached at construction would go stale after any write.
+func (w *ACPWorkspace) Config() *config.Config {
+	if w.store != nil {
+		return w.store.Config()
+	}
+	return w.cfg
+}
 
 // WorkingDir returns the session working directory.
 func (w *ACPWorkspace) WorkingDir() string { return w.cwd }
@@ -793,67 +821,272 @@ func (w *ACPWorkspace) Resolver() config.VariableResolver {
 	return w.store.Resolver()
 }
 
-// UpdatePreferredModel switches the agent's model through the session config
-// option named "model". The value must be one the agent advertised.
-func (w *ACPWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, model config.SelectedModel) error {
+// --- Config options ---
+
+// ConfigOptions returns the options the agent advertised for the session
+// the UI is viewing, in advertisement order.
+func (w *ACPWorkspace) ConfigOptions() []ConfigOption {
 	w.mu.Lock()
-	sessionID := w.current
-	if sessionID == "" && len(w.order) > 0 {
-		sessionID = w.order[len(w.order)-1]
-	}
+	raw := w.options[w.sessionIDLocked()]
 	w.mu.Unlock()
-	if sessionID == "" || model.Model == "" {
-		return nil
+	return configOptionsFromACP(raw)
+}
+
+// SetConfigOption switches one option the agent advertised and folds the
+// response back into the cached option set.
+func (w *ACPWorkspace) SetConfigOption(ctx context.Context, optionID, valueID string) error {
+	w.mu.Lock()
+	sessionID := w.sessionIDLocked()
+	raw := w.options[sessionID]
+	w.mu.Unlock()
+	if sessionID == "" {
+		return errors.New("no active session to configure")
 	}
-	if _, err := w.client.SetConfigOption(w.ctx, acpsdk.SetSessionConfigOptionRequest{
-		ValueId: &acpsdk.SetSessionConfigOptionValueId{
+	option, ok := rawConfigOption(raw, optionID)
+	if !ok {
+		return fmt.Errorf("agent does not advertise config option %q", optionID)
+	}
+
+	var req acpsdk.SetSessionConfigOptionRequest
+	switch {
+	case option.Boolean != nil:
+		value, err := strconv.ParseBool(valueID)
+		if err != nil {
+			return fmt.Errorf("config option %q is boolean, got %q", optionID, valueID)
+		}
+		req.Boolean = &acpsdk.SetSessionConfigOptionBoolean{
 			SessionId: acpsdk.SessionId(sessionID),
-			ConfigId:  "model",
-			Value:     acpsdk.SessionConfigValueId(model.Model),
-		},
-	}); err != nil {
-		return fmt.Errorf("set model: %w", err)
+			ConfigId:  acpsdk.SessionConfigId(optionID),
+			Value:     value,
+		}
+	case option.Select != nil:
+		req.ValueId = &acpsdk.SetSessionConfigOptionValueId{
+			SessionId: acpsdk.SessionId(sessionID),
+			ConfigId:  acpsdk.SessionConfigId(optionID),
+			Value:     acpsdk.SessionConfigValueId(valueID),
+		}
+	default:
+		return fmt.Errorf("config option %q has no value type", optionID)
 	}
-	w.mu.Lock()
-	w.models[sessionID] = model.Model
-	w.mu.Unlock()
+
+	resp, err := w.client.SetConfigOption(ctx, req)
+	if err != nil {
+		return fmt.Errorf("set config option %q: %w", optionID, err)
+	}
+	w.applyConfigOptions(sessionID, resp.ConfigOptions)
 	return nil
 }
 
-// applyConfigOptions records the option values a session starts with.
+// applyConfigOptions records the whole option set a session advertises. The
+// UI refreshes immediately instead of waiting for the periodic busy probe.
 func (w *ACPWorkspace) applyConfigOptions(sessionID string, options []acpsdk.SessionConfigOption) {
+	if sessionID == "" {
+		return
+	}
+	stored := append([]acpsdk.SessionConfigOption(nil), options...)
+	w.mu.Lock()
+	w.options[sessionID] = stored
+	emit := w.current == "" || w.current == sessionID
+	w.mu.Unlock()
+	if emit {
+		w.emit(pubsub.Event[[]ConfigOption]{
+			Type:    pubsub.UpdatedEvent,
+			Payload: configOptionsFromACP(stored),
+		})
+	}
+}
+
+// sessionIDLocked returns the session the UI views, falling back to the most
+// recently created one before the UI reports its choice. Callers must hold
+// w.mu.
+func (w *ACPWorkspace) sessionIDLocked() string {
+	if w.current != "" {
+		return w.current
+	}
+	if len(w.order) > 0 {
+		return w.order[len(w.order)-1]
+	}
+	return ""
+}
+
+// rawConfigOption finds one advertised option by ID.
+func rawConfigOption(options []acpsdk.SessionConfigOption, optionID string) (acpsdk.SessionConfigOption, bool) {
 	for _, option := range options {
-		if option.Select == nil || string(option.Select.Id) != "model" {
+		switch {
+		case option.Select != nil && string(option.Select.Id) == optionID:
+			return option, true
+		case option.Boolean != nil && string(option.Boolean.Id) == optionID:
+			return option, true
+		}
+	}
+	return acpsdk.SessionConfigOption{}, false
+}
+
+// configOptionsFromACP converts the protocol's option union into the UI's
+// flattened shape. Options the client does not understand are skipped.
+func configOptionsFromACP(options []acpsdk.SessionConfigOption) []ConfigOption {
+	out := make([]ConfigOption, 0, len(options))
+	for _, raw := range options {
+		option, ok := configOptionFromACP(raw)
+		if !ok {
 			continue
 		}
-		w.mu.Lock()
-		w.models[sessionID] = string(option.Select.CurrentValue)
-		w.mu.Unlock()
+		out = append(out, option)
 	}
+	return out
+}
+
+func configOptionFromACP(raw acpsdk.SessionConfigOption) (ConfigOption, bool) {
+	switch {
+	case raw.Select != nil:
+		sel := raw.Select
+		option := ConfigOption{
+			ID:      string(sel.Id),
+			Name:    sel.Name,
+			Current: string(sel.CurrentValue),
+		}
+		if sel.Description != nil {
+			option.Description = *sel.Description
+		}
+		if sel.Category != nil {
+			option.Category = string(*sel.Category)
+		}
+		if sel.Options.Ungrouped != nil {
+			for _, value := range *sel.Options.Ungrouped {
+				option.Values = append(option.Values, configValueFromACP(value))
+			}
+		}
+		if sel.Options.Grouped != nil {
+			for _, group := range *sel.Options.Grouped {
+				converted := ConfigOptionGroup{Name: group.Name}
+				for _, value := range group.Options {
+					converted.Values = append(converted.Values, configValueFromACP(value))
+				}
+				option.Groups = append(option.Groups, converted)
+			}
+		}
+		return option, true
+	case raw.Boolean != nil:
+		boolean := raw.Boolean
+		option := ConfigOption{
+			ID:      string(boolean.Id),
+			Name:    boolean.Name,
+			Boolean: true,
+			Current: strconv.FormatBool(boolean.CurrentValue),
+		}
+		if boolean.Description != nil {
+			option.Description = *boolean.Description
+		}
+		if boolean.Category != nil {
+			option.Category = string(*boolean.Category)
+		}
+		return option, true
+	}
+	return ConfigOption{}, false
+}
+
+func configValueFromACP(value acpsdk.SessionConfigSelectOption) ConfigOptionValue {
+	out := ConfigOptionValue{Value: string(value.Value), Label: value.Name}
+	if value.Description != nil {
+		out.Description = *value.Description
+	}
+	return out
+}
+
+// modelOption picks the option the model picker should show: the agent's
+// model-category option, the option literally named "model", or the first
+// select option it advertised.
+func modelOption(options []ConfigOption) (ConfigOption, bool) {
+	var fallback *ConfigOption
+	for i := range options {
+		option := options[i]
+		if option.Boolean {
+			continue
+		}
+		if option.Category == string(acpsdk.SessionConfigOptionCategoryModel) || option.ID == "model" {
+			return option, true
+		}
+		if fallback == nil {
+			fallback = &options[i]
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return ConfigOption{}, false
+}
+
+// --- Authentication ---
+
+// AuthMethods returns the authentication methods the agent advertised.
+func (w *ACPWorkspace) AuthMethods() []AuthMethod {
+	return append([]AuthMethod(nil), w.auth...)
+}
+
+// Authenticate runs one advertised authentication method agent-side. It may
+// block for minutes while the agent completes a browser or device flow.
+func (w *ACPWorkspace) Authenticate(ctx context.Context, methodID string) error {
+	if methodID == "" {
+		return errors.New("missing authentication method")
+	}
+	for _, method := range w.auth {
+		if method.ID == methodID && method.Terminal {
+			return fmt.Errorf("authentication method %q must run in a terminal", methodID)
+		}
+	}
+	if _, err := w.client.Authenticate(ctx, acpsdk.AuthenticateRequest{
+		MethodId: acpsdk.AuthMethodId(methodID),
+	}); err != nil {
+		return fmt.Errorf("authenticate: %w", err)
+	}
+	return nil
+}
+
+// authMethodsFromACP converts the protocol's auth method union into the UI's
+// flattened shape.
+func authMethodsFromACP(methods []acpsdk.AuthMethod) []AuthMethod {
+	out := make([]AuthMethod, 0, len(methods))
+	for _, method := range methods {
+		switch {
+		case method.Agent != nil:
+			converted := AuthMethod{ID: string(method.Agent.Id), Name: method.Agent.Name}
+			if method.Agent.Description != nil {
+				converted.Description = *method.Agent.Description
+			}
+			out = append(out, converted)
+		case method.Terminal != nil:
+			converted := AuthMethod{
+				ID:       string(method.Terminal.Id),
+				Name:     method.Terminal.Name,
+				Terminal: true,
+			}
+			if method.Terminal.Description != nil {
+				converted.Description = *method.Terminal.Description
+			}
+			out = append(out, converted)
+		}
+	}
+	return out
 }
 
 // SetCompactMode is a no-op.
 func (w *ACPWorkspace) SetCompactMode(config.Scope, bool) error { return nil }
 
-// SetProviderAPIKey is a no-op: providers belong to the agent.
-func (w *ACPWorkspace) SetProviderAPIKey(config.Scope, string, any) error { return nil }
-
-// SetConfigField is a no-op.
-func (w *ACPWorkspace) SetConfigField(config.Scope, string, any) error { return nil }
+// SetConfigField persists client-local options (theme, mouse, transparency,
+// notifications). Provider and model keys belong to the agent and are
+// ignored here.
+func (w *ACPWorkspace) SetConfigField(scope config.Scope, key string, value any) error {
+	if w.store == nil || !strings.HasPrefix(key, "options.") {
+		return nil
+	}
+	return w.store.SetConfigField(scope, key, value)
+}
 
 // SetConfigFields is a no-op.
 func (w *ACPWorkspace) SetConfigFields(config.Scope, map[string]any) error { return nil }
 
 // RemoveConfigField is a no-op.
 func (w *ACPWorkspace) RemoveConfigField(config.Scope, string) error { return nil }
-
-// ImportCopilot always reports no token.
-func (w *ACPWorkspace) ImportCopilot() (*oauth.Token, bool) { return nil, false }
-
-// RefreshOAuthToken is a no-op.
-func (w *ACPWorkspace) RefreshOAuthToken(context.Context, config.Scope, string) error {
-	return nil
-}
 
 // --- Project lifecycle ---
 

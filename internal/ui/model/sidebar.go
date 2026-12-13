@@ -1,8 +1,6 @@
 package model
 
 import (
-	"cmp"
-	"fmt"
 	"image"
 	"strings"
 
@@ -16,32 +14,19 @@ import (
 	"github.com/charmbracelet/ultraviolet/layout"
 )
 
-// modelInfo renders the current model information including reasoning
-// settings and context usage/cost for the sidebar.
+// modelInfo renders the current model information and context usage for
+// the sidebar. The agent owns the model, so its label is all this side
+// knows; provider and reasoning details are the agent's business.
 func (m *UI) modelInfo(width int) string {
 	model := m.selectedLargeModel()
-	reasoningInfo := ""
-	providerName := ""
-
+	var modelName, providerName string
 	if model != nil {
-		// Get provider name first
-		providerConfig, ok := m.com.Config().Providers.Get(model.ModelCfg.Provider)
-		if ok {
-			providerName = providerConfig.Name
-
-			// Only check reasoning if model can reason
-			if model.CatwalkCfg.CanReason() {
-				if len(model.CatwalkCfg.Reasoning.EffortLevels) == 0 {
-					if model.ModelCfg.Think {
-						reasoningInfo = "Thinking On"
-					} else {
-						reasoningInfo = "Thinking Off"
-					}
-				} else {
-					reasoningEffort := cmp.Or(model.ModelCfg.ReasoningEffort, model.CatwalkCfg.Reasoning.DefaultEffortLevel)
-					reasoningInfo = fmt.Sprintf("Reasoning %s", common.FormatReasoningEffort(reasoningEffort))
-				}
-			}
+		modelName = model.CatwalkCfg.Name
+		if workspace.IsACPFrontend(m.com.Workspace) {
+			// The agent name is the closest thing ACP has to a provider.
+			providerName = model.Agent
+		} else if providerCfg, ok := m.com.Config().Providers.Get(model.ModelCfg.Provider); ok {
+			providerName = providerCfg.Name
 		}
 	}
 
@@ -54,11 +39,7 @@ func (m *UI) modelInfo(width int) string {
 			EstimatedUsage: m.session.EstimatedUsage,
 		}
 	}
-	var modelName string
-	if model != nil {
-		modelName = model.CatwalkCfg.Name
-	}
-	return common.ModelInfo(m.com.Styles, modelName, providerName, reasoningInfo, modelContext, width, m.hyperCredits)
+	return common.ModelInfo(m.com.Styles, modelName, providerName, "", modelContext, width)
 }
 
 // updateSidebarScrollState renders the sidebar content and computes scroll
@@ -81,9 +62,7 @@ func (m *UI) updateSidebarScrollState() {
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
 	sidebarLogo := m.sidebarLogo
 	if height < logoHeightBreakpoint {
-		sidebarLogo = lipgloss.JoinVertical(lipgloss.Left, logo.SmallRender(m.com.Styles, contentWidth, logo.Opts{
-			Hyper: m.com.IsHyper(),
-		}), "")
+		sidebarLogo = lipgloss.JoinVertical(lipgloss.Left, logo.SmallRender(m.com.Styles, contentWidth, logo.Opts{}), "")
 	}
 
 	var logoRect, contentRect image.Rectangle

@@ -8,11 +8,8 @@ import (
 	"path/filepath"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/commands"
-	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/skills"
@@ -37,12 +34,17 @@ type ActionSelectSession struct {
 	Session session.Session
 }
 
-// ActionSelectModel is a message indicating a model has been selected.
-type ActionSelectModel struct {
-	Provider       catwalk.Provider
-	Model          config.SelectedModel
-	ModelType      config.SelectedModelType
-	ReAuthenticate bool
+// ActionSelectConfigOption is a message indicating the user chose a value
+// for an agent-advertised configuration option, such as the model.
+type ActionSelectConfigOption struct {
+	OptionID string
+	Value    string
+}
+
+// ActionAuthenticate is a message indicating the user chose an agent
+// authentication method.
+type ActionAuthenticate struct {
+	MethodID string
 }
 
 // Messages for commands
@@ -50,7 +52,6 @@ type (
 	ActionNewSession              struct{}
 	ActionToggleHelp              struct{}
 	ActionToggleCompactMode       struct{}
-	ActionToggleThinking          struct{}
 	ActionTogglePills             struct{}
 	ActionExternalEditor          struct{}
 	ActionToggleYoloMode          struct{}
@@ -98,11 +99,6 @@ type (
 	ActionInitializeProject struct{}
 	ActionSummarize         struct {
 		SessionID string
-	}
-	// ActionSelectReasoningEffort is a message indicating a reasoning effort
-	// has been selected.
-	ActionSelectReasoningEffort struct {
-		Effort string
 	}
 	// ActionPermissionResponse carries the user's decision on a
 	// permission request.
@@ -176,53 +172,6 @@ type (
 	ActionMCPAuthErrored struct {
 		Name  string
 		Error error
-	}
-)
-
-// Messages for API key input dialog.
-type (
-	ActionChangeAPIKeyState struct {
-		State APIKeyInputState
-	}
-)
-
-// Messages for OAuth2 device flow dialog.
-type (
-	// ActionInitiateOAuth is sent when the device auth is initiated
-	// successfully.
-	ActionInitiateOAuth struct {
-		DeviceCode      string
-		UserCode        string
-		ExpiresIn       int
-		VerificationURL string
-		Interval        int
-	}
-
-	// ActionCompleteOAuth is sent when the device flow completes successfully.
-	ActionCompleteOAuth struct {
-		Token *oauth.Token
-	}
-
-	// ActionOAuthErrored is sent when the device flow encounters an error.
-	ActionOAuthErrored struct {
-		Error error
-	}
-
-	// ActionCloseOAuth closes the OAuth dialog and runs the given cleanup
-	// command, cancelling any in-flight authorization. It exists so a
-	// dismissed dialog does not leave a poller or loopback listener
-	// running in the background.
-	ActionCloseOAuth struct {
-		Cmd tea.Cmd
-	}
-
-	// ActionSelectAuthMethod is sent when the user picks how to
-	// authenticate a provider that supports both OAuth and API keys.
-	ActionSelectAuthMethod struct {
-		Provider  catwalk.Provider
-		Model     config.SelectedModel
-		ModelType config.SelectedModelType
-		UseOAuth  bool
 	}
 )
 

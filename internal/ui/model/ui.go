@@ -27,10 +27,8 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/agent"
-	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	agenttools "github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
@@ -50,7 +48,6 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
-	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -85,9 +82,11 @@ const pasteColsThreshold = 1000
 // Session details panel max height.
 const sessionDetailsMaxHeight = 20
 
-// hyperCreditsPollInterval is how often the Hyper credits balance is
-// refreshed while no session is running.
-const hyperCreditsPollInterval = 60 * time.Second
+// authTimeout bounds one agent authenticate call. The agent owns the flow
+// and may legitimately take minutes (browser or device authorization), but
+// ACP has no cancel, so a hung request must eventually give the user their
+// UI back.
+const authTimeout = 5 * time.Minute
 
 // gitBranchPollInterval is how often the workspace's checked-out branch is
 // re-read. A checkout emits no event Crush can subscribe to, so the branch
@@ -123,8 +122,7 @@ type uiState uint8
 
 // Possible uiState values.
 const (
-	uiOnboarding uiState = iota
-	uiInitialize
+	uiInitialize uiState = iota
 	uiLanding
 	uiChat
 )
@@ -151,6 +149,24 @@ type shellResultMsg struct {
 	Command   string
 	Output    string
 	ExitCode  int
+}
+
+// errAuthRequired reports that a session could not be created because the
+// agent needs authentication first. The auth dialog is already open.
+var errAuthRequired = errors.New("agent requires authentication")
+
+// configOptionSetMsg reports the outcome of setting an agent config option.
+type configOptionSetMsg struct {
+	optionID string
+	value    string
+	label    string
+	err      error
+}
+
+// authDoneMsg reports that an agent authentication method finished.
+type authDoneMsg struct {
+	methodID string
+	err      error
 }
 
 // bangRun identifies a bang-mode shell command by the session it ran in.
@@ -195,13 +211,6 @@ type (
 	// closeDialogMsg is sent to close the current dialog.
 	closeDialogMsg struct{}
 
-	// hyperRefreshDoneMsg is sent after a silent Hyper OAuth refresh
-	// finishes. It carries the original model-selection action so the
-	// selection can be resumed.
-	hyperRefreshDoneMsg struct {
-		action dialog.ActionSelectModel
-	}
-
 	// copyChatHighlightMsg is sent to copy the current chat highlight to clipboard.
 	copyChatHighlightMsg struct{}
 
@@ -209,16 +218,6 @@ type (
 	sessionFilesUpdatesMsg struct {
 		sessionFiles []SessionFile
 	}
-
-	// creditsUpdatedMsg is sent when the remaining Hyper credits have been
-	// fetched from the API. credits is nil when the team has hypercredit
-	// display disabled.
-	creditsUpdatedMsg struct {
-		credits *int
-	}
-
-	// hyperCreditsPollMsg is sent by the Hyper credits poll timer.
-	hyperCreditsPollMsg struct{}
 
 	// gitBranchUpdatedMsg carries the workspace's checked-out branch. branch
 	// is empty when the workspace is not a Git repository or HEAD is
@@ -259,20 +258,12 @@ type UI struct {
 	// copy/paste, right-click, and scrolling instead of Crush.
 	mouseEnabled bool
 
-	// themeKey identifies the currently applied theme so applyTheme can
-	// skip the expensive style rebuild when switching to a provider that
-	// resolves to the same theme.
-	themeKey string
-
-	// userThemeSelected records that the user explicitly chose a theme
-	// during this session. It guards against provider-driven theme swaps
-	// discarding that choice, even in client/server mode where the
-	// config round-trip may not reflect the selection immediately.
-	userThemeSelected bool
-
 	focus uiFocusState
 	state uiState
 	mode  uiInputMode
+	// initializeYesSelected is the default choice of the project
+	// initialization prompt.
+	initializeYesSelected bool
 
 	// Frame memoization (see framecache.go). scrollOnlyUpdate is set by
 	// handlers that change nothing but the chat scroll position; frameDirty
@@ -369,11 +360,6 @@ type UI struct {
 
 	// Chat components
 	chat *Chat
-
-	// onboarding state
-	onboarding struct {
-		yesInitializeSelected bool
-	}
 
 	// mcpStates memoizes the workspace MCP state (a synchronous probe in
 	// client/server mode) and its off-thread refresh bookkeeping. MCP
@@ -518,12 +504,6 @@ type UI struct {
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
 
-	// hyperCredits is the remaining Hyper credits as last fetched from
-	// the /v1/credits endpoint. It is nil when no fetch has reported a
-	// balance yet, or when the team has hypercredit display disabled, and
-	// no balance is rendered in either case.
-	hyperCredits *int
-
 	// gitBranch is the workspace's checked-out branch as of the last poll,
 	// empty when there is none to show. Reading it costs a file read
 	// locally and a request in client/server mode, so renders take it from
@@ -617,13 +597,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 
 	status := NewStatus(com, ui)
 
-	// Seed the active theme key from the large model provider so the
-	// first model selection can correctly skip a redundant theme swap.
-	if cfg := com.Config(); cfg != nil {
-		ui.themeKey = styles.ThemeKeyForProvider(cfg.Models[config.SelectedModelTypeLarge].Provider)
-		ui.userThemeSelected = common.ThemeNameFromConfig(cfg) != ""
-	}
-
 	// Seed the permission-mode cache once at construction; afterwards it is
 	// kept fresh by write-through toggles and off-thread refreshes so Update
 	// and View never probe the workspace synchronously.
@@ -646,14 +619,9 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	// Initialize compact mode from config
 	ui.forceCompactMode = com.Config().Options.TUI.CompactMode
 
-	// set onboarding state defaults
-	ui.onboarding.yesInitializeSelected = true
-
 	desiredState := uiLanding
 	desiredFocus := uiFocusEditor
-	if com.Workspace.ShouldOnboard() {
-		desiredState = uiOnboarding
-	} else if n, _ := com.Workspace.ProjectNeedsInitialization(); n {
+	if n, _ := com.Workspace.ProjectNeedsInitialization(); n {
 		desiredState = uiInitialize
 	}
 
@@ -683,11 +651,6 @@ func (m *UI) SetProgram(program *tea.Program) {
 // Init initializes the UI model.
 func (m *UI) Init() tea.Cmd {
 	var cmds []tea.Cmd
-	if m.state == uiOnboarding {
-		if cmd := m.openModelsDialog(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	}
 	// load the user commands async
 	cmds = append(cmds, m.loadCustomCommands())
 	// load initial session if specified
@@ -714,17 +677,10 @@ func (m *UI) Init() tea.Cmd {
 	if cmd := m.dispatchBusyRefresh(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	// The credits balance is shown from the first frame on, so fetch it
-	// right away and keep polling it while Crush sits idle. The poll runs
-	// for every provider: it is a no-op unless Hyper is selected.
-	if m.com.IsHyper() {
-		cmds = append(cmds, m.fetchHyperCredits())
-	}
 	// The branch is shown from the first frame on, so read it now and keep
 	// polling for checkouts made outside Crush.
 	cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
 	cmds = append(cmds, detectNerdFonts(m.com.Config().Options.TUI))
-	cmds = append(cmds, m.hyperCreditsTicker())
 	// Prime the memoized MCP state off-thread. There is deliberately no
 	// wait for server-side MCP initialization: the init gate is
 	// process-local and only armed where mcp.Initialize runs (the server),
@@ -1001,9 +957,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.setSessionMessages(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-		if cmd := m.restoreModelFromSession(msgs); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 		if cmd := m.autoExpandPillsIfReasonable(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1107,7 +1060,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.session != nil && msg.Payload.ID == m.session.ID {
 			prevHasInProgress := hasInProgressTodo(m.session.Todos)
 			prevPillsHeight := m.pillsAreaHeight()
-			m.updateHyperCredits()
 			m.session = &msg.Payload
 			if !prevHasInProgress && hasInProgressTodo(m.session.Todos) {
 				m.todoIsSpinning = true
@@ -1605,20 +1557,36 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chat.ScrollToBottom()
 		}
 		cmds = append(cmds, m.loadPromptHistory())
-	case hyperRefreshDoneMsg:
-		if cmd := m.handleSelectModel(msg.action); cmd != nil {
+	case configOptionSetMsg:
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(msg.err))
+			break
+		}
+		m.agentModel = m.com.Workspace.AgentModel()
+		m.invalidateBusyCaches()
+		if cmd := m.dispatchBusyRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-	case creditsUpdatedMsg:
-		m.hyperCredits = msg.credits
-	case hyperCreditsPollMsg:
-		// While a session runs every response refreshes the balance, so
-		// the poll only has to cover idle time. Re-arm it either way: the
-		// next poll may well land after the agent went idle again.
-		if m.com.IsHyper() && !m.isAgentBusy() {
-			cmds = append(cmds, m.fetchHyperCredits())
+		name := msg.label
+		if name == "" {
+			name = msg.value
 		}
-		cmds = append(cmds, m.hyperCreditsTicker())
+		cmds = append(cmds, util.ReportInfo("Model changed to "+name))
+	case authDoneMsg:
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(fmt.Errorf("authentication failed: %w", msg.err)))
+			break
+		}
+		m.invalidateBusyCaches()
+		if cmd := m.dispatchBusyRefresh(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		cmds = append(cmds, util.ReportInfo("Authentication complete"))
+		if host, ok := m.com.Workspace.(workspace.ConfigHost); ok && len(host.ConfigOptions()) > 0 {
+			if cmd := m.openModelsDialog(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 	case gitBranchUpdatedMsg:
 		m.gitBranch = msg.branch
 	case nerdFontsMsg:
@@ -2252,52 +2220,17 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
-	isOnboarding := m.state == uiOnboarding
-
 	switch msg := action.(type) {
 	// Generic dialog messages
 	case dialog.ActionClose:
-		if isOnboarding && m.dialog.ContainsDialog(dialog.ModelsID) {
-			break
-		}
-
 		if m.dialog.ContainsDialog(dialog.FilePickerID) {
 			defer fimage.ResetCache()
 		}
 
 		m.dialog.CloseFrontDialog()
 
-		if isOnboarding {
-			if cmd := m.openModelsDialog(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-
 		if m.focus == uiFocusEditor {
 			cmds = append(cmds, m.textarea.Focus())
-		}
-	case dialog.ActionCloseOAuth:
-		// Same as ActionClose, but with a cleanup command that cancels
-		// the in-flight authorization before the dialog goes away.
-		m.dialog.CloseFrontDialog()
-
-		if msg.Cmd != nil {
-			cmds = append(cmds, msg.Cmd)
-		}
-
-		if isOnboarding {
-			if cmd := m.openModelsDialog(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-
-		if m.focus == uiFocusEditor {
-			cmds = append(cmds, m.textarea.Focus())
-		}
-	case dialog.ActionSelectAuthMethod:
-		m.dialog.CloseDialog(dialog.AuthMethodID)
-		if cmd := m.openAuthenticationDialogWithMethod(msg.Provider, msg.Model, msg.ModelType, msg.UseOAuth); cmd != nil {
-			cmds = append(cmds, cmd)
 		}
 	case dialog.ActionCmd:
 		if msg.Cmd != nil {
@@ -2388,15 +2321,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 		m.dialog.CloseDialog(dialog.CommandsID)
-	case dialog.ActionToggleThinking:
-		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
-			model.Think = !model.Think
-			if model.Think {
-				return "Thinking mode enabled"
-			}
-			return "Thinking mode disabled"
-		}))
-		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleTransparentBackground:
 		// Flip what is on screen rather than the config value.
 		newValue := !m.isTransparent
@@ -2429,7 +2353,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.applyTheme(newStyles)
 		m.preThemeStyles = nil
 		cmds = append(cmds, util.ReportInfo("Theme switched to "+themeName))
-		m.userThemeSelected = true
 		m.dialog.CloseDialog(dialog.ThemeID)
 	case dialog.ActionPreviewTheme:
 		if newStyles, err := styles.LoadTheme(msg.Theme); err == nil {
@@ -2648,16 +2571,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, m.initializeProject())
 		m.dialog.CloseDialog(dialog.CommandsID)
 
-	case dialog.ActionSelectModel:
-		if cmd := m.handleSelectModel(msg); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case dialog.ActionSelectReasoningEffort:
-		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
-			model.ReasoningEffort = msg.Effort
-			return "Reasoning effort set to " + msg.Effort
-		}))
-		m.dialog.CloseDialog(dialog.ReasoningID)
+	case dialog.ActionSelectConfigOption:
+		cmds = append(cmds, m.handleSelectConfigOption(msg))
+	case dialog.ActionAuthenticate:
+		cmds = append(cmds, m.authenticate(msg.MethodID))
 	case dialog.ActionPermissionResponse:
 		m.dialog.CloseDialog(dialog.PermissionsID)
 		switch msg.Action {
@@ -2743,88 +2660,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// refreshHyperAndRetrySelect returns a command that silently refreshes
-// the Hyper OAuth token and then re-runs the model selection. If the
-// refresh fails, the selection resumes with ReAuthenticate set so the
-// OAuth dialog opens.
-func (m *UI) refreshHyperAndRetrySelect(msg dialog.ActionSelectModel) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := m.com.Workspace.RefreshOAuthToken(ctx, config.ScopeGlobal, "hyper"); err != nil {
-			slog.Warn("Hyper OAuth refresh failed, requesting re-auth", "error", err)
-			msg.ReAuthenticate = true
-		}
-		return hyperRefreshDoneMsg{action: msg}
-	}
-}
-
-// updateHyperCredits refreshes the displayed Hyper balance from the most
-// recent /v1/credits fetch. The balance is fetched on startup, polled
-// while idle and refreshed on every response during a session, so reading
-// the stored value here is enough: until the first fetch lands the
-// balance is unknown and stays hidden.
-func (m *UI) updateHyperCredits() {
-	if !m.com.IsHyper() {
-		return
-	}
-	m.hyperCredits = hyper.Balance()
-}
-
-// fetchHyperCredits returns a command that asynchronously fetches the
-// remaining Hyper credits from the /v1/credits endpoint. An expired
-// OAuth token is refreshed first so a long-running session keeps
-// reporting a balance.
-func (m *UI) fetchHyperCredits() tea.Cmd {
-	return func() tea.Msg {
-		var (
-			apiKey      string
-			cfg         *config.Config
-			providerCfg config.ProviderConfig
-		)
-		getAPIKey := func() (ok bool) {
-			if cfg = m.com.Config(); cfg == nil || cfg.Providers == nil {
-				return false
-			}
-			if providerCfg, ok = cfg.Providers.Get(hyper.Name); !ok {
-				return false
-			}
-			var err error
-			apiKey, err = m.com.Workspace.Resolver().ResolveValue(providerCfg.APIKey)
-			return err == nil && apiKey != ""
-		}
-		if !getAPIKey() {
-			return nil
-		}
-
-		if providerCfg.OAuthToken != nil && providerCfg.OAuthToken.IsExpired() {
-			ctxRefresh, cancelRefresh := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancelRefresh()
-			if err := m.com.Workspace.RefreshOAuthToken(ctxRefresh, config.ScopeGlobal, hyper.Name); err != nil {
-				slog.Warn("Hyper OAuth refresh failed before fetching credits, trying with existing token", "error", err)
-			} else if !getAPIKey() {
-				return nil
-			}
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		credits, err := hyper.FetchCredits(ctx, apiKey)
-		if err != nil {
-			slog.Warn("Failed to fetch Hyper credits", "error", err)
-			return nil
-		}
-		return creditsUpdatedMsg{credits: credits}
-	}
-}
-
-// hyperCreditsTicker schedules the next Hyper credits poll.
-func (m *UI) hyperCreditsTicker() tea.Cmd {
-	return tea.Tick(hyperCreditsPollInterval, func(time.Time) tea.Msg {
-		return hyperCreditsPollMsg{}
-	})
-}
-
 // fetchGitBranch reads the workspace's checked-out branch off the render
 // path. A failed read keeps whatever the last poll reported.
 func (m *UI) fetchGitBranch() tea.Cmd {
@@ -2847,331 +2682,76 @@ func (m *UI) gitBranchTicker() tea.Cmd {
 	})
 }
 
-// restoreModelFromSession checks the last assistant message in the
-// loaded session and, if it used a different provider/model than the
-// current config, restores that model/provider provided it is still
-// available. Returns a tea.Cmd that rebuilds the agent models if a
-// switch was made, or nil if no switch was needed.
-func (m *UI) restoreModelFromSession(msgs []message.Message) tea.Cmd {
-	var lastAssistant *message.Message
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == message.Assistant && !msgs[i].IsSummaryMessage {
-			lastAssistant = &msgs[i]
-			break
-		}
-	}
-	if lastAssistant == nil || lastAssistant.Provider == "" || lastAssistant.Model == "" {
-		return nil
-	}
-
-	cfg := m.com.Config()
-	if cfg == nil {
-		return nil
-	}
-
-	currentLarge := cfg.Models[config.SelectedModelTypeLarge]
-	if currentLarge.Provider == lastAssistant.Provider && currentLarge.Model == lastAssistant.Model {
-		return nil
-	}
-
-	if !cfg.IsModelAvailable(lastAssistant.Provider, lastAssistant.Model) {
-		slog.Debug("Skipping model restoration: provider/model not available",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	}
-
-	selectedModel := config.SelectedModel{
-		Provider: lastAssistant.Provider,
-		Model:    lastAssistant.Model,
-	}
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeLarge, selectedModel); err != nil {
-		slog.Error("Failed to restore model from session", "error", err)
-		return nil
-	}
-
-	m.applyThemeForProvider(lastAssistant.Provider)
-
-	if _, ok := cfg.Models[config.SelectedModelTypeSmall]; !ok {
-		smallModel := m.com.Workspace.GetDefaultSmallModel(lastAssistant.Provider)
-		if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmall, smallModel); err != nil {
-			slog.Error("Failed to set small model during session restore", "error", err)
-		}
-	}
-
-	return m.updateAgentModelCmd(func() tea.Msg {
-		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)()
-		}
-		slog.Info("Restored model from session",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	})
-}
-
-// updateCoderModel applies change to the coder model's settings, saves them
-// and rebuilds the agent's models. change returns the message to report.
-func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return util.ReportError(errors.New("configuration not found"))
-	}
-
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return util.ReportError(errors.New("agent configuration not found"))
-	}
-
-	model := cfg.Models[agentCfg.Model]
-	info := change(&model)
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, agentCfg.Model, model); err != nil {
-		return util.ReportError(err)
-	}
-
-	info += m.nextMessageNote()
-	return m.updateAgentModelCmd(func() tea.Msg {
-		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)()
-		}
-		return util.NewInfoMsg(info)
-	})
-}
-
-// handleSelectModel performs the model selection after any provider
-// pre-checks (such as a silent Hyper OAuth refresh) have completed.
-func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
-	var cmds []tea.Cmd
-
-	cfg := m.com.Config()
-	if cfg == nil {
-		return util.ReportError(errors.New("configuration not found"))
-	}
-
-	var (
-		providerID   = msg.Model.Provider
-		isCopilot    = providerID == string(catwalk.InferenceProviderCopilot)
-		isConfigured = func() bool { _, ok := cfg.Providers.Get(providerID); return ok }
-		isOnboarding = m.state == uiOnboarding
-	)
-
-	// For Hyper, if the stored OAuth token is expired, try a silent
-	// refresh before deciding whether the provider is configured. Keeps
-	// users from hitting a 401 on their first message after the
-	// short-lived access token ages out.
-	if !msg.ReAuthenticate && providerID == "hyper" {
-		if pc, ok := cfg.Providers.Get(providerID); ok && pc.OAuthToken != nil && pc.OAuthToken.IsExpired() {
-			return m.refreshHyperAndRetrySelect(msg)
-		}
-	}
-
-	// Attempt to import GitHub Copilot tokens from VSCode if available.
-	if isCopilot && !isConfigured() && !msg.ReAuthenticate {
-		m.com.Workspace.ImportCopilot()
-	}
-
-	// The OpenAI and xAI providers hold exactly one credential: an
-	// account login or an API key. The empty model ID marks the OAuth
-	// flow's hand-off message (sign-in completed, or the method choice
-	// going to OAuth), and a catalog model needs one of the credentials
-	// before it can serve.
-	if providerID == string(catwalk.InferenceProviderOpenAI) ||
-		providerID == string(catwalk.InferenceProviderXAI) {
-		providerCfg, _ := cfg.Providers.Get(providerID)
-		if msg.Model.Model == "" {
-			m.dialog.CloseDialog(dialog.ModelsID)
-			if providerCfg.OAuthToken != nil && !msg.ReAuthenticate {
-				// A sign-in just completed: reopen the list so the user
-				// can pick from the now-available catalog.
-				m.dialog.CloseDialog(dialog.OAuthID)
-				if cmd := m.openModelsDialog(); cmd != nil {
-					return cmd
-				}
-				return nil
-			}
-			return m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType)
-		}
-		if providerCfg.OAuthToken == nil && !providerCfg.HasAPIKey(m.com.Workspace.Resolver()) {
-			m.dialog.CloseDialog(dialog.ModelsID)
-			return m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType)
-		}
-	}
-
-	if !isConfigured() || msg.ReAuthenticate {
-		m.dialog.CloseDialog(dialog.ModelsID)
-		if cmd := m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		return tea.Batch(cmds...)
-	}
-
-	// A ChatGPT or Grok sign-in swaps the provider's catalog for the one
-	// the account serves, so a model chosen before the flow may no longer
-	// exist afterward. Apply the remembered choice only when the refreshed
-	// catalog still offers it; otherwise reopen the list and say so rather
-	// than silently falling back to a default.
-	if providerID == string(catwalk.InferenceProviderOpenAI) ||
-		providerID == string(catwalk.InferenceProviderXAI) {
-		if !cfg.IsModelAvailable(providerID, msg.Model.Model) {
-			m.dialog.CloseDialog(dialog.ModelsID)
-			cmds = append(cmds, util.ReportError(fmt.Errorf(
-				"%s isn't offered by your %s account; choose another model",
-				msg.Model.Model, cmp.Or(msg.Provider.Name, providerID),
-			)))
-			if cmd := m.openModelsDialog(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-			return tea.Batch(cmds...)
-		}
-	}
-
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, msg.ModelType, msg.Model); err != nil {
-		cmds = append(cmds, util.ReportError(err))
-	} else {
-		if msg.ModelType == config.SelectedModelTypeLarge {
-			// Swap the theme live based on the newly selected large
-			// model's provider. Skipped when the provider resolves to
-			// the already-active theme, which avoids a full markdown
-			// re-render of the transcript on every selection.
-			m.applyThemeForProvider(providerID)
-		}
-		if _, ok := cfg.Models[config.SelectedModelTypeSmall]; !ok {
-			// Ensure small model is set is unset.
-			smallModel := m.com.Workspace.GetDefaultSmallModel(providerID)
-			if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmall, smallModel); err != nil {
-				cmds = append(cmds, util.ReportError(err))
-			}
-		}
-	}
-
-	note := m.nextMessageNote()
-	cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
-		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)()
-		}
-
-		var (
-			modelType = stringext.Capitalize(string(msg.ModelType))
-			modelName = msg.Model.Model
-		)
-		if catwalkModel := cfg.GetModel(msg.Model.Provider, msg.Model.Model); catwalkModel != nil && catwalkModel.Name != "" {
-			modelName = catwalkModel.Name
-		}
-		modelMsg := fmt.Sprintf("%s model changed to %s%s", modelType, modelName, note)
-
-		return util.NewInfoMsg(modelMsg)
-	}))
-
-	m.dialog.CloseDialog(dialog.APIKeyInputID)
-	m.dialog.CloseDialog(dialog.OAuthID)
+// handleSelectConfigOption sets an agent-advertised configuration option,
+// such as the model, and refreshes the memoized model info.
+func (m *UI) handleSelectConfigOption(msg dialog.ActionSelectConfigOption) tea.Cmd {
 	m.dialog.CloseDialog(dialog.ModelsID)
 
-	if isOnboarding {
-		m.setState(uiLanding, uiFocusEditor)
-		m.com.Config().SetupAgents()
-		if err := m.com.Workspace.InitCoderAgent(context.TODO()); err != nil {
-			cmds = append(cmds, util.ReportError(err))
-		}
-		// The agent just came up: re-fetch the memoized ready/model state
-		// so the landing view shows the selected model without waiting for
-		// the TTL backstop.
-		m.invalidateBusyCaches()
-		if cmd := m.dispatchBusyRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	} else if m.com.IsHyper() {
-		cmds = append(cmds, m.fetchHyperCredits())
+	host, ok := m.com.Workspace.(workspace.ConfigHost)
+	if !ok {
+		return util.ReportError(errors.New("the connected agent does not support configuration options"))
 	}
-
-	return tea.Batch(cmds...)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := host.SetConfigOption(ctx, msg.OptionID, msg.Value); err != nil {
+			return configOptionSetMsg{optionID: msg.OptionID, value: msg.Value, err: err}
+		}
+		label := msg.Value
+		for _, option := range host.ConfigOptions() {
+			if option.ID == msg.OptionID {
+				label = option.CurrentValue().Label
+				break
+			}
+		}
+		return configOptionSetMsg{optionID: msg.OptionID, value: msg.Value, label: label}
+	}
 }
 
-func (m *UI) openAuthenticationDialog(provider catwalk.Provider, model config.SelectedModel, modelType config.SelectedModelType) tea.Cmd {
-	var (
-		dlg dialog.Dialog
-		cmd tea.Cmd
+// authenticate runs one authentication method agent-side. ACP has no way to
+// cancel an in-flight authenticate, so the request keeps running even when
+// the user dismisses the dialog; the timeout only bounds a hung agent.
+func (m *UI) authenticate(methodID string) tea.Cmd {
+	m.dialog.CloseDialog(dialog.AuthID)
 
-		isOnboarding = m.state == uiOnboarding
-	)
-
-	switch provider.ID {
-	case "hyper":
-		dlg, cmd = dialog.NewOAuthHyper(m.com, isOnboarding, provider, model, modelType)
-	case catwalk.InferenceProviderCopilot:
-		dlg, cmd = dialog.NewOAuthCopilot(m.com, isOnboarding, provider, model, modelType)
-	case catwalk.InferenceProviderOpenAI:
-		providerCfg, _ := m.com.Config().Providers.Get(string(provider.ID))
-		hasAPIKey := providerCfg.HasAPIKey(m.com.Workspace.Resolver())
-		switch {
-		case model.Model == "" || providerCfg.OAuthToken != nil:
-			// The sign-in placeholder, or a re-authentication while the
-			// ChatGPT login is the credential in force.
-			dlg, cmd = dialog.NewOAuthOpenAI(m.com, isOnboarding, provider, model, modelType)
-		case !hasAPIKey:
-			// No credential at all: let the user pick the method.
-			dlg = dialog.NewAuthMethod(m.com, isOnboarding, provider, model, modelType)
-		default:
-			// An API key is the credential in force: edit it.
-			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
-		}
-	case catwalk.InferenceProviderXAI:
-		providerCfg, _ := m.com.Config().Providers.Get(string(provider.ID))
-		hasAPIKey := providerCfg.HasAPIKey(m.com.Workspace.Resolver())
-		switch {
-		case model.Model == "" || providerCfg.OAuthToken != nil:
-			// The sign-in flow's hand-off, or a re-authentication while
-			// the Grok login is the credential in force.
-			dlg, cmd = dialog.NewOAuthGrok(m.com, isOnboarding, provider, model, modelType)
-		case !hasAPIKey:
-			// No credential at all: let the user pick the method.
-			dlg = dialog.NewAuthMethod(m.com, isOnboarding, provider, model, modelType)
-		default:
-			// An API key is the credential in force: edit it.
-			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
-		}
-	default:
-		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+	host, ok := m.com.Workspace.(workspace.AuthHost)
+	if !ok {
+		return util.ReportError(errors.New("the connected agent does not support authentication"))
 	}
-
-	if m.dialog.ContainsDialog(dlg.ID()) {
-		m.dialog.BringToFront(dlg.ID())
-		return nil
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), authTimeout)
+		defer cancel()
+		return authDoneMsg{methodID: methodID, err: host.Authenticate(ctx, methodID)}
 	}
-
-	m.dialog.OpenDialogWithGrace(dlg)
-	return cmd
 }
 
-// openAuthenticationDialogWithMethod opens the authentication dialog for
-// the method the user chose in the auth method picker. The model the
-// user selected is carried through the OAuth flow so the choice persists;
-// handleSelectModel applies it only when the signed-in catalog still
-// offers it and errors otherwise.
-func (m *UI) openAuthenticationDialogWithMethod(provider catwalk.Provider, model config.SelectedModel, modelType config.SelectedModelType, useOAuth bool) tea.Cmd {
-	isOnboarding := m.state == uiOnboarding
-
-	var (
-		dlg dialog.Dialog
-		cmd tea.Cmd
-	)
-	if useOAuth {
-		switch provider.ID {
-		case catwalk.InferenceProviderOpenAI:
-			dlg, cmd = dialog.NewOAuthOpenAI(m.com, isOnboarding, provider, model, modelType)
-		case catwalk.InferenceProviderXAI:
-			dlg, cmd = dialog.NewOAuthGrok(m.com, isOnboarding, provider, model, modelType)
-		}
-	} else {
-		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+// openAuthDialog opens the authentication picker when the agent advertised
+// methods. It reports whether a dialog was opened.
+func (m *UI) openAuthDialog() bool {
+	host, ok := m.com.Workspace.(workspace.AuthHost)
+	if !ok {
+		return false
 	}
-
-	if m.dialog.ContainsDialog(dlg.ID()) {
-		m.dialog.BringToFront(dlg.ID())
-		return nil
+	methods := host.AuthMethods()
+	if len(methods) == 0 {
+		return false
 	}
+	if m.dialog.ContainsDialog(dialog.AuthID) {
+		m.dialog.BringToFront(dialog.AuthID)
+		return true
+	}
+	m.dialog.OpenDialog(dialog.NewAuth(m.com, methods))
+	return true
+}
 
-	m.dialog.OpenDialogWithGrace(dlg)
-	return cmd
+// createSession creates a session, opening the auth dialog when the agent
+// fails because it needs authentication first.
+func (m *UI) createSession() (session.Session, error) {
+	sess, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+	if err != nil && m.openAuthDialog() {
+		return session.Session{}, fmt.Errorf("%w: %v", errAuthRequired, err)
+	}
+	return sess, err
 }
 
 func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
@@ -3321,8 +2901,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	}
 
 	switch m.state {
-	case uiOnboarding:
-		return tea.Batch(cmds...)
 	case uiInitialize:
 		cmds = append(cmds, m.updateInitializeView(msg)...)
 		return tea.Batch(cmds...)
@@ -3718,7 +3296,6 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		m.isCompact,
 		m.detailsOpen,
 		area.Dx(),
-		m.hyperCredits,
 		m.gitBranchLabel(),
 		m.subAgentsRunning,
 	)
@@ -3748,12 +3325,6 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	screen.Clear(scr)
 
 	switch m.state {
-	case uiOnboarding:
-		m.drawHeader(scr, layout.header)
-
-		// NOTE: Onboarding flow will be rendered as dialogs below, but
-		// positioned at the bottom left of the screen.
-
 	case uiInitialize:
 		m.drawHeader(scr, layout.header)
 
@@ -3815,15 +3386,12 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 	}
 
-	isOnboarding := m.state == uiOnboarding
-
 	// Add status and help layer
-	m.status.SetHideHelp(isOnboarding)
 	m.status.SetMode(m.mode, m.permModeCached())
 	m.status.Draw(scr, layout.status)
 
 	// Draw completions popup if open
-	if !isOnboarding && m.completionsOpen && m.completions.HasItems() {
+	if m.completionsOpen && m.completions.HasItems() {
 		w, h := m.completions.Size()
 		x := m.completionsPositionStart.X
 		y := m.completionsPositionStart.Y - h
@@ -4544,7 +4112,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 	appRect.Min.X += 1
 	appRect.Max.X -= 1
 
-	if slices.Contains([]uiState{uiOnboarding, uiInitialize, uiLanding}, m.state) {
+	if slices.Contains([]uiState{uiInitialize, uiLanding}, m.state) {
 		// extra padding on left and right for these states
 		appRect.Min.X += 1
 		appRect.Max.X -= 1
@@ -4557,7 +4125,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 
 	// Handle different app states
 	switch m.state {
-	case uiOnboarding, uiInitialize:
+	case uiInitialize:
 		// Layout
 		//
 		// header
@@ -5330,31 +4898,7 @@ func (m *UI) renderEditorView(width int) string {
 
 // cacheSidebarLogo renders and caches the sidebar logo at the specified width.
 func (m *UI) cacheSidebarLogo(width int) {
-	m.sidebarLogo = renderLogo(m.com.Styles, true, m.com.IsHyper(), width)
-}
-
-// applyThemeForProvider swaps the active theme to the one associated with
-// the given provider, but only when that theme differs from the one
-// already applied. Most providers share a single theme, so re-selecting a
-// model from the same theme family would otherwise pay the full cost of
-// invalidating the markdown renderer cache and re-rendering the entire
-// transcript for no visible change.
-// A theme explicitly selected in the config always wins, so provider
-// changes never discard the user's choice.
-func (m *UI) applyThemeForProvider(providerID string) {
-	// A theme the user explicitly selected always wins over the
-	// per-provider default, so provider or session changes never discard
-	// their choice. The in-memory flag covers client/server mode, where
-	// the config round-trip may not surface the selection right away.
-	if m.userThemeSelected || common.ThemeNameFromConfig(m.com.Config()) != "" {
-		return
-	}
-	key := styles.ThemeKeyForProvider(providerID)
-	if key == m.themeKey {
-		return
-	}
-	m.themeKey = key
-	m.applyTheme(styles.ThemeForKey(key))
+	m.sidebarLogo = renderLogo(m.com.Styles, true, width)
 }
 
 // applyTheme replaces the active styles with the given theme, drops the
@@ -5461,7 +5005,7 @@ func (m *UI) ensureSession() (tea.Cmd, error) {
 	if m.hasSession() {
 		return nil, nil
 	}
-	newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+	newSession, err := m.createSession()
 	if err != nil {
 		return nil, err
 	}
@@ -5623,7 +5167,7 @@ func (m *UI) runShellCommand(command string) tea.Cmd {
 func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cmd {
 	var cmds []tea.Cmd
 	if !m.hasSession() {
-		newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+		newSession, err := m.createSession()
 		if err != nil {
 			return util.ReportError(err)
 		}
@@ -5780,12 +5324,10 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openModelsDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.AuthID:
+		m.openAuthDialog()
 	case dialog.CommandsID:
 		if cmd := m.openCommandsDialog(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case dialog.ReasoningID:
-		if cmd := m.openReasoningDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.NotificationsID:
@@ -5836,7 +5378,9 @@ func (m *UI) openQuitDialog() tea.Cmd {
 	return nil
 }
 
-// openModelsDialog opens the models dialog.
+// openModelsDialog opens the picker for the model option the agent
+// advertised. A model is a session property: the options arrive in
+// session/new, so before the first conversation there is nothing to list.
 func (m *UI) openModelsDialog() tea.Cmd {
 	if m.dialog.ContainsDialog(dialog.ModelsID) {
 		// Bring to front
@@ -5844,15 +5388,40 @@ func (m *UI) openModelsDialog() tea.Cmd {
 		return nil
 	}
 
-	isOnboarding := m.state == uiOnboarding
-	modelsDialog, err := dialog.NewModels(m.com, isOnboarding)
-	if err != nil {
-		return util.ReportError(err)
+	host, ok := m.com.Workspace.(workspace.ConfigHost)
+	if !ok {
+		return util.ReportWarn("The connected agent does not support choosing a model.")
+	}
+	option, ok := modelConfigOption(host.ConfigOptions())
+	if !ok {
+		return util.ReportWarn("Start a conversation to choose a model.")
 	}
 
-	m.dialog.OpenDialog(modelsDialog)
-
+	m.dialog.OpenDialog(dialog.NewModels(m.com, option))
 	return nil
+}
+
+// modelConfigOption returns the option the model picker should show: the
+// agent's model-category option, the option named "model", or the first
+// select option it advertised.
+func modelConfigOption(options []workspace.ConfigOption) (workspace.ConfigOption, bool) {
+	var fallback *workspace.ConfigOption
+	for i := range options {
+		option := options[i]
+		if option.Boolean {
+			continue
+		}
+		if option.Category == "model" || option.ID == "model" {
+			return option, true
+		}
+		if fallback == nil {
+			fallback = &options[i]
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return workspace.ConfigOption{}, false
 }
 
 // openCommandsDialog opens the commands dialog.
@@ -5879,22 +5448,6 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	m.dialog.OpenDialog(commands)
 
 	return commands.InitialCmd()
-}
-
-// openReasoningDialog opens the reasoning effort dialog.
-func (m *UI) openReasoningDialog() tea.Cmd {
-	if m.dialog.ContainsDialog(dialog.ReasoningID) {
-		m.dialog.BringToFront(dialog.ReasoningID)
-		return nil
-	}
-
-	reasoningDialog, err := dialog.NewReasoning(m.com)
-	if err != nil {
-		return util.ReportError(err)
-	}
-
-	m.dialog.OpenDialog(reasoningDialog)
-	return nil
 }
 
 // openNotificationsDialog opens the notification style picker dialog.
@@ -6177,19 +5730,10 @@ func (m *UI) handleAgentNotification(n notify.Notification) tea.Cmd {
 			Title:   "Crush is waiting...",
 			Message: fmt.Sprintf("Agent's turn completed in \"%s\"", n.SessionTitle),
 		}))
-		// Show what the stored balance says right away, and fetch again:
-		// the refresh for the turn's last response is only kicked off once
-		// its request finishes, so it may still be in flight here.
-		m.updateHyperCredits()
-		if m.com.IsHyper() {
-			cmds = append(cmds, m.fetchHyperCredits())
-		}
 	case notify.TypeAgentError:
 		// Terminal edge like TypeAgentFinished; fall through to the
 		// busy/queue refresh below.
 		m.endPendingTurn(n.SessionID)
-	case notify.TypeReAuthenticate:
-		return m.handleReAuthenticate(n.ProviderID)
 	case notify.TypeAWSSSOAuth:
 		return m.handleAWSSSOAuth(n.AWSSOCommand, n.AWSSOURL)
 	case notify.TypeAWSSSOAuthResult:
@@ -6210,22 +5754,6 @@ func (m *UI) handleAgentNotification(n notify.Notification) tea.Cmd {
 		cmds = append(cmds, cmd)
 	}
 	return tea.Batch(cmds...)
-}
-
-func (m *UI) handleReAuthenticate(providerID string) tea.Cmd {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return nil
-	}
-	providerCfg, ok := cfg.Providers.Get(providerID)
-	if !ok {
-		return nil
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return nil
-	}
-	return m.openAuthenticationDialog(providerCfg.ToProvider(), cfg.Models[agentCfg.Model], agentCfg.Model)
 }
 
 // handleAWSSSOAuth opens the AWS SSO progress dialog (or updates the SSO URL
@@ -6695,7 +6223,7 @@ func (m *UI) disableDockerMCP() tea.Msg {
 }
 
 // renderLogo renders the Crush logo with the given styles and dimensions.
-func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
+func renderLogo(t *styles.Styles, compact bool, width int) string {
 	return logo.Render(t.Logo.GradCanvas, version.Version, compact, logo.Opts{
 		FieldColor:   t.Logo.FieldColor,
 		TitleColorA:  t.Logo.TitleColorA,
@@ -6703,7 +6231,6 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 		CharmColor:   t.Logo.CharmColor,
 		VersionColor: t.Logo.VersionColor,
 		Width:        width,
-		Hyper:        hyper,
 	})
 }
 

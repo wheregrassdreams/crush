@@ -64,13 +64,6 @@ func (s *Session) RefreshStyles() {
 }
 
 // RefreshStyles implements [StyleRefresher].
-func (r *Reasoning) RefreshStyles() {
-	r.help.Styles = r.com.Styles.DialogHelpStyles()
-	r.input.SetStyles(r.com.Styles.TextInput)
-	refreshItems(r.list.Items())
-}
-
-// RefreshStyles implements [StyleRefresher].
 func (n *Notifications) RefreshStyles() {
 	n.help.Styles = n.com.Styles.DialogHelpStyles()
 	n.input.SetStyles(n.com.Styles.TextInput)
@@ -98,18 +91,6 @@ func (d *ThemeNew) RefreshStyles() {
 	d.input.SetStyles(d.com.Styles.TextInput)
 }
 
-// RefreshStyles implements [StyleRefresher]. The input is restyled on
-// every draw, for the state it is in.
-func (m *APIKeyInput) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-	m.spinner.Style = m.com.Styles.Dialog.APIKey.Spinner
-}
-
-// RefreshStyles implements [StyleRefresher].
-func (m *AuthMethod) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-}
-
 // RefreshStyles implements [StyleRefresher].
 func (m *AWSSSO) RefreshStyles() {
 	m.help.Styles = m.com.Styles.DialogHelpStyles()
@@ -128,12 +109,10 @@ func (m *MCPToggles) RefreshStyles() {
 }
 
 // RefreshStyles implements [StyleRefresher].
-func (m *OAuth) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-	m.spinner.Style = m.com.Styles.Dialog.OAuth.Spinner
-	if m.oAuthProvider.supportsCodeEntry() {
-		m.codeInput.SetStyles(m.com.Styles.TextInput)
-	}
+func (a *Auth) RefreshStyles() {
+	a.help.Styles = a.com.Styles.DialogHelpStyles()
+	a.input.SetStyles(a.com.Styles.TextInput)
+	refreshItems(a.list.Items())
 }
 
 // RefreshStyles implements [StyleRefresher]. The file list is restyled on
@@ -191,14 +170,6 @@ func (s *SessionItem) RefreshStyles() {
 	}
 	if s.Versioned != nil {
 		s.Bump()
-	}
-}
-
-// RefreshStyles implements [StyleRefresher].
-func (r *ReasoningItem) RefreshStyles() {
-	r.cache = nil
-	if r.Versioned != nil {
-		r.Bump()
 	}
 }
 

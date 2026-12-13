@@ -1,12 +1,12 @@
 package dialog
 
 import (
-	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/config"
+	"cmp"
+
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
 )
@@ -14,20 +14,18 @@ import (
 // ModelGroup represents a group of model items.
 type ModelGroup struct {
 	*list.Versioned
-	Title      string
-	Items      []*ModelItem
-	configured bool
-	t          *styles.Styles
+	Title string
+	Items []*ModelItem
+	t     *styles.Styles
 }
 
 // NewModelGroup creates a new ModelGroup.
-func NewModelGroup(t *styles.Styles, title string, configured bool, items ...*ModelItem) ModelGroup {
+func NewModelGroup(t *styles.Styles, title string, items ...*ModelItem) ModelGroup {
 	return ModelGroup{
-		Versioned:  list.NewVersioned(),
-		Title:      title,
-		Items:      items,
-		configured: configured,
-		t:          t,
+		Versioned: list.NewVersioned(),
+		Title:     title,
+		Items:     items,
+		t:         t,
 	}
 }
 
@@ -38,88 +36,67 @@ func (m *ModelGroup) AppendItems(items ...*ModelItem) {
 
 // Render implements [list.Item].
 func (m *ModelGroup) Render(width int) string {
-	var configured string
-	if m.configured {
-		configuredIcon := m.t.ToolCallSuccess.Render()
-		configuredText := m.t.Dialog.Models.ConfiguredText.Render("Configured")
-		configured = configuredIcon + " " + configuredText
-	}
-
 	title := " " + m.Title + " "
-	// Keep the "Configured" badge only when the full title fits beside it
-	// (plus a separator). Otherwise drop it and let the title use the whole
-	// width, rather than truncating the title to reserve room for a badge
-	// that common.Section would then drop anyway, leaving dead space.
-	if configured != "" && lipgloss.Width(title)+lipgloss.Width(configured)+3 > width {
-		configured = ""
-	}
-	if configured == "" {
-		title = ansi.Truncate(title, max(0, width-1), "…")
-	}
-
-	return common.Section(m.t, title, width, configured)
+	title = ansi.Truncate(title, max(0, width-1), "…")
+	return common.Section(m.t, title, width, "")
 }
 
-// ModelItem represents a list item for a model type.
+// ModelItem represents one value of an agent-advertised configuration
+// option.
 type ModelItem struct {
 	*list.Versioned
 
-	prov      catwalk.Provider
-	model     catwalk.Model
-	modelType ModelType
+	optionID    string
+	value       string
+	label       string
+	description string
+	current     bool
 
-	cache        map[int]string
-	t            *styles.Styles
-	m            fuzzy.Match
-	focused      bool
-	showProvider bool
+	cache   map[int]string
+	t       *styles.Styles
+	m       fuzzy.Match
+	focused bool
 }
 
-// SelectedModel returns this model item as a [config.SelectedModel] instance.
-func (m *ModelItem) SelectedModel() config.SelectedModel {
-	return config.SelectedModel{
-		Model:           m.model.ID,
-		Provider:        string(m.prov.ID),
-		ReasoningEffort: m.model.Reasoning.DefaultEffortLevel,
-		MaxTokens:       m.model.DefaultMaxTokens,
-	}
-}
-
-// SelectedModelType returns the type of model represented by this item.
-func (m *ModelItem) SelectedModelType() config.SelectedModelType {
-	return m.modelType.Config()
+// Value returns the option value this item stands for.
+func (m *ModelItem) Value() string {
+	return m.value
 }
 
 var _ ListItem = &ModelItem{}
 
 // NewModelItem creates a new ModelItem.
-func NewModelItem(t *styles.Styles, prov catwalk.Provider, model catwalk.Model, typ ModelType, showProvider bool) *ModelItem {
+func NewModelItem(t *styles.Styles, optionID string, value workspace.ConfigOptionValue, current bool) *ModelItem {
 	return &ModelItem{
-		Versioned:    list.NewVersioned(),
-		prov:         prov,
-		model:        model,
-		modelType:    typ,
-		t:            t,
-		cache:        make(map[int]string),
-		showProvider: showProvider,
+		Versioned:   list.NewVersioned(),
+		optionID:    optionID,
+		value:       value.Value,
+		label:       cmp.Or(value.Label, value.Value),
+		description: value.Description,
+		current:     current,
+		t:           t,
+		cache:       make(map[int]string),
 	}
 }
 
 // Filter implements ListItem.
 func (m *ModelItem) Filter() string {
-	return m.model.Name
+	return m.label
 }
 
 // ID implements ListItem.
 func (m *ModelItem) ID() string {
-	return modelKey(string(m.prov.ID), m.model.ID)
+	return optionKey(m.optionID, m.value)
 }
 
 // Render implements ListItem.
 func (m *ModelItem) Render(width int) string {
-	var providerInfo string
-	if m.showProvider {
-		providerInfo = string(m.prov.Name)
+	info := m.description
+	if m.current {
+		info = cmp.Or(info, "current")
+		if info != "current" {
+			info += " · current"
+		}
 	}
 	styles := ListItemStyles{
 		ItemBlurred:     m.t.Dialog.NormalItem,
@@ -127,7 +104,7 @@ func (m *ModelItem) Render(width int) string {
 		InfoTextBlurred: m.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: m.t.Dialog.ListItem.InfoFocused,
 	}
-	return renderItem(styles, m.model.Name, providerInfo, m.focused, width, m.cache, &m.m)
+	return renderItem(styles, m.label, info, m.focused, width, m.cache, &m.m)
 }
 
 // SetFocused implements ListItem.

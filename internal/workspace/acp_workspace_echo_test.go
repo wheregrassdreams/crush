@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
@@ -125,11 +124,8 @@ func TestACPWorkspaceEchoAgent(t *testing.T) {
 
 	waitIdle(t, w, sess.ID)
 
-	if err := w.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeLarge, config.SelectedModel{
-		Provider: "acp",
-		Model:    secondModel,
-	}); err != nil {
-		t.Fatalf("UpdatePreferredModel: %v", err)
+	if err := w.SetConfigOption(ctx, "model", secondModel); err != nil {
+		t.Fatalf("SetConfigOption: %v", err)
 	}
 	if got := w.AgentModel().ModelCfg.Model; got != secondModel {
 		t.Fatalf("AgentModel after switch = %q, want %q", got, secondModel)

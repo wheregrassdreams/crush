@@ -46,17 +46,8 @@ func newHeader(com *common.Common) *header {
 // after the theme changes.
 func (h *header) refresh() {
 	t := h.com.Styles
-	isHyper := h.com.IsHyper()
-	charm := "Charm™"
-	if !isHyper {
-		charm = " " + charm
-	}
-	name := "CRUSH"
-	if isHyper {
-		name = "HYPERCRUSH"
-	}
-	h.compactLogo = t.Header.Charm.Render(charm) + " " +
-		styles.ApplyBoldForegroundGrad(t.Header.LogoGradCanvas, name, t.Header.LogoGradFromColor, t.Header.LogoGradToColor) + " "
+	h.compactLogo = t.Header.Charm.Render(" Charm™") + " " +
+		styles.ApplyBoldForegroundGrad(t.Header.LogoGradCanvas, "CRUSH", t.Header.LogoGradFromColor, t.Header.LogoGradToColor) + " "
 	// Force drawHeader to re-render the wide logo on the next frame.
 	h.width = 0
 	h.logo = ""
@@ -70,13 +61,12 @@ func (h *header) drawHeader(
 	compact bool,
 	detailsOpen bool,
 	width int,
-	hyperCredits *int,
 	gitBranch string,
 	runningSubAgents int,
 ) {
 	t := h.com.Styles
 	if width != h.width || compact != h.compact {
-		h.logo = renderLogo(h.com.Styles, compact, h.com.IsHyper(), width)
+		h.logo = renderLogo(h.com.Styles, compact, width)
 	}
 
 	h.width = width
@@ -100,7 +90,6 @@ func (h *header) drawHeader(
 		session,
 		detailsOpen,
 		availDetailWidth,
-		hyperCredits,
 		gitBranch,
 		runningSubAgents,
 	)
@@ -133,7 +122,6 @@ func renderHeaderDetails(
 	session *session.Session,
 	detailsOpen bool,
 	availWidth int,
-	hyperCredits *int,
 	gitBranch string,
 	runningSubAgents int,
 ) string {
@@ -159,11 +147,6 @@ func renderHeaderDetails(
 		}
 		formattedPercentage := t.Header.Percentage.Render(percentageText)
 		parts = append(parts, formattedPercentage)
-	}
-
-	if com.IsHyper() && hyperCredits != nil {
-		hc := t.Header.HypercreditIcon.Render(styles.HypercreditIcon) + " " + t.Header.Percentage.Render(common.FormatCredits(*hyperCredits))
-		parts = append(parts, hc)
 	}
 
 	const keystroke = "ctrl+d"

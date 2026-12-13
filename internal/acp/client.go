@@ -284,6 +284,17 @@ func (c *Client) SetConfigOption(ctx context.Context, req acp.SetSessionConfigOp
 	return c.conn.SetSessionConfigOption(ctx, req)
 }
 
+// Authenticate runs one authentication method the agent advertised during
+// initialize. The agent owns the flow, so this may block for a while.
+func (c *Client) Authenticate(ctx context.Context, req acp.AuthenticateRequest) (acp.AuthenticateResponse, error) {
+	resp, err := c.conn.Authenticate(ctx, req)
+	if err != nil {
+		return acp.AuthenticateResponse{}, fmt.Errorf("authenticate: %w", err)
+	}
+	c.log.Info("ACP client: authenticated", "method", req.MethodId)
+	return resp, nil
+}
+
 // CloseSession closes an existing session.
 func (c *Client) CloseSession(ctx context.Context, req acp.CloseSessionRequest) error {
 	_, err := c.conn.CloseSession(ctx, req)

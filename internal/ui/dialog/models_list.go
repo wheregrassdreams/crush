@@ -82,20 +82,19 @@ func (f *ModelsList) SetSelected(index int) {
 	}
 }
 
-// SetSelectedItem sets the selected item in the list by item ID.
-func (f *ModelsList) SetSelectedItem(itemID string) {
+// SetSelectedItem selects the item with the given ID and reports whether
+// it was found. It walks the selectable model items with the same helpers
+// keyboard navigation uses, so the flat list layout stays in sync.
+func (f *ModelsList) SetSelectedItem(itemID string) bool {
 	if itemID == "" {
-		return
+		return false
 	}
-
-	// Walk the selectable model items using the same helpers that
-	// keyboard navigation uses, so we stay in sync with the flat
-	// list layout.
 	for ok := f.SelectFirst(); ok; ok = f.SelectNext() {
 		if mi, is := f.SelectedItem().(*ModelItem); is && mi.ID() == itemID {
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // SelectNext selects the next model item, skipping any non-focusable items
@@ -255,25 +254,4 @@ func (f *ModelsList) VisibleItems() []list.Item {
 // Render renders the filterable list.
 func (f *ModelsList) Render() string {
 	return f.List.Render()
-}
-
-type modelGroups []ModelGroup
-
-func (m modelGroups) Len() int {
-	n := 0
-	for _, g := range m {
-		n += len(g.Items)
-	}
-	return n
-}
-
-func (m modelGroups) String(i int) string {
-	count := 0
-	for _, g := range m {
-		if i < count+len(g.Items) {
-			return g.Items[i-count].Filter()
-		}
-		count += len(g.Items)
-	}
-	return ""
 }

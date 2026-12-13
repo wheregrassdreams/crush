@@ -3,10 +3,10 @@ package dialog
 import (
 	"testing"
 
-	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/sahilm/fuzzy"
 	"github.com/stretchr/testify/require"
 )
@@ -102,9 +102,8 @@ func TestModelItem_MutatorsBumpVersion(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	prov := catwalk.Provider{ID: "openai", Name: "OpenAI"}
-	model := catwalk.Model{ID: "gpt-4", Name: "GPT-4"}
-	item := NewModelItem(&sty, prov, model, ModelTypeLarge, true)
+	value := workspace.ConfigOptionValue{Value: "gpt-4", Label: "GPT-4"}
+	item := NewModelItem(&sty, "model", value, true)
 
 	requireBump(t, "SetFocused[true]", item, func() {
 		item.SetFocused(true)
@@ -176,16 +175,16 @@ func TestSessionItem_MutatorsBumpVersion(t *testing.T) {
 	})
 }
 
-// TestReasoningItem_MutatorsBumpVersion covers F6 §4.5 for the
-// reasoning effort dialog items.
-func TestReasoningItem_MutatorsBumpVersion(t *testing.T) {
+// TestAuthItem_MutatorsBumpVersion covers F6 §4.5 for the
+// authentication method dialog items.
+func TestAuthItem_MutatorsBumpVersion(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	item := &ReasoningItem{
+	item := &AuthItem{
 		Versioned: list.NewVersioned(),
-		effort:    "medium",
-		title:     "Medium",
+		method:    workspace.AuthMethod{ID: "token", Name: "Paste a token"},
+		title:     "Paste a token",
 		t:         &sty,
 	}
 
@@ -197,7 +196,7 @@ func TestReasoningItem_MutatorsBumpVersion(t *testing.T) {
 	})
 
 	match := fuzzy.Match{
-		Str:            "Medium",
+		Str:            "Paste a token",
 		Index:          0,
 		Score:          5,
 		MatchedIndexes: []int{0, 1, 2},
@@ -210,7 +209,7 @@ func TestReasoningItem_MutatorsBumpVersion(t *testing.T) {
 	})
 	requireBump(t, "SetMatch[different]", item, func() {
 		item.SetMatch(fuzzy.Match{
-			Str:            "Medium",
+			Str:            "Paste a token",
 			Index:          0,
 			Score:          5,
 			MatchedIndexes: []int{2, 3},

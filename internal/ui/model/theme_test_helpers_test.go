@@ -38,7 +38,6 @@ func newThemeTestUI(t testing.TB, cfg *config.Config) *UI {
 			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
 			Escape:     keyMap.Editor.Escape,
 		}),
-		themeKey:      "default",
 		isTransparent: cfg.Options.TUI.IsTransparent(),
 	}
 	u.status = NewStatus(com, u)

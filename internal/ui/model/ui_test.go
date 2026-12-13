@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"slices"
+	"strings"
 	"testing"
 
 	"charm.land/bubbles/v2/key"
@@ -327,30 +328,6 @@ func (w *testWorkspace) AgentRun(ctx context.Context, _ string, prompt string, _
 func (w *testWorkspace) SetCompactMode(scope config.Scope, compact bool) error {
 	w.compactCalls = append(w.compactCalls, compact)
 	return nil
-}
-
-func (w *testWorkspace) UpdatePreferredModel(_ config.Scope, modelType config.SelectedModelType, model config.SelectedModel) error {
-	w.cfg.Models[modelType] = model
-	return nil
-}
-
-func TestModelSettingsChangeWhileAgentBusy(t *testing.T) {
-	t.Parallel()
-	u, ws := newPlanUI(t, "sess-1")
-	ws.cfg.Agents = map[string]config.Agent{config.AgentCoder: {Model: config.SelectedModelTypeLarge}}
-	ws.cfg.Models = map[config.SelectedModelType]config.SelectedModel{
-		config.SelectedModelTypeLarge: {Provider: "openai", Model: "gpt", ReasoningEffort: "low"},
-	}
-	ws.agentBusy = true
-	u.agentBusyCache.set(true)
-
-	require.NotNil(t, u.updateCoderModel(func(model *config.SelectedModel) string {
-		model.ReasoningEffort = "high"
-		return "Reasoning effort set to high"
-	}))
-	require.Equal(t, "high", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort,
-		"the effort is saved for the next message instead of being refused")
-	require.Equal(t, " (applies to your next message)", u.nextMessageNote())
 }
 
 func TestDefaultKeyMapHasShiftTab(t *testing.T) {
@@ -1110,4 +1087,114 @@ func TestStatusModeBadge(t *testing.T) {
 		s.SetMode(tc.mode, tc.perm)
 		require.Contains(t, ansi.Strip(s.modeBadge()), tc.badge, tc.name)
 	}
+}
+
+// configHostWorkspace advertises agent-advertised config options and auth
+// methods on top of the minimal test workspace.
+type configHostWorkspace struct {
+	testWorkspace
+	options  []workspace.ConfigOption
+	methods  []workspace.AuthMethod
+	setCalls []string
+}
+
+func (w *configHostWorkspace) ConfigOptions() []workspace.ConfigOption { return w.options }
+
+func (w *configHostWorkspace) SetConfigOption(_ context.Context, optionID, value string) error {
+	w.setCalls = append(w.setCalls, optionID+"="+value)
+	return nil
+}
+
+func (w *configHostWorkspace) AuthMethods() []workspace.AuthMethod { return w.methods }
+
+func (w *configHostWorkspace) Authenticate(context.Context, string) error { return nil }
+
+// newConfigHostUI builds a UI whose workspace advertises one agent model
+// option with two values and whose local provider catalog is empty.
+func newConfigHostUI(t *testing.T) (*UI, *configHostWorkspace) {
+	t.Helper()
+	sty := styles.CharmtonePantera()
+	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	ws := &configHostWorkspace{
+		testWorkspace: testWorkspace{cfg: cfg},
+		options: []workspace.ConfigOption{{
+			ID:       "model",
+			Name:     "Model",
+			Category: "model",
+			Current:  "agent/model-b",
+			Values: []workspace.ConfigOptionValue{
+				{Value: "agent/model-a", Label: "Agent Model A"},
+				{Value: "agent/model-b", Label: "Agent Model B"},
+			},
+		}},
+	}
+	u := &UI{
+		com:    &common.Common{Workspace: ws, Styles: &sty},
+		dialog: dialog.NewOverlay(),
+	}
+	return u, ws
+}
+
+func TestOpenModelsDialogBuildsFromConfigHost(t *testing.T) {
+	t.Parallel()
+
+	u, _ := newConfigHostUI(t)
+	require.Nil(t, u.openModelsDialog(), "opening the picker is synchronous")
+
+	d := u.dialog.Dialog(dialog.ModelsID)
+	require.NotNil(t, d, "the picker must open from the agent's advertised options")
+
+	scr := uv.NewScreenBuffer(100, 30)
+	d.Draw(scr, image.Rect(0, 0, 100, 30))
+	rendered := screenBufferText(scr)
+	require.Contains(t, rendered, "Agent Model A")
+	require.Contains(t, rendered, "Agent Model B")
+	require.Contains(t, rendered, "Switch Model")
+}
+
+func TestOpenModelsDialogBeforeSessionExplains(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newConfigHostUI(t)
+	ws.options = nil
+
+	cmd := u.openModelsDialog()
+	require.NotNil(t, cmd, "with no advertised option the UI reports instead of opening")
+	require.Nil(t, u.dialog.Dialog(dialog.ModelsID))
+
+	msg, ok := cmd().(util.InfoMsg)
+	require.True(t, ok)
+	require.Contains(t, msg.Msg, "Start a conversation")
+}
+
+func TestHandleSelectConfigOptionUsesConfigHost(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newConfigHostUI(t)
+	cmd := u.handleSelectConfigOption(dialog.ActionSelectConfigOption{
+		OptionID: "model",
+		Value:    "agent/model-a",
+	})
+	require.NotNil(t, cmd)
+
+	msg, ok := cmd().(configOptionSetMsg)
+	require.True(t, ok)
+	require.NoError(t, msg.err)
+	require.Equal(t, []string{"model=agent/model-a"}, ws.setCalls)
+}
+
+// screenBufferText flattens a screen buffer into newline-separated rows.
+func screenBufferText(scr uv.ScreenBuffer) string {
+	bounds := scr.Bounds()
+	rows := make([]string, bounds.Dy())
+	for y := range bounds.Dy() {
+		var b strings.Builder
+		for x := range bounds.Dx() {
+			if cell := scr.CellAt(x, y); cell != nil {
+				b.WriteString(cell.Content)
+			}
+		}
+		rows[y] = b.String()
+	}
+	return strings.Join(rows, "\n")
 }
