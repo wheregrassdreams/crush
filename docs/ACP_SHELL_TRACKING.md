@@ -17,7 +17,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
 | V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot, delete `AppWorkspace` usage | **planned** | must precede V6b |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
-| V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
+| V7a | session UI + history | switcher/titles, local prompt history, derived modified files | **done** (`3bcbbdb`) | `internal/db`/`history`/`filetracker` still present for V7b |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
 | F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **done** (`1ba60fb`) | prerequisite for V7a |
 
@@ -197,6 +197,29 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### V7a — sessions, prompt history, modified files (`3bcbbdb`)
+
+- `session.DisplayTitle` renders `session <hash7>` for untitled sessions; zero
+  timestamps render as no time (no 1970 / "56 years ago"); the dialog keeps
+  newest-first order and preselects the current session; `-s` prefix
+  resolution and `-C` have regression tests.
+- New `internal/prompthistory`: one JSONL under the data dir, append +
+  `Recent`, 256 KiB cap → last 200 lines, consecutive dedupe, corrupt-line
+  tolerant. All TUI history call sites use it; `internal/history` is no longer
+  read by the UI.
+- `workspace.FileChangesHost` + `ModifiedFile{Path, OldText, NewText, Kind}`:
+  `applyToolCall(Update)` records `Locations` and `Content[].Diff` per session
+  in memory (edits/deletes/moves; reads ignored), emits `FileChangesUpdate`,
+  and `session/load` clears the map so a resumed session starts empty. Sidebar
+  derives `+N/−M` and shows real paths.
+- Plan corrections: timestamps are seconds (F1), the dialog has no message-count
+  column, and the capability shape is narrower than planned. One real bug
+  found: the `cd /tmp` → `pwd` logical-path case was fixed in `bang` during
+  V6a-1, not here.
+- Residual: agents that send neither locations nor diffs produce no entries;
+  local (non-ACP) mode shows no modified files until V6 removes `AppWorkspace`;
+  the file map is in-memory and lost on restart by design.
 
 ### V6a-1 — `!` and context files (`c3105be`, merged)
 
