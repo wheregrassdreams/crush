@@ -933,6 +933,24 @@ func (m *Chat) MessageItemAt(i int) chat.MessageItem {
 	return item
 }
 
+// LastAssistantMessage returns the most recent assistant message that has
+// text, or nil when no assistant has replied yet. Empty streaming messages
+// are skipped so copying the last response never grabs a blank placeholder.
+func (m *Chat) LastAssistantMessage() *message.Message {
+	for i := m.list.Len() - 1; i >= 0; i-- {
+		item, ok := m.list.ItemAt(i).(*chat.AssistantMessageItem)
+		if !ok || item == nil {
+			continue
+		}
+		msg := item.Message()
+		if msg == nil || strings.TrimSpace(msg.Content().Text) == "" {
+			continue
+		}
+		return msg
+	}
+	return nil
+}
+
 // FocusMessage moves the keyboard message cursor by delta focusable message
 // items, skipping separators and non-focusable info items, and clamping at
 // the ends (no wrap). On first use the cursor starts at the hovered item when

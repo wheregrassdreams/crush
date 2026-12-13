@@ -986,6 +986,12 @@ func (a *AssistantMessageItem) isSpinning() bool {
 	return (isThinking || !isFinished) && !hasContent && !hasToolCalls
 }
 
+// Message returns the underlying message. Callers that only need to read
+// the text (copying, exporting) use it instead of reaching into the item.
+func (a *AssistantMessageItem) Message() *message.Message {
+	return a.message
+}
+
 // SetMessage is used to update the underlying message. Only the
 // sub-section caches whose source text or extras changed are
 // invalidated; the others survive and serve cache hits on the next

@@ -379,6 +379,19 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		return acp.PromptResponse{}, err
 	}
 
+	// ACP_MOCK_USAGE makes the agent report a context snapshot, so a client
+	// can exercise the usage_update fold and its display.
+	if os.Getenv("ACP_MOCK_USAGE") == "1" {
+		_ = a.conn.SessionUpdate(turnCtx, acp.SessionNotification{
+			SessionId: sid,
+			Update: acp.SessionUpdate{UsageUpdate: &acp.SessionUsageUpdate{
+				Used: 1234,
+				Size: 200000,
+				Cost: &acp.Cost{Amount: 0.0123, Currency: "USD"},
+			}},
+		})
+	}
+
 	// Stream the answer in small chunks so the client must render
 	// incrementally.
 	for _, part := range chunk(answer, 24) {

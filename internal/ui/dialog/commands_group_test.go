@@ -39,6 +39,18 @@ func dialogText(d Dialog) string {
 	return strings.Join(rows, "\n")
 }
 
+// commandTitles returns every command label in the palette, including rows
+// the dialog viewport does not show.
+func commandTitles(d *Commands) []string {
+	var titles []string
+	for _, item := range d.list.Items() {
+		if cmd, ok := item.(*CommandItem); ok {
+			titles = append(titles, cmd.title)
+		}
+	}
+	return titles
+}
+
 func newGroupedCommands(t *testing.T, cmds []workspace.AgentCommand, hasSession, hasTodos bool) *Commands {
 	t.Helper()
 	com := newHoverCommon()
@@ -69,8 +81,12 @@ func TestCommandsPaletteGroupsAgentCommands(t *testing.T) {
 	require.Contains(t, rendered, "/review")
 	require.Contains(t, rendered, "Review the current diff · paths or refs")
 	require.Contains(t, rendered, "/test")
-	require.Contains(t, rendered, "Toggle To-Dos")
-	require.NotContains(t, rendered, "Initialize Project")
+
+	// The long client list runs past the dialog viewport, so assert the
+	// To-Dos toggle and the removed initializer on the item set itself.
+	titles := commandTitles(d)
+	require.Contains(t, titles, "Toggle To-Dos")
+	require.NotContains(t, titles, "Initialize Project")
 
 	// The first actionable row is the first agent command, not the heading.
 	selected, ok := d.list.SelectedItem().(*CommandItem)

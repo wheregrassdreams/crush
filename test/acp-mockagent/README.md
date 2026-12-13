@@ -40,6 +40,10 @@ Containing `image:` in a prompt makes the agent stream one 8x8 red PNG image
 block before its text reply, which exercises inbound image rendering without
 a vision model.
 
+Set `ACP_MOCK_USAGE=1` to make the agent send a `usage_update` (1234 of
+200000 tokens, 0.0123 USD) on every prompt turn, which exercises the client's
+usage fold and its `/usage` display.
+
 ## Build and run
 
 ```sh

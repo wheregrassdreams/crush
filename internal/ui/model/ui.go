@@ -946,6 +946,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
 
+	case infoDialogMsg:
+		m.openInfoDialog(msg.title, msg.body)
+
+	case sessionRenamedMsg:
+		if m.session != nil && m.session.ID == msg.session.ID {
+			m.session = &msg.session
+		}
+		cmds = append(cmds, util.ReportInfo("Session renamed to "+msg.session.Title))
+
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
 		dia := m.dialog.Dialog(dialog.CommandsID)
@@ -2418,6 +2427,31 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			},
 		))
 
+	case dialog.ActionCopyLastResponse:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.copyLastResponse())
+	case dialog.ActionExportTranscript:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.exportTranscript())
+	case dialog.ActionShowSessionStatus:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.sessionStatusInfo())
+	case dialog.ActionShowUsage:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.usageInfo())
+	case dialog.ActionAttachImage:
+		// The palette path and ctrl+f share the picker, so both respect the
+		// same image-capability gate.
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.openFilesDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenRenameSession:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.openRenameSessionDialog())
+	case dialog.ActionRenameSession:
+		m.dialog.CloseDialog(dialog.RenameSessionID)
+		cmds = append(cmds, m.renameSession(msg.Title))
 	case dialog.ActionInsertCommand:
 		// A command the agent advertises is inserted into the composer,
 		// never sent: the agent owns execution and may want input hints

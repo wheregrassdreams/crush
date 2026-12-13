@@ -112,6 +112,23 @@ type (
 	ActionInsertCommand struct {
 		Text string
 	}
+	// ActionCopyLastResponse copies the last assistant message to the
+	// clipboard.
+	ActionCopyLastResponse struct{}
+	// ActionExportTranscript writes the current transcript to a file.
+	ActionExportTranscript struct{}
+	// ActionShowSessionStatus opens the read-only session status dialog.
+	ActionShowSessionStatus struct{}
+	// ActionShowUsage opens the read-only token usage dialog.
+	ActionShowUsage struct{}
+	// ActionAttachImage opens the image picker, exactly like ctrl+f.
+	ActionAttachImage struct{}
+	// ActionOpenRenameSession opens the session rename dialog.
+	ActionOpenRenameSession struct{}
+	// ActionRenameSession carries the title the user submitted.
+	ActionRenameSession struct {
+		Title string
+	}
 )
 
 // MCP session-config editor actions. They only touch the config store: the

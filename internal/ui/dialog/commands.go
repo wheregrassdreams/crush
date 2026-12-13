@@ -464,6 +464,13 @@ func (c *Commands) defaultCommands() []ListItem {
 		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
 		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
 		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
+		// Client-side commands over the ACP session the agent owns.
+		NewCommandItem(c.com.Styles, "copy_last_response", "Copy Last Response", "", ActionCopyLastResponse{}).WithAliases("copy"),
+		NewCommandItem(c.com.Styles, "export_transcript", "Export Transcript", "", ActionExportTranscript{}).WithAliases("export"),
+		NewCommandItem(c.com.Styles, "session_status", "Session Status", "", ActionShowSessionStatus{}).WithAliases("status"),
+		NewCommandItem(c.com.Styles, "token_usage", "Token Usage", "", ActionShowUsage{}).WithAliases("usage", "cost", "tokens"),
+		NewCommandItem(c.com.Styles, "attach_image", "Attach Image…", "", ActionAttachImage{}).WithAliases("image"),
+		NewCommandItem(c.com.Styles, "rename_session", "Rename Session", "", ActionOpenRenameSession{}).WithAliases("rename"),
 	)
 
 	// The agent owns authentication, so the entry only appears when it

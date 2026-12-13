@@ -120,6 +120,10 @@ type ACPWorkspace struct {
 	// resumed session starts empty instead of reconstructing one.
 	files   map[string]map[string]modifiedFile
 	fileSeq uint64
+	// usage holds the last usage_update the agent reported for a session.
+	// It is in memory only: a resumed session starts without usage until the
+	// agent reports it again.
+	usage map[string]SessionUsage
 	// loadLocks serializes session/load per session so two callers cannot
 	// replay the same transcript at once.
 	loadLocks map[string]*sync.Mutex
@@ -171,6 +175,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		queued:            make(map[string][]queuedPrompt),
 		titleOverride:     make(map[string]string),
 		files:             make(map[string]map[string]modifiedFile),
+		usage:             make(map[string]SessionUsage),
 		loadLocks:         make(map[string]*sync.Mutex),
 		pending:           make(map[string]*pendingPermission),
 		events:            make(chan tea.Msg, 512),
@@ -398,6 +403,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
 	delete(w.files, sessionID)
+	delete(w.usage, sessionID)
 	delete(w.loadLocks, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
@@ -1418,6 +1424,8 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		w.applySessionInfo(sessionID, u.SessionInfoUpdate, emit)
 	case u.Plan != nil:
 		w.applyPlan(sessionID, u.Plan.Entries, emit)
+	case u.UsageUpdate != nil:
+		w.applyUsage(sessionID, u.UsageUpdate, emit)
 	}
 }
 
