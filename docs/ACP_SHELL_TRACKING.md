@@ -9,7 +9,8 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 |---|---|---|---|---|
 | V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
 | V2 | LSP | delete (+ optional local diagnostics later) | inventory | smallest; validates the process |
-| V3 | MCP | migrate to `session/new.mcpServers` | inventory | runtime, auth and toggles go; no mid-session add/remove |
+| V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
+| V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5 | providers / auth | migrate to config options + `authenticate` | inventory | fantasy/oauth/api-key UI go |
 | V6 | agent runtime | delete; rebuild `!`; `systemPrompt` | planned | biggest deletion |
@@ -30,6 +31,31 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
    `go build ./...`, `go vet` on ui/workspace/acp, ACP end-to-end tests
    against `test/acp-mockagent`, a pty boot capture, `gofmt -l` clean,
    one semantic commit.
+
+## Findings from inventories
+
+### V3 (MCP)
+
+- **V3 cannot be one commit.** The migration is small; deleting the runtime
+  does not compile while `internal/agent/tools/mcp` still has 34 importers
+  (20 non-UI, 12 agent-side) and config fields it reads (`init.go` alone has
+  68 OAuth references; repo-wide 46 `.OAuth`, 30 `ChannelReply`). Split into
+  **V3a** (frontend surface + migration) and **V3b** (runtime, must land with
+  or after V6).
+- The sidebar/landing MCP panels are already gated off in ACP mode, so there
+  is nothing to migrate there — but `drawSessionDetails` (`ui.go:6631`) is
+  **not** gated and renders an "MCPs / None" column forever in compact mode.
+- Workspace MCP surface shrinks 17 → 2 methods: keep
+  `MCPSetServerConfigDisabled` and add a transport-capability query.
+- Two real bugs in `ACPWorkspace` found while planning: `Config()` returns a
+  stale snapshot after `SetConfigFields` swaps the store pointer, and the three
+  config mutators are silent no-ops. Both matter to V5 as well.
+- SDK traps to design around: `McpServer.MarshalJSON` emits `[]byte{}` for an
+  all-nil element (corrupts the array); stdio decoding requires both `args` and
+  `env` keys; `NewSessionRequest.McpServers` has no `omitempty`, so nil becomes
+  `null` and breaks an ACP e2e fixture.
+- Env/arg/url/header expansion stays client-side: ACP performs no expansion, so
+  the `Resolved*` helpers survive V3a.
 
 ## Completed slices
 
