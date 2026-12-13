@@ -541,14 +541,17 @@ func truncate(s string, n int) string {
 	return string(r[:n])
 }
 
+// chunk splits by runes: slicing bytes would cut multi-byte characters in
+// half, and JSON encoding turns the invalid tail into U+FFFD.
 func chunk(s string, n int) []string {
+	r := []rune(s)
 	var out []string
-	for len(s) > n {
-		out = append(out, s[:n])
-		s = s[n:]
+	for len(r) > n {
+		out = append(out, string(r[:n]))
+		r = r[n:]
 	}
-	if s != "" {
-		out = append(out, s)
+	if len(r) > 0 {
+		out = append(out, string(r))
 	}
 	return out
 }
