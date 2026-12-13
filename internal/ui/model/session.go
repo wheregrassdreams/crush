@@ -126,7 +126,7 @@ func (m *UI) handleFileChanges(update workspace.FileChangesUpdate) tea.Cmd {
 
 // filesInfo renders the modified files section for the sidebar, showing files
 // with their addition/deletion counts.
-func (m *UI) filesInfo(cwd string, width, maxItems int, isSection bool) string {
+func (m *UI) filesInfo(cwd string, width, maxItems int, isSection bool, hovered int) string {
 	t := m.com.Styles
 
 	title := t.Files.SectionTitle.Render("Modified Files")
@@ -141,7 +141,7 @@ func (m *UI) filesInfo(cwd string, width, maxItems int, isSection bool) string {
 	}
 	list := t.Files.EmptyMessage.Render(emptyText)
 	if len(m.sessionFiles) > 0 {
-		list = fileList(t, cwd, m.sessionFiles, width, maxItems)
+		list = fileListWithHover(t, cwd, m.sessionFiles, width, maxItems, hovered)
 	}
 
 	return lipgloss.NewStyle().Width(width).Render(fmt.Sprintf("%s\n\n%s", title, list))
@@ -150,9 +150,15 @@ func (m *UI) filesInfo(cwd string, width, maxItems int, isSection bool) string {
 // fileList renders a list of files with their diff statistics, truncating to
 // maxItems and showing a "...and N more" message if needed.
 func fileList(t *styles.Styles, cwd string, filesWithChanges []SessionFile, width, maxItems int) string {
+	return fileListWithHover(t, cwd, filesWithChanges, width, maxItems, -1)
+}
+
+// fileListWithHover renders the file rows, tinting the row under the
+// pointer (0-based index, -1 for none) to the full section width.
+func fileListWithHover(t *styles.Styles, cwd string, filesWithChanges []SessionFile, width, maxItems, hovered int) string {
 	var renderedFiles []string
 
-	for _, f := range filesWithChanges {
+	for i, f := range filesWithChanges {
 		// Build stats string with colors
 		var statusParts []string
 		if f.Additions > 0 {
@@ -175,6 +181,15 @@ func fileList(t *styles.Styles, cwd string, filesWithChanges []SessionFile, widt
 		}
 		maxPathWidth := max(width-lipgloss.Width(suffix), 0)
 		filePath = ansi.Truncate(filePath, maxPathWidth, "…")
+
+		if i == hovered {
+			plain := filePath
+			if extraContent != "" {
+				plain += " " + extraContent
+			}
+			renderedFiles = append(renderedFiles, t.Files.Hovered.Width(width).Render(ansi.Strip(plain)))
+			continue
+		}
 
 		line := t.Files.Path.Render(filePath)
 		if extraContent != "" {

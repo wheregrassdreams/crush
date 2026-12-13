@@ -3,6 +3,7 @@ package dialog
 import (
 	"cmp"
 	"fmt"
+	"image"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -35,6 +36,9 @@ type Auth struct {
 	help  help.Model
 	list  *list.FilterableList
 	input textinput.Model
+	// listArea is the list's screen rectangle, refreshed on every Draw so
+	// pointer events can be mapped back to a row.
+	listArea image.Rectangle
 
 	keyMap struct {
 		Select   key.Binding
@@ -55,6 +59,7 @@ type AuthItem struct {
 	m       fuzzy.Match
 	cache   map[int]string
 	focused bool
+	hovered bool
 }
 
 var (
@@ -112,6 +117,12 @@ func (a *Auth) ID() string {
 // HandleMsg implements [Dialog].
 func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseMotionMsg:
+		hoverListItem(a.list.List, a.listArea, msg)
+	case tea.MouseClickMsg:
+		return clickListItem(a.list.List, a.listArea, msg, func(int) Action {
+			return a.activateSelected()
+		})
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, a.keyMap.Close):
@@ -156,6 +167,16 @@ func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	return nil
 }
 
+// activateSelected starts the selected authentication method, the same
+// action Enter performs. Clicks reuse it after selecting the clicked row.
+func (a *Auth) activateSelected() Action {
+	item, ok := a.list.SelectedItem().(*AuthItem)
+	if !ok || item == nil {
+		return nil
+	}
+	return ActionAuthenticate{MethodID: item.method.ID}
+}
+
 // Cursor returns the cursor position relative to the dialog.
 func (a *Auth) Cursor() *tea.Cursor {
 	return InputCursor(a.com.Styles, a.input.Cursor())
@@ -183,6 +204,7 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc := NewRenderContext(t, width)
 	rc.Title = "Authenticate"
 
+	var listView string
 	if len(a.list.FilteredItems()) > 0 {
 		inputView := t.Dialog.InputPrompt.Render(a.input.View())
 		rc.AddPart(inputView)
@@ -194,14 +216,15 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			a.list.ScrollToSelected()
 		}
 
-		listView := t.Dialog.List.Height(a.list.Height()).Render(a.list.Render())
+		listView = t.Dialog.List.Height(a.list.Height()).Render(a.list.Render())
 		listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, a.list.Offset())
 		rc.AddPart(listView)
 	} else {
 		rc.AddPart(t.Dialog.SecondaryText.Render("The agent needs you to sign in before it can run."))
 	}
 
-	if hint := a.terminalHint(t, innerWidth); hint != "" {
+	hint := a.terminalHint(t, innerWidth)
+	if hint != "" {
 		rc.AddPart(hint)
 	}
 
@@ -209,12 +232,28 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	view := rc.Render()
 
+	if listView != "" {
+		// The terminal hint follows the list, so include it in the measured
+		// body to keep the list's hit area anchored to its rendered top.
+		areaBody, bodyHeight := listView, a.list.Height()
+		if hint != "" {
+			areaBody = lipgloss.JoinVertical(lipgloss.Left, listView, hint)
+			bodyHeight += lipgloss.Height(hint)
+		}
+		a.listArea = dialogListArea(area, view, areaBody, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, bodyHeight)
+	}
+
 	cur := a.Cursor()
 	if len(a.list.FilteredItems()) == 0 {
 		cur = nil
 	}
 	DrawCenterCursor(scr, area, view, cur)
 	return cur
+}
+
+// HandlesHover implements [HoverDialog].
+func (a *Auth) HandlesHover() bool {
+	return hasHoverableItem(a.list.List)
 }
 
 // terminalHint explains the methods that must run outside the client.
@@ -298,6 +337,18 @@ func (a *AuthItem) SetFocused(focused bool) {
 	}
 }
 
+// SetHovered implements [list.Hoverable].
+func (a *AuthItem) SetHovered(hovered bool) {
+	if a.hovered == hovered {
+		return
+	}
+	a.cache = nil
+	a.hovered = hovered
+	if a.Versioned != nil {
+		a.Bump()
+	}
+}
+
 // SetMatch sets the fuzzy match for the auth item.
 func (a *AuthItem) SetMatch(m fuzzy.Match) {
 	if sameFuzzyMatch(a.m, m) {
@@ -312,13 +363,15 @@ func (a *AuthItem) SetMatch(m fuzzy.Match) {
 
 // Render returns the string representation of the auth item.
 func (a *AuthItem) Render(width int) string {
+	hovered := a.hovered && !a.focused
 	styles := ListItemStyles{
 		ItemBlurred:     a.t.Dialog.NormalItem,
 		ItemFocused:     a.t.Dialog.SelectedItem,
+		ItemHovered:     a.t.Dialog.HoveredItem,
 		InfoTextBlurred: a.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: a.t.Dialog.ListItem.InfoFocused,
 	}
-	return renderItem(styles, a.title, a.info, a.focused, false, width, a.cache, &a.m)
+	return renderItem(styles, a.title, a.info, a.focused, hovered, width, a.cache, &a.m)
 }
 
 // lipglossJoin joins lines vertically at the given width.

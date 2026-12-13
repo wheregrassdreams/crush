@@ -57,7 +57,7 @@ func (m *UI) landingView() string {
 	resourceSectionWidth := min(30, width)
 	sectionHeight := max(1, remainingHeightArea.Dy())
 
-	content := m.filesInfo(m.com.Workspace.WorkingDir(), resourceSectionWidth, sectionHeight, false)
+	content := m.filesInfo(m.com.Workspace.WorkingDir(), resourceSectionWidth, sectionHeight, false, -1)
 
 	return lipgloss.NewStyle().
 		Width(width).

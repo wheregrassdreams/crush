@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"fmt"
+	"image"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -40,6 +41,10 @@ type ThemeEditor struct {
 	index   int
 	scroll  int
 	invalid bool
+	// hoverSlot is the palette row under the pointer, -1 when none, and
+	// listArea is the row area from the last Draw.
+	hoverSlot int
+	listArea  image.Rectangle
 
 	keyMap struct {
 		Save     key.Binding
@@ -54,7 +59,7 @@ var _ Dialog = (*ThemeEditor)(nil)
 // NewThemeEditor creates an editor for the given theme. When themeName is
 // empty the currently active theme is edited.
 func NewThemeEditor(com *common.Common, themeName string) *ThemeEditor {
-	ed := &ThemeEditor{com: com, name: themeName, base: "charmtone-panther", slots: newPaletteSlots()}
+	ed := &ThemeEditor{com: com, name: themeName, base: "charmtone-panther", slots: newPaletteSlots(), hoverSlot: -1}
 
 	h := help.New()
 	h.Styles = com.Styles.DialogHelpStyles()
@@ -82,6 +87,21 @@ func (ed *ThemeEditor) ID() string {
 
 func (ed *ThemeEditor) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseMotionMsg:
+		ed.hoverSlot = ed.slotAt(msg.X, msg.Y)
+	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return nil
+		}
+		index := ed.slotAt(msg.X, msg.Y)
+		if index < 0 {
+			return nil
+		}
+		ed.applyInput()
+		ed.index = index
+		ed.syncInput()
+		ed.keepSelectedVisible(0)
+		return ActionPreviewThemePalette{Base: ed.base, Palette: ed.palette}
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, ed.keyMap.Close):
@@ -115,6 +135,23 @@ func (ed *ThemeEditor) HandleMsg(msg tea.Msg) Action {
 		}
 	}
 	return nil
+}
+
+// slotAt maps a screen cell to a palette row, or -1 outside the list.
+func (ed *ThemeEditor) slotAt(x, y int) int {
+	if ed.listArea.Empty() || x < ed.listArea.Min.X || x >= ed.listArea.Max.X || y < ed.listArea.Min.Y || y >= ed.listArea.Max.Y {
+		return -1
+	}
+	index := ed.scroll + (y - ed.listArea.Min.Y)
+	if index < 0 || index >= len(ed.slots) {
+		return -1
+	}
+	return index
+}
+
+// HandlesHover implements [HoverDialog].
+func (ed *ThemeEditor) HandlesHover() bool {
+	return len(ed.slots) > 0
 }
 
 func (ed *ThemeEditor) Cursor() *tea.Cursor {
@@ -152,6 +189,8 @@ func (ed *ThemeEditor) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = ed.help.View(ed)
 
 	view := rc.Render()
+
+	ed.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, listWidth, listHeight)
 
 	// Position cursor at the inline input within the selected slot.
 	cur := ed.Cursor()
@@ -298,14 +337,19 @@ func (ed *ThemeEditor) renderSlots(width, height int) string {
 		}
 
 		var line string
-		if selected {
+		rowStyle := ed.com.Styles.Dialog.NormalItem
+		switch {
+		case selected:
 			// Render input inline at the value position.
 			label := fmt.Sprintf("%-22s %s ", slot.name, swatch)
-			line = ed.com.Styles.Dialog.NormalItem.Width(width).Render(label + ed.input.View())
-		} else {
+			line = rowStyle.Width(width).Render(label + ed.input.View())
+		default:
+			if i == ed.hoverSlot {
+				rowStyle = ed.com.Styles.Dialog.HoveredItem
+			}
 			value := slot.get(ed.palette)
 			label := fmt.Sprintf("%-22s %s %s", slot.name, swatch, value)
-			line = ed.com.Styles.Dialog.NormalItem.Width(width).Render(label)
+			line = rowStyle.Width(width).Render(label)
 		}
 		lines = append(lines, line)
 	}

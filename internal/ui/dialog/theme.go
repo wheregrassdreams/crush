@@ -289,6 +289,13 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 		} else {
 			th.list.ClearHover()
 		}
+	case tea.MouseClickMsg:
+		if th.mode != themesModeNormal {
+			return nil
+		}
+		return clickListItem(th.list.List, th.listArea, msg, func(int) Action {
+			return th.activateSelected()
+		})
 	case tea.KeyPressMsg:
 		switch th.mode {
 		case themesModeDeleting:
@@ -377,18 +384,7 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 				th.list.ScrollToSelected()
 				return th.previewAction()
 			case key.Matches(msg, th.keyMap.Select):
-				selectedItem := th.list.SelectedItem()
-				if selectedItem == nil {
-					break
-				}
-				themeItem, ok := selectedItem.(*ThemeItem)
-				if !ok {
-					break
-				}
-				if themeItem.name == newThemeItemName {
-					return ActionOpenDialog{ThemeNewID}
-				}
-				return ActionSwitchTheme{Theme: themeItem.name}
+				return th.activateSelected()
 			default:
 				var cmd tea.Cmd
 				th.input, cmd = th.input.Update(msg)
@@ -536,6 +532,24 @@ func (th *Theme) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 // HandlesHover implements [HoverDialog].
 func (th *Theme) HandlesHover() bool {
 	return th.mode == themesModeNormal && hasHoverableItem(th.list.List)
+}
+
+// activateSelected applies the selected theme, or opens the new-theme editor
+// for the sentinel entry. This is the same action Enter performs, reused by
+// pointer clicks after they select the clicked row.
+func (th *Theme) activateSelected() Action {
+	selectedItem := th.list.SelectedItem()
+	if selectedItem == nil {
+		return nil
+	}
+	themeItem, ok := selectedItem.(*ThemeItem)
+	if !ok {
+		return nil
+	}
+	if themeItem.name == newThemeItemName {
+		return ActionOpenDialog{ThemeNewID}
+	}
+	return ActionSwitchTheme{Theme: themeItem.name}
 }
 
 // canRenameSelected reports whether the currently selected theme item

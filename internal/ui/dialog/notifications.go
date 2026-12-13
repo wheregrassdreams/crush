@@ -1,6 +1,8 @@
 package dialog
 
 import (
+	"image"
+
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textinput"
@@ -42,6 +44,9 @@ type Notifications struct {
 	help  help.Model
 	list  *list.FilterableList
 	input textinput.Model
+	// listArea is the list's screen rectangle, refreshed on every Draw so
+	// pointer events can be mapped back to a row.
+	listArea image.Rectangle
 
 	keyMap struct {
 		Select   key.Binding
@@ -61,6 +66,7 @@ type NotificationItem struct {
 	m         fuzzy.Match
 	cache     map[int]string
 	focused   bool
+	hovered   bool
 }
 
 var (
@@ -115,6 +121,12 @@ func (n *Notifications) ID() string {
 // HandleMsg implements [Dialog].
 func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseMotionMsg:
+		hoverListItem(n.list.List, n.listArea, msg)
+	case tea.MouseClickMsg:
+		return clickListItem(n.list.List, n.listArea, msg, func(int) Action {
+			return n.activateSelected()
+		})
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, n.keyMap.Close):
@@ -164,6 +176,20 @@ func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 	return nil
 }
 
+// activateSelected applies the selected notification style, the same action
+// Enter performs. Clicks reuse it after selecting the clicked row.
+func (n *Notifications) activateSelected() Action {
+	selectedItem := n.list.SelectedItem()
+	if selectedItem == nil {
+		return nil
+	}
+	notifItem, ok := selectedItem.(*NotificationItem)
+	if !ok {
+		return nil
+	}
+	return ActionSelectNotificationStyle{Style: notifItem.style.ID}
+}
+
 // Cursor returns the cursor position relative to the dialog.
 func (n *Notifications) Cursor() *tea.Cursor {
 	return InputCursor(n.com.Styles, n.input.Cursor())
@@ -201,9 +227,16 @@ func (n *Notifications) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	view := rc.Render()
 
+	n.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, n.list.Height())
+
 	cur := n.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
 	return cur
+}
+
+// HandlesHover implements [HoverDialog].
+func (n *Notifications) HandlesHover() bool {
+	return hasHoverableItem(n.list.List)
 }
 
 // ShortHelp implements [help.KeyMap].
@@ -285,6 +318,18 @@ func (n *NotificationItem) SetFocused(focused bool) {
 	}
 }
 
+// SetHovered implements [list.Hoverable].
+func (n *NotificationItem) SetHovered(hovered bool) {
+	if n.hovered == hovered {
+		return
+	}
+	n.cache = nil
+	n.hovered = hovered
+	if n.Versioned != nil {
+		n.Bump()
+	}
+}
+
 // SetMatch sets the fuzzy match for the notification item.
 func (n *NotificationItem) SetMatch(m fuzzy.Match) {
 	if sameFuzzyMatch(n.m, m) {
@@ -303,11 +348,13 @@ func (n *NotificationItem) Render(width int) string {
 	if n.isCurrent {
 		info = "current"
 	}
+	hovered := n.hovered && !n.focused
 	st := ListItemStyles{
 		ItemBlurred:     n.t.Dialog.NormalItem,
 		ItemFocused:     n.t.Dialog.SelectedItem,
+		ItemHovered:     n.t.Dialog.HoveredItem,
 		InfoTextBlurred: n.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: n.t.Dialog.ListItem.InfoFocused,
 	}
-	return renderItem(st, n.style.Title, info, n.focused, false, width, n.cache, &n.m)
+	return renderItem(st, n.style.Title, info, n.focused, hovered, width, n.cache, &n.m)
 }

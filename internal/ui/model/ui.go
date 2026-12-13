@@ -362,6 +362,12 @@ type UI struct {
 	sidebarContentWidth     int    // available width for sidebar content
 	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
 
+	// Sidebar file hover/click geometry. sidebarHoverFile is 1-based so the
+	// zero value means "none" even in minimally built test models.
+	sidebarHoverFile   int
+	sidebarFileRows    []int // content line index of each modified file
+	sidebarContentRect image.Rectangle
+
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
@@ -1113,6 +1119,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// A click starts a selection/focus interaction; it is not hover.
 		m.clearChatHover()
+
+		// Clicking a modified-file row opens it in the external editor.
+		if m.state == uiChat && !m.isCompact {
+			if index := m.sidebarFileAt(msg.X, msg.Y); index >= 0 {
+				if cmd := m.openSessionFile(index); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return m, tea.Batch(cmds...)
+			}
+		}
 
 		// Route clicks to inline editors that support mouse interaction.
 		if m.activeInline != nil {
@@ -3149,7 +3165,11 @@ func (m *UI) handleChatHover(msg tea.MouseMotionMsg) {
 	}
 
 	pt := image.Pt(msg.X, msg.Y)
-	inChat := pt.In(m.layout.main) && !pt.In(m.layout.sidebar)
+	if pt.In(m.layout.sidebar) {
+		m.handleSidebarHover(pt)
+		return
+	}
+	inChat := pt.In(m.layout.main)
 	if !inChat {
 		m.clearChatHover()
 		return
@@ -3176,12 +3196,51 @@ func (m *UI) handleChatHover(msg tea.MouseMotionMsg) {
 	m.markScrollOnly()
 }
 
-// clearChatHover drops the hover highlight and tooltip, if any.
+// clearChatHover drops the chat hover highlight and tooltip, and the
+// sidebar file highlight, if any.
 func (m *UI) clearChatHover() {
 	m.lastHover = time.Time{}
+	changed := false
 	if m.chat != nil && m.chat.ClearHover() {
+		changed = true
+	}
+	if m.sidebarHoverFile != 0 {
+		m.sidebarHoverFile = 0
+		changed = true
+	}
+	if changed {
 		m.invalidateFrames()
 	}
+}
+
+// sidebarFileAt maps a screen cell to the modified-file row under it, or -1.
+// The sidebar is virtually scrolled, so the visible row is offset into the
+// cached content.
+func (m *UI) sidebarFileAt(x, y int) int {
+	if m.sidebarContentRect.Empty() || !image.Pt(x, y).In(m.sidebarContentRect) {
+		return -1
+	}
+	line := m.sidebarOffset + (y - m.sidebarContentRect.Min.Y)
+	for i, row := range m.sidebarFileRows {
+		if row == line {
+			return i
+		}
+	}
+	return -1
+}
+
+// handleSidebarHover highlights the modified-file row under the pointer.
+func (m *UI) handleSidebarHover(pt image.Point) {
+	if m.chat.ClearHover() {
+		m.invalidateFrames()
+	}
+	m.lastHover = time.Time{}
+	hover := m.sidebarFileAt(pt.X, pt.Y) + 1
+	if hover != m.sidebarHoverFile {
+		m.sidebarHoverFile = hover
+		m.invalidateFrames()
+	}
+	m.markScrollOnly()
 }
 
 // drawHoverTooltip paints the hover tooltip over the chat area, near the
@@ -4045,6 +4104,29 @@ func (m *UI) openEditor(value string) tea.Cmd {
 			return util.ReportError(err)
 		}
 		return editorFileMsg(tmpPath)
+	})
+}
+
+// openSessionFile hands a modified file to the user's external editor. It
+// reuses the same editor launcher as the composer's external-editor command;
+// the frontend has no dedicated in-app file viewer.
+func (m *UI) openSessionFile(index int) tea.Cmd {
+	if index < 0 || index >= len(m.sessionFiles) {
+		return nil
+	}
+	path := m.sessionFiles[index].Path
+	if path == "" {
+		return nil
+	}
+	cmd, err := editor.Command("crush", path)
+	if err != nil {
+		return util.ReportError(err)
+	}
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if err != nil {
+			return util.ReportError(err)
+		}
+		return nil
 	})
 }
 
@@ -5606,7 +5688,7 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	sectionWidth := max(1, min(maxSectionWidth, width))
 	maxItemsPerSection := max(0, remainingHeight-3) // Account for section title and spacing
 
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
+	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false, -1)
 	sections := filesSection
 	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
 	uv.NewStyledString(

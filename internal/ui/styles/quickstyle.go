@@ -1061,6 +1061,7 @@ func quickStyle(o quickStyleOpts) Styles {
 
 	// Files
 	s.Files.Path = lipgloss.NewStyle().Foreground(o.fgMoreSubtle)
+	s.Files.Hovered = lipgloss.NewStyle().Background(o.bgMostVisible).Foreground(o.fgBase)
 	s.Files.Additions = lipgloss.NewStyle().Foreground(o.successMostSubtle)
 	s.Files.Deletions = lipgloss.NewStyle().Foreground(o.error)
 	s.Files.SectionTitle = lipgloss.NewStyle().Foreground(o.fgMostSubtle)

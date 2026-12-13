@@ -41,6 +41,32 @@ func hasHoverableItem(l *list.List) bool {
 	return false
 }
 
+// clickListItem maps a left click inside a dialog list to the row under the
+// pointer, selects it, and runs activate for that row. It returns nil (the
+// zero Action) when the click is outside the list, past the scrollbar
+// column, on a gap row, or uses a non-left button.
+//
+// Activation is deliberately the same callback the dialog's Enter key uses,
+// so pointer and keyboard cannot drift apart.
+func clickListItem(l *list.List, area image.Rectangle, msg tea.MouseClickMsg, activate func(index int) Action) Action {
+	if msg.Button != tea.MouseLeft {
+		return nil
+	}
+	area.Max.X = min(area.Max.X, area.Min.X+l.Width())
+	point := image.Pt(msg.X, msg.Y)
+	if !point.In(area) {
+		return nil
+	}
+	index, _ := l.ItemIndexAtPosition(point.X-area.Min.X, point.Y-area.Min.Y)
+	if index < 0 {
+		return nil
+	}
+	l.Focus()
+	l.SetSelected(index)
+	l.ScrollToSelected()
+	return activate(index)
+}
+
 // hoverListItem updates the hover target of a dialog list from a mouse
 // event. area is the list's screen rectangle; the list width is clamped so
 // the scrollbar column is not treated as a row.

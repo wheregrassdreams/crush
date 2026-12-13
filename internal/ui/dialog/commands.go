@@ -169,6 +169,10 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		}
 	case tea.MouseMotionMsg:
 		hoverListItem(c.list.List, c.listArea, msg)
+	case tea.MouseClickMsg:
+		return clickListItem(c.list.List, c.listArea, msg, func(int) Action {
+			return c.activateSelected()
+		})
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, c.keyMap.Close):
@@ -190,11 +194,7 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			}
 			c.list.ScrollToSelected()
 		case key.Matches(msg, c.keyMap.Select):
-			if selectedItem := c.list.SelectedItem(); selectedItem != nil {
-				if item, ok := selectedItem.(*CommandItem); ok && item != nil {
-					return item.Action()
-				}
-			}
+			return c.activateSelected()
 		case key.Matches(msg, c.keyMap.Tab):
 			if len(c.customCommands) > 0 {
 				c.selected = c.nextCommandType()
@@ -226,6 +226,20 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		}
 	}
 	return nil
+}
+
+// activateSelected runs the action of the selected command, the same action
+// Enter performs. Clicks reuse it after selecting the clicked row.
+func (c *Commands) activateSelected() Action {
+	selectedItem := c.list.SelectedItem()
+	if selectedItem == nil {
+		return nil
+	}
+	item, ok := selectedItem.(*CommandItem)
+	if !ok || item == nil {
+		return nil
+	}
+	return item.Action()
 }
 
 // InitialCmd implements the optional initial-command hook. The palette has

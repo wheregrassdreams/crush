@@ -322,6 +322,7 @@ type Styles struct {
 	// Files
 	Files struct {
 		Path           lipgloss.Style
+		Hovered        lipgloss.Style // Pointer-hovered row (full-width tint)
 		Additions      lipgloss.Style
 		Deletions      lipgloss.Style
 		SectionTitle   lipgloss.Style // "Modified Files" heading

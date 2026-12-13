@@ -50,6 +50,9 @@ func (m *UI) updateSidebarScrollState() {
 	height := m.layout.sidebar.Dy()
 
 	contentWidth := max(width-2, 1)
+	if m.sidebarHoverFile > len(m.sessionFiles) {
+		m.sidebarHoverFile = 0
+	}
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(session.DisplayTitle(*m.session))
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
@@ -67,7 +70,7 @@ func (m *UI) updateSidebarScrollState() {
 	contentHeight := contentRect.Dy()
 
 	// Render all items without truncation; virtual scrolling handles overflow.
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true)
+	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true, m.sidebarHoverFile-1)
 
 	// Build the scrollable content. The subagent section renders empty
 	// until something is dispatched, so it takes no space in a session
@@ -82,6 +85,21 @@ func (m *UI) updateSidebarScrollState() {
 	}
 	sections = append(sections, filesSection)
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+
+	// Record where each file row lands in the content so pointer motion can
+	// map a visible line back to a file. The files section starts with its
+	// heading and a blank line before the first row.
+	m.sidebarContentRect = contentRect
+	m.sidebarFileRows = m.sidebarFileRows[:0]
+	if len(m.sessionFiles) > 0 {
+		fileStart := 2 // heading + blank line within the files section
+		for _, section := range sections[:len(sections)-1] {
+			fileStart += lipgloss.Height(section)
+		}
+		for i := range m.sessionFiles {
+			m.sidebarFileRows = append(m.sidebarFileRows, fileStart+i)
+		}
+	}
 
 	totalLines := strings.Count(content, "\n") + 1
 	m.sidebarContent = content

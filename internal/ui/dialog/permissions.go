@@ -3,6 +3,7 @@ package dialog
 import (
 	"encoding/json"
 	"fmt"
+	"image"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -63,6 +64,13 @@ type Permissions struct {
 
 	permission     permission.PermissionRequest
 	selectedOption int // 0: Allow, 1: Allow for session, 2: Deny
+	// hoverButton is the button under the pointer (-1 when none). It never
+	// changes selectedOption, so the keyboard cursor stays where it was.
+	hoverButton int
+	buttonRects []image.Rectangle
+	// lastViewHeight is the rendered dialog height at the previous Draw,
+	// used to drop a stale hover when the layout changes.
+	lastViewHeight int
 
 	viewport      viewport.Model
 	viewportDirty bool // true when viewport content needs to be re-rendered
@@ -240,6 +248,7 @@ func NewPermissions(com *common.Common, perm permission.PermissionRequest, opts 
 		com:            com,
 		permission:     perm,
 		selectedOption: defaultSelectedOption(perm),
+		hoverButton:    -1,
 		viewport:       vp,
 		help:           h,
 		keyMap:         km,
@@ -322,6 +331,14 @@ func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 				p.scrollRight()
 			} else {
 				p.viewport, _ = p.viewport.Update(msg)
+			}
+		}
+	case tea.MouseMotionMsg:
+		p.hoverButton = p.buttonAt(msg.X, msg.Y)
+	case tea.MouseClickMsg:
+		if msg.Button == tea.MouseLeft {
+			if index := p.buttonAt(msg.X, msg.Y); index >= 0 {
+				return p.respond(permissionOptions[index].action)
 			}
 		}
 	case common.CoalescedWheelMsg:
@@ -435,7 +452,7 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	contentWidth := p.calculateContentWidth(width)
 	header := p.renderHeader(contentWidth)
-	buttons := p.renderButtons(contentWidth, fullscreen)
+	buttons, buttonRects := p.layoutButtons(contentWidth, fullscreen)
 	// Pack the hints to the content width so they truncate cleanly instead
 	// of overflowing. The dialog frame supplies the padding, so this renders
 	// the hint line without the extra help view inset that renderDialogHelp
@@ -489,7 +506,35 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	parts = append(parts, "", buttons, "", helpView)
 
 	innerContent := lipgloss.JoinVertical(lipgloss.Left, parts...)
-	DrawCenterCursor(scr, area, dialogStyle.Render(innerContent), nil)
+	rendered := dialogStyle.Render(innerContent)
+
+	if height := lipgloss.Height(rendered); height != p.lastViewHeight {
+		// A reflow moves the buttons; a hover recorded against the old
+		// layout would point at nothing (or the wrong choice).
+		p.lastViewHeight = height
+		p.hoverButton = -1
+	}
+
+	// The button block sits below the header, the optional blank + content,
+	// and one blank separator.
+	buttonsOffset := lipgloss.Height(header)
+	if content != "" {
+		buttonsOffset += 1 + lipgloss.Height(content)
+	}
+	buttonsOffset += 1
+
+	viewWidth, viewHeight := lipgloss.Size(rendered)
+	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
+	innerX := dialogArea.Min.X +
+		dialogStyle.GetMarginLeft() + dialogStyle.GetBorderLeftSize() + dialogStyle.GetPaddingLeft()
+	innerY := dialogArea.Min.Y +
+		dialogStyle.GetMarginTop() + dialogStyle.GetBorderTopSize() + dialogStyle.GetPaddingTop()
+	p.buttonRects = p.buttonRects[:0]
+	for _, rect := range buttonRects {
+		p.buttonRects = append(p.buttonRects, rect.Add(image.Pt(innerX, innerY+buttonsOffset)))
+	}
+
+	DrawCenterCursor(scr, area, rendered, nil)
 	return nil
 }
 
@@ -839,25 +884,94 @@ func (p *Permissions) sessionButtonLabel(o permissionOption) (string, int) {
 	return prefix + "Session", ansi.StringWidth(prefix)
 }
 
-func (p *Permissions) renderButtons(contentWidth int, fullscreen bool) string {
-	content := p.renderButtonGroup("  ")
-
-	// Center when stacked or when the dialog fills the screen; otherwise
-	// hug the right edge next to the content. Right-aligning across a
-	// full-screen width leaves the buttons stranded in the corner.
-	align := lipgloss.Right
-	if fullscreen {
-		align = lipgloss.Center
+// buttonOpts returns the render options for every permission button,
+// including the pointer hover state. It never changes selectedOption.
+func (p *Permissions) buttonOpts() []common.ButtonOpts {
+	opts := make([]common.ButtonOpts, len(permissionOptions))
+	for i, o := range permissionOptions {
+		text, underline := o.text, o.underlineIndex
+		if o.action == PermissionAllowForSession {
+			text, underline = p.sessionButtonLabel(o)
+		}
+		opts[i] = common.ButtonOpts{
+			Text:           text,
+			UnderlineIndex: underline,
+			Selected:       p.selectedOption == i,
+			Hovered:        p.hoverButton == i,
+		}
 	}
-	if lipgloss.Width(content) > contentWidth {
-		content = p.renderButtonGroup("\n")
-		align = lipgloss.Center
+	return opts
+}
+
+// buttonStyleFor returns the style family for a button. On a flagged request
+// the approving buttons are negative, because approving is the destructive
+// choice there.
+func (p *Permissions) buttonStyleFor(index int) *styles.Styles {
+	t := p.com.Styles
+	if p.permission.Danger != "" && permissionOptions[index].action != PermissionDeny {
+		danger := *t
+		danger.Button.Focused = danger.Button.Negative
+		return &danger
+	}
+	return t
+}
+
+// layoutButtons renders the button block at contentWidth and returns the
+// block plus the content-relative rectangle of each button. Buttons align
+// right when they fit on one line (centered for fullscreen), and stack
+// centered when the dialog is too narrow.
+func (p *Permissions) layoutButtons(contentWidth int, fullscreen bool) (string, []image.Rectangle) {
+	opts := p.buttonOpts()
+	parts := make([]string, len(opts))
+	widths := make([]int, len(opts))
+	total := 0
+	for i := range opts {
+		parts[i] = common.Button(p.buttonStyleFor(i), opts[i])
+		widths[i] = lipgloss.Width(parts[i])
+		total += widths[i]
+	}
+	spacing := 2
+	total += spacing * (len(parts) - 1)
+
+	if total <= contentWidth {
+		start := contentWidth - total
+		if fullscreen {
+			start = max(0, (contentWidth-total)/2)
+		}
+		rects := make([]image.Rectangle, len(parts))
+		x := start
+		for i, w := range widths {
+			rects[i] = image.Rect(x, 0, x+w, 1)
+			x += w + spacing
+		}
+		return strings.Repeat(" ", start) + strings.Join(parts, "  "), rects
 	}
 
-	return lipgloss.NewStyle().
-		Width(contentWidth).
-		Align(align).
-		Render(content)
+	lines := make([]string, len(parts))
+	rects := make([]image.Rectangle, len(parts))
+	for i, part := range parts {
+		start := max(0, (contentWidth-widths[i])/2)
+		lines[i] = strings.Repeat(" ", start) + part
+		rects[i] = image.Rect(start, i, start+widths[i], i+1)
+	}
+	return strings.Join(lines, "\n"), rects
+}
+
+// buttonAt returns the index of the button under the given screen cell, or
+// -1. It uses the rectangles recorded by the last Draw.
+func (p *Permissions) buttonAt(x, y int) int {
+	point := image.Pt(x, y)
+	for i, rect := range p.buttonRects {
+		if point.In(rect) {
+			return i
+		}
+	}
+	return -1
+}
+
+// HandlesHover implements [HoverDialog].
+func (p *Permissions) HandlesHover() bool {
+	return len(p.buttonRects) > 0
 }
 
 func (p *Permissions) canScroll() bool {
