@@ -8,7 +8,6 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/logo"
-	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
 )
@@ -20,13 +19,9 @@ func (m *UI) modelInfo(width int) string {
 	model := m.selectedLargeModel()
 	var modelName, providerName string
 	if model != nil {
-		modelName = model.CatwalkCfg.Name
-		if workspace.IsACPFrontend(m.com.Workspace) {
-			// The agent name is the closest thing ACP has to a provider.
-			providerName = model.Agent
-		} else if providerCfg, ok := m.com.Config().Providers.Get(model.ModelCfg.Provider); ok {
-			providerName = providerCfg.Name
-		}
+		modelName = model.Name
+		// The agent name is the closest thing ACP has to a provider.
+		providerName = model.Agent
 	}
 
 	var modelContext *common.ModelContextInfo
@@ -34,7 +29,6 @@ func (m *UI) modelInfo(width int) string {
 		modelContext = &common.ModelContextInfo{
 			ContextUsed:    m.session.CompletionTokens + m.session.PromptTokens,
 			Cost:           m.session.Cost,
-			ModelContext:   model.CatwalkCfg.ContextWindow,
 			EstimatedUsage: m.session.EstimatedUsage,
 		}
 	}

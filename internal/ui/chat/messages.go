@@ -361,9 +361,6 @@ func (a *AssistantInfoItem) Render(width int) string {
 // then the model ID, which is always identifiable. "Unknown Model" is
 // only used when the message carries no model at all.
 func (a *AssistantInfoItem) modelDisplayName() string {
-	if model := a.cfg.GetModel(a.message.Provider, a.message.Model); model != nil && model.Name != "" {
-		return model.Name
-	}
 	if a.message.ModelName != "" {
 		return a.message.ModelName
 	}
@@ -405,14 +402,13 @@ func (a *AssistantInfoItem) renderContent(width int) string {
 		}
 		return fmt.Sprintf("%s %s", icon, modelFormatted)
 	}
-	providerName := a.message.Provider
-	if providerConfig, ok := a.cfg.Providers.Get(a.message.Provider); ok {
-		providerName = providerConfig.Name
+	provider := ""
+	if a.message.Provider != "" {
+		provider = " " + a.sty.Messages.AssistantInfoProvider.Render("via "+a.message.Provider)
 	}
-	provider := a.sty.Messages.AssistantInfoProvider.Render(fmt.Sprintf("via %s", providerName))
 	duration := time.Unix(finishData.Time, 0).Sub(a.lastUserMessageTime)
 	infoMsg := a.sty.Messages.AssistantInfoDuration.Render(fmt.Sprintf("in %s", duration))
-	assistant := fmt.Sprintf("%s %s %s %s", icon, modelFormatted, provider, infoMsg)
+	assistant := fmt.Sprintf("%s %s%s %s", icon, modelFormatted, provider, infoMsg)
 	if savings != "" {
 		assistant = fmt.Sprintf("%s %s", assistant, savings)
 	}

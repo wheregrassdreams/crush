@@ -28,7 +28,6 @@ var (
 	_ StyleRefresher = (*Theme)(nil)
 	_ StyleRefresher = (*ThemeEditor)(nil)
 	_ StyleRefresher = (*ThemeNew)(nil)
-	_ StyleRefresher = (*AWSSSO)(nil)
 	_ StyleRefresher = (*FilePicker)(nil)
 	_ StyleRefresher = (*QuestionForm)(nil)
 	_ StyleRefresher = (*SingleChoice)(nil)

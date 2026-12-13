@@ -638,7 +638,7 @@ func TestBusyRefreshCarriesReadyAndModel(t *testing.T) {
 
 	ws := &countingWorkspace{
 		ready: true,
-		model: workspace.AgentModel{ModelCfg: config.SelectedModel{Model: "test-model", Provider: "prov"}},
+		model: workspace.AgentModel{ModelCfg: workspace.ModelCfg{Model: "test-model"}},
 	}
 	m := newBusyUI(ws)
 	require.Nil(t, m.selectedLargeModel(), "before any probe the model is unknown")
@@ -661,11 +661,11 @@ func TestAgentModelChangedRefreshesModel(t *testing.T) {
 
 	ws := &countingWorkspace{
 		ready: true,
-		model: workspace.AgentModel{ModelCfg: config.SelectedModel{Model: "new-model"}},
+		model: workspace.AgentModel{ModelCfg: workspace.ModelCfg{Model: "new-model"}},
 	}
 	m := newBusyUI(ws)
 	warmCaches(m, false)
-	m.agentModel = workspace.AgentModel{ModelCfg: config.SelectedModel{Model: "old-model"}}
+	m.agentModel = workspace.AgentModel{ModelCfg: workspace.ModelCfg{Model: "old-model"}}
 	ws.resetCounters()
 
 	_, cmd := m.Update(agentModelChangedMsg{})

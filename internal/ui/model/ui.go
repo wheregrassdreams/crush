@@ -605,10 +605,7 @@ func (m *UI) Init() tea.Cmd {
 	// Prompt recall is a local file read now, so it is loaded once at boot
 	// rather than reloaded per session.
 	cmds = append(cmds, m.loadPromptHistory())
-	// Prime the ChatGPT model catalog: a signed-in OpenAI provider
-	// whose catalog is missing (the fetch at login failed, or the
-	// credentials predate it) refills lazily, so the models dialog shows
-	// the subscription section as soon as it is opened.
+	// Prime the memoized model state off-thread.
 	cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
 		_ = m.com.Workspace.UpdateAgentModel(context.TODO())
 		return nil
@@ -3408,50 +3405,19 @@ func (m *UI) inlineFocusHelp() key.Binding {
 	return tab
 }
 
-func (m *UI) currentModelSupportsImages() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Vision
-}
+// currentModelSupportsImages reports whether attachments may be offered.
+// ACP does not advertise model capabilities, so the frontend sends them and
+// lets the agent reject what it cannot use.
+func (m *UI) currentModelSupportsImages() bool { return true }
 
-func (m *UI) currentModelSupportsAudio() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Audio
-}
+// currentModelSupportsAudio is the audio counterpart of
+// currentModelSupportsImages.
+func (m *UI) currentModelSupportsAudio() bool { return true }
 
 // currentModelMaxAttachments returns the maximum number of attachments the
-// current model accepts in a single request. Zero means the provider does
-// not enforce a hard limit.
-func (m *UI) currentModelMaxAttachments() int {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return 0
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return 0
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	if model == nil {
-		return 0
-	}
-	return model.MaxAttachments
-}
+// current model accepts. ACP does not advertise a limit, so zero means the
+// frontend imposes none.
+func (m *UI) currentModelMaxAttachments() int { return 0 }
 
 // attachmentsLimitReached reports whether the current model's attachment
 // limit is already exhausted by the pending attachments.

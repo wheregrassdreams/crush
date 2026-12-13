@@ -23,7 +23,6 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/v3/pkg/catwalk"
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	acp "github.com/charmbracelet/crush/internal/acpclient"
@@ -663,12 +662,11 @@ func (w *ACPWorkspace) AgentModel() AgentModel {
 	value := option.CurrentValue()
 	return AgentModel{
 		Agent: agent,
-		// The sidebar renders CatwalkCfg.Name; the protocol only carries
-		// the label, so it is the best display name available.
-		CatwalkCfg: catwalk.Model{Name: value.Label},
-		ModelCfg: config.SelectedModel{
-			Provider: "acp",
-			Model:    value.Value,
+		// The protocol carries a label for each config option value; it is
+		// the best display name available.
+		Name: value.Label,
+		ModelCfg: ModelCfg{
+			Model: value.Value,
 		},
 	}
 }
@@ -1751,6 +1749,3 @@ func IsACPFrontend(ws Workspace) bool {
 	_, ok := ws.(*ACPWorkspace)
 	return ok
 }
-
-// ensure catwalk stays an import until model reporting lands.
-var _ catwalk.Model

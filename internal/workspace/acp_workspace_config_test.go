@@ -48,7 +48,7 @@ func TestACPWorkspaceConfigOptions(t *testing.T) {
 	// Before any session exists there is nothing to list: a model is a
 	// session property, and configOptions arrive in session/new.
 	require.Empty(t, w.ConfigOptions())
-	require.Empty(t, w.AgentModel().CatwalkCfg.Name,
+	require.Empty(t, w.AgentModel().Name,
 		"AgentModel must not invent a model before a session exists")
 
 	sess, err := w.CreateSession(ctx, "config test")
@@ -68,7 +68,7 @@ func TestACPWorkspaceConfigOptions(t *testing.T) {
 
 	before := w.AgentModel()
 	require.Equal(t, "zcode/GLM-5.3-Flash", before.ModelCfg.Model)
-	require.Equal(t, "GLM 5.3 Flash", before.CatwalkCfg.Name,
+	require.Equal(t, "GLM 5.3 Flash", before.Name,
 		"the sidebar name comes from the advertised value label")
 
 	// The response's option set must be folded back, not discarded.
@@ -77,7 +77,7 @@ func TestACPWorkspaceConfigOptions(t *testing.T) {
 	require.Equal(t, "zcode/GLM-5.3", after.Current)
 	switched := w.AgentModel()
 	require.Equal(t, "zcode/GLM-5.3", switched.ModelCfg.Model)
-	require.Equal(t, "GLM 5.3", switched.CatwalkCfg.Name)
+	require.Equal(t, "GLM 5.3", switched.Name)
 
 	// Unknown option IDs are a client bug surfaced as an error, not a
 	// silent no-op.
@@ -99,15 +99,4 @@ func TestACPWorkspaceConfigTracksStoreWrites(t *testing.T) {
 
 	require.Same(t, cfg, w.Config(),
 		"Config must read through the store rather than the pointer cached at construction")
-
-	// Every config mutator republishes a fresh config pointer; the cached
-	// pointer would still show the old value.
-	store.OverridePreferredModel(config.SelectedModelTypeLarge, config.SelectedModel{
-		Provider: "acp",
-		Model:    "agent/model",
-	})
-
-	updated := w.Config()
-	require.NotSame(t, cfg, updated, "a config write must be visible through Config")
-	require.Equal(t, "agent/model", updated.Models[config.SelectedModelTypeLarge].Model)
 }

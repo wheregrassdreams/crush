@@ -1,11 +1,9 @@
 package model
 
 import (
-	"fmt"
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -125,18 +123,9 @@ func renderHeaderDetails(
 
 	var parts []string
 
-	agentCfg := com.Config().Agents[config.AgentCoder]
-	model := com.Config().GetModelByType(agentCfg.Model)
-	if model != nil && model.ContextWindow > 0 {
-		percentage := (float64(session.CompletionTokens+session.PromptTokens) / float64(model.ContextWindow)) * 100
-		percentageText := fmt.Sprintf("%d%%", int(percentage))
-		if session.EstimatedUsage {
-			percentageText = "~" + percentageText
-		}
-		formattedPercentage := t.Header.Percentage.Render(percentageText)
-		parts = append(parts, formattedPercentage)
-	}
-
+	// Context usage is the agent's to report; ACP has no context-window
+	// advertisement, so the header omits a percentage instead of inventing
+	// one.
 	const keystroke = "ctrl+d"
 	if detailsOpen {
 		parts = append(parts, t.Header.Keystroke.Render(keystroke)+t.Header.KeystrokeTip.Render(" close"))

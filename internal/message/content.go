@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"charm.land/catwalk/v3/pkg/catwalk"
 )
 
 type MessageRole string
@@ -102,12 +100,8 @@ type BinaryContent struct {
 	Data     []byte
 }
 
-func (bc BinaryContent) String(p catwalk.InferenceProvider) string {
-	base64Encoded := base64.StdEncoding.EncodeToString(bc.Data)
-	if p == catwalk.InferenceProviderOpenAI {
-		return "data:" + bc.MIMEType + ";base64," + base64Encoded
-	}
-	return base64Encoded
+func (bc BinaryContent) String() string {
+	return base64.StdEncoding.EncodeToString(bc.Data)
 }
 
 func (BinaryContent) isPart() {}

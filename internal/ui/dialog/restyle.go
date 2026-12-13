@@ -92,10 +92,6 @@ func (d *ThemeNew) RefreshStyles() {
 }
 
 // RefreshStyles implements [StyleRefresher].
-func (m *AWSSSO) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-	m.spinner.Style = m.com.Styles.Dialog.OAuth.Spinner
-}
 
 // RefreshStyles implements [StyleRefresher].
 func (a *Auth) RefreshStyles() {

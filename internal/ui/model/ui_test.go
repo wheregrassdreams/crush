@@ -10,9 +10,7 @@ import (
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
@@ -27,208 +25,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
-
-func TestCurrentModelSupportsImages(t *testing.T) {
-	t.Parallel()
-
-	t.Run("returns false when config is nil", func(t *testing.T) {
-		t.Parallel()
-
-		ui := newTestUIWithConfig(t, nil)
-		require.False(t, ui.currentModelSupportsImages())
-	})
-
-	t.Run("returns false when coder agent is missing", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := &config.Config{
-			Providers: csync.NewMap[string, config.ProviderConfig](),
-			Agents:    map[string]config.Agent{},
-		}
-		ui := newTestUIWithConfig(t, cfg)
-		require.False(t, ui.currentModelSupportsImages())
-	})
-
-	t.Run("returns false when model is not found", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := &config.Config{
-			Providers: csync.NewMap[string, config.ProviderConfig](),
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-		ui := newTestUIWithConfig(t, cfg)
-		require.False(t, ui.currentModelSupportsImages())
-	})
-
-	t.Run("returns true when current model supports images", func(t *testing.T) {
-		t.Parallel()
-
-		providers := csync.NewMap[string, config.ProviderConfig]()
-		providers.Set("test-provider", config.ProviderConfig{
-			ID: "test-provider",
-			Models: []catwalk.Model{
-				{ID: "test-model", Capabilities: catwalk.Capabilities{Vision: true}},
-			},
-		})
-
-		cfg := &config.Config{
-			Models: map[config.SelectedModelType]config.SelectedModel{
-				config.SelectedModelTypeLarge: {
-					Provider: "test-provider",
-					Model:    "test-model",
-				},
-			},
-			Providers: providers,
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-
-		ui := newTestUIWithConfig(t, cfg)
-		require.True(t, ui.currentModelSupportsImages())
-	})
-}
-
-func TestCurrentModelSupportsAudio(t *testing.T) {
-	t.Parallel()
-
-	t.Run("returns false when config is nil", func(t *testing.T) {
-		t.Parallel()
-
-		ui := newTestUIWithConfig(t, nil)
-		require.False(t, ui.currentModelSupportsAudio())
-	})
-
-	t.Run("returns false when coder agent is missing", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := &config.Config{
-			Providers: csync.NewMap[string, config.ProviderConfig](),
-			Agents:    map[string]config.Agent{},
-		}
-		ui := newTestUIWithConfig(t, cfg)
-		require.False(t, ui.currentModelSupportsAudio())
-	})
-
-	t.Run("returns false when model is not found", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := &config.Config{
-			Providers: csync.NewMap[string, config.ProviderConfig](),
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-		ui := newTestUIWithConfig(t, cfg)
-		require.False(t, ui.currentModelSupportsAudio())
-	})
-
-	t.Run("returns true when current model supports audio", func(t *testing.T) {
-		t.Parallel()
-
-		providers := csync.NewMap[string, config.ProviderConfig]()
-		providers.Set("test-provider", config.ProviderConfig{
-			ID: "test-provider",
-			Models: []catwalk.Model{
-				{ID: "test-model", Capabilities: catwalk.Capabilities{Audio: true}},
-			},
-		})
-
-		cfg := &config.Config{
-			Models: map[config.SelectedModelType]config.SelectedModel{
-				config.SelectedModelTypeLarge: {
-					Provider: "test-provider",
-					Model:    "test-model",
-				},
-			},
-			Providers: providers,
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-
-		ui := newTestUIWithConfig(t, cfg)
-		require.True(t, ui.currentModelSupportsAudio())
-	})
-
-	t.Run("returns false when audio capability is unset", func(t *testing.T) {
-		t.Parallel()
-
-		providers := csync.NewMap[string, config.ProviderConfig]()
-		providers.Set("test-provider", config.ProviderConfig{
-			ID: "test-provider",
-			Models: []catwalk.Model{
-				{ID: "test-model", Capabilities: catwalk.Capabilities{Vision: true}},
-			},
-		})
-
-		cfg := &config.Config{
-			Models: map[config.SelectedModelType]config.SelectedModel{
-				config.SelectedModelTypeLarge: {
-					Provider: "test-provider",
-					Model:    "test-model",
-				},
-			},
-			Providers: providers,
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-
-		ui := newTestUIWithConfig(t, cfg)
-		require.False(t, ui.currentModelSupportsAudio())
-	})
-}
-
-func TestAttachmentsLimit(t *testing.T) {
-	t.Parallel()
-
-	newCfg := func(maxAttachments int) *config.Config {
-		providers := csync.NewMap[string, config.ProviderConfig]()
-		providers.Set("test-provider", config.ProviderConfig{
-			ID: "test-provider",
-			Models: []catwalk.Model{
-				{ID: "test-model", MaxAttachments: maxAttachments},
-			},
-		})
-		return &config.Config{
-			Models: map[config.SelectedModelType]config.SelectedModel{
-				config.SelectedModelTypeLarge: {
-					Provider: "test-provider",
-					Model:    "test-model",
-				},
-			},
-			Providers: providers,
-			Agents: map[string]config.Agent{
-				config.AgentCoder: {Model: config.SelectedModelTypeLarge},
-			},
-		}
-	}
-
-	t.Run("no limit when the model does not set max_attachments", func(t *testing.T) {
-		t.Parallel()
-
-		ui := newTestUIWithConfig(t, newCfg(0))
-		require.Zero(t, ui.currentModelMaxAttachments())
-		require.False(t, ui.attachmentsLimitReached())
-	})
-
-	t.Run("limit reached when pending attachments hit max_attachments", func(t *testing.T) {
-		t.Parallel()
-
-		ui := newTestUIWithConfig(t, newCfg(2))
-		ui.attachments = attachments.New(nil, attachments.Keymap{})
-		require.False(t, ui.attachmentsLimitReached())
-
-		ui.attachments.Update(message.Attachment{FileName: "a.png"})
-		require.False(t, ui.attachmentsLimitReached())
-
-		ui.attachments.Update(message.Attachment{FileName: "b.png"})
-		require.True(t, ui.attachmentsLimitReached())
-	})
-}
 
 func TestMouseMode(t *testing.T) {
 	t.Parallel()
@@ -362,9 +158,7 @@ func TestToggleInputMode(t *testing.T) {
 func newPlanUI(t *testing.T, sessionID string) (*UI, *testWorkspace) {
 	t.Helper()
 	sty := styles.CharmtonePantera()
-	cfg := &config.Config{
-		Providers: csync.NewMap[string, config.ProviderConfig](),
-	}
+	cfg := &config.Config{}
 	ws := &testWorkspace{cfg: cfg}
 	var sess *session.Session
 	if sessionID != "" {
@@ -432,9 +226,7 @@ func TestToggleSidebarKeyBinding(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	ws := &testWorkspace{cfg: &config.Config{
-		Providers: csync.NewMap[string, config.ProviderConfig](),
-	}}
+	ws := &testWorkspace{cfg: &config.Config{}}
 	com := &common.Common{Workspace: ws, Styles: &sty}
 	keyMap := DefaultKeyMap()
 	att := attachments.New(nil, attachments.Keymap{
@@ -617,9 +409,7 @@ func TestHandlePlanHandoff_RequestChangesSendsFeedbackInPlanMode(t *testing.T) {
 	require.NotNil(t, cmd)
 	require.Equal(t, uiInputModePlan, u.mode)
 
-	batch, ok := cmd().(tea.BatchMsg)
-	require.True(t, ok)
-	for _, nested := range batch {
+	for _, nested := range batchCommands(cmd) {
 		if nested != nil {
 			nested()
 		}
@@ -681,9 +471,7 @@ func TestPlanHandoffRequestChangesAllowsChatTextSelection(t *testing.T) {
 	t.Parallel()
 
 	u := newTestUI()
-	u.com.Workspace = &testWorkspace{cfg: &config.Config{
-		Providers: csync.NewMap[string, config.ProviderConfig](),
-	}}
+	u.com.Workspace = &testWorkspace{cfg: &config.Config{}}
 	u.dialog = dialog.NewOverlay()
 	u.attachments = attachments.New(nil, attachments.Keymap{})
 	u.layout.main = image.Rect(0, 0, 60, 10)
@@ -741,7 +529,7 @@ func TestPlanHandoffRequestChangesRoutesEditorTextSelection(t *testing.T) {
 
 func TestSetInputMode_SwitchesToCode(t *testing.T) {
 	t.Parallel()
-	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	cfg := &config.Config{}
 	ws := &testWorkspace{cfg: cfg}
 	u := &UI{
 		com:      &common.Common{Workspace: ws},
@@ -755,7 +543,7 @@ func TestSetInputMode_SwitchesToCode(t *testing.T) {
 
 func TestSetInputMode_SwitchesToPlan(t *testing.T) {
 	t.Parallel()
-	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	cfg := &config.Config{}
 	ws := &testWorkspace{cfg: cfg}
 	u := &UI{
 		com:      &common.Common{Workspace: ws},
@@ -1008,7 +796,7 @@ func TestGeneratedPlanContinuationIsHidden(t *testing.T) {
 	u, ws := newPlanUI(t, "sess-1")
 	ws.agentReady = true
 	for _, hidden := range []bool{true, false} {
-		batch := u.sendMessageInternal("Implement the plan.", hidden)().(tea.BatchMsg)
+		batch := batchCommands(u.sendMessageInternal("Implement the plan.", hidden))
 		for _, cmd := range batch {
 			if cmd != nil {
 				cmd()
@@ -1113,7 +901,7 @@ func (w *configHostWorkspace) Authenticate(context.Context, string) error { retu
 func newConfigHostUI(t *testing.T) (*UI, *configHostWorkspace) {
 	t.Helper()
 	sty := styles.CharmtonePantera()
-	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	cfg := &config.Config{}
 	ws := &configHostWorkspace{
 		testWorkspace: testWorkspace{cfg: cfg},
 		options: []workspace.ConfigOption{{

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/stretchr/testify/require"
@@ -101,7 +100,7 @@ func TestTruncationInfoItemKeepsFullFooter(t *testing.T) {
 	// GetModel dereferences the Providers map, so it must be
 	// initialized even though no models are configured: the
 	// Prism-routed branch supplies the model name.
-	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	cfg := &config.Config{}
 	finishTime := time.Unix(testFinishTime, 0)
 
 	build := func(reason message.FinishReason) *message.Message {

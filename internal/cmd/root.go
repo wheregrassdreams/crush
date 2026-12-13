@@ -44,8 +44,6 @@ func init() {
 	rootCmd.PersistentFlags().BoolP("debug", "d", false, "Debug")
 	rootCmd.Flags().BoolP("help", "h", false, "Help")
 	rootCmd.PersistentFlags().CountP("yolo", "y", "Skip permission prompts: -y to stop being asked and block dangerous commands, -yy to allow them too")
-	rootCmd.PersistentFlags().StringSlice("channels", nil, "MCP servers to enable as channels (repeatable), e.g. --channels server:webhook")
-	_ = rootCmd.PersistentFlags().MarkHidden("channels")
 	rootCmd.PersistentFlags().String("acp-agent", "", "Run the TUI against an external ACP agent binary instead of Crush's own agent")
 	rootCmd.PersistentFlags().StringSlice("acp-agent-arg", nil, "Arguments passed to the ACP agent binary (repeatable)")
 	rootCmd.Flags().StringP("session", "s", "", "Continue a previous session by ID")
@@ -54,9 +52,7 @@ func init() {
 
 	rootCmd.AddCommand(
 		dirsCmd,
-		updateProvidersCmd,
 		logsCmd,
-		schemaCmd,
 		acpCmd,
 	)
 }
@@ -188,9 +184,9 @@ func takeResumeToken() string {
 // that say where sessions live, so the session is found again, the external
 // ACP agent, so the TUI keeps talking to it instead of falling back to
 // Crush's own runtime, and the prompt overrides, so the agent behaves the
-// same. It drops --yolo and --channels on purpose: a terminal resumes without
-// asking the user, so a resumed Crush must not skip permission prompts or act
-// on outside events unless the user opts in again.
+// same. It drops --yolo on purpose: a terminal resumes without asking the
+// user, so a resumed Crush must not skip permission prompts unless the user
+// opts in again.
 func resumeCommand(cmd *cobra.Command) []string {
 	exe := os.Args[0]
 	if !filepath.IsAbs(exe) && filepath.Base(exe) != exe {

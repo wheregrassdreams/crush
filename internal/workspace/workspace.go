@@ -8,7 +8,6 @@ import (
 	"errors"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -49,13 +48,20 @@ type ShellCommandResponse struct {
 }
 
 // AgentModel holds the active agent and its model, as exposed to the UI.
+// The agent owns providers and capabilities; the frontend only renders the
+// label the agent advertised for the current config option.
 type AgentModel struct {
-	// Agent names the active agent (config.AgentCoder or config.AgentPlan),
-	// which every client of a server workspace shares. Empty when unknown,
-	// as with a server too old to report it.
-	Agent      string
-	CatwalkCfg catwalk.Model
-	ModelCfg   config.SelectedModel
+	// Agent names the active agent (config.AgentCoder or config.AgentPlan).
+	Agent string
+	// Name is the human-readable label of the selected model.
+	Name string
+	// ModelCfg carries the model's protocol identifier.
+	ModelCfg ModelCfg
+}
+
+// ModelCfg is the model identifier the agent advertised.
+type ModelCfg struct {
+	Model string
 }
 
 // Workspace is the main abstraction consumed by the TUI and CLI. It
