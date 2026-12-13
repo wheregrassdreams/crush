@@ -8,7 +8,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | Slice | Feature | Disposition | Status | Notes |
 |---|---|---|---|---|
 | V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
-| V2 | LSP | delete full vertical (≈5.5k LOC) | **plan ready** (`/tmp/plan-v2-lsp.md`) | agent tools use `lsp.Manager`; local diagnostics deferred post-V7 |
+| V2 | LSP | delete full vertical (≈5.5k LOC) | **done** (`41428e3`) | net −5,865 LOC; local diagnostics deferred post-V7 |
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **plan ready** (`/tmp/plan-v3-mcp.md`) | ≈ −2,800 LOC; no mid-session add/remove |
 | V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
@@ -129,7 +129,16 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 - Ordering trap: `internal/lsp` imports `config`, so `config.LSP` must go
   after the package.
 - No ACP equivalent. Client-local diagnostics are out of scope and would come
-  back later as the optional `LSPHost`.
+  back later as the optional `LSPHost` (post-V7, not part of the shell).
+- References the plan could not see without the compiler:
+  `ui/dialog/permissions.go` and `acp/diff.go` switch on
+  `ReplaceSymbolToolName`/`ReplaceSymbolPermissionsParams`; `config` keeps
+  LSP names in `allToolNames`, the read-only set and the plan set; the coder
+  prompt has a `{{if .Config.LSP}}` block (it would fail to execute once the
+  field is gone); `shellconfig/template_test.go` uses `lsp add` in its
+  expansion fixture. All removed in the slice.
+- `loadSessionMsg.readFiles` loses its only reader with `lspFilePaths`; the
+  field and `FileTrackerListReadFiles` stay for V7.
 
 ## Conflict matrix (who touches what)
 
@@ -192,6 +201,33 @@ has no reset path.
   (`ok 31.5s`), pty boot (`HAS_CHARM=True HAS_LSPs=False`), `gofmt -l` empty.
 - Left for later: `options.experimental.client_server` config, stale docs,
   unused `HostThemeStyles`.
+
+### V2 — LSP (delete) — `41428e3`
+
+- Deleted the full vertical: `internal/lsp` (2,324), `app/lsp_events.go` (100),
+  eight chat renderers (513), ten agent tool `.go` plus six `.md` (1,385),
+  four workspace methods and three types, `config.LSP`/`LSPConfig` and the
+  powernap defaults, the `shellconfig` `lsp` builtin with `debug-lsp`/
+  `auto-lsp`, the `schema.json` keys, the repo's gopls block and the LSP
+  README/skill/prompt text.
+- UI: `ui/model/lsp.go` and its glyph test go; the header loses the `E<n>`
+  pill and its parameter; landing goes 3→2 resource columns; the sidebar
+  drops the section; compact details goes 4→3 (≈28 → ≈38 columns at 120).
+  `FileTrackerRecordRead` stays in the send path, only `LSPStart` goes.
+- Kept: `tools.LSParams` / `tools.LSPermissionsParams` (the `ls` tool) and
+  `styles.LSP*Icon` (generic glyphs used by the token warning and API-key
+  dialog).
+- Verified: `go build ./...`; `go vet` on ui/workspace/acp/agent; ACP
+  end-to-end (`ok 27.6s`); UI + ACP suites; focused config/shellconfig/tools/
+  agent tests; pty capture at 120×40 shows `Modified Files`/`MCPs`/`Skills`
+  at columns 3/42/80 (was 3/32/60/88) with no `LSPs`, and the landing screen
+  is unchanged; `gofmt -l` empty; `grep -c powernap go.mod` is 0; schema
+  regenerated and diff-clean.
+- Net −5,865 LOC (132 added, 5,997 deleted); 40 files deleted, 60 modified.
+- Left: two prose mentions of LSP in `acp_workspace.go` comments (that file is
+  concurrently edited by F1), and `docs/server/*` (already stale after V1).
+- Next: V2 must merge before V3a/V5a/V6 touch `ui`, `workspace` and `config`;
+  V6's delete list shrinks by the 10 tool `.go` + 6 `.md` + `lspManager` plum.
 
 ## Incident and resolution (resolved)
 
