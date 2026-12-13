@@ -10,36 +10,25 @@ package toolmeta
 // Tool names. These are the wire names the agent puts on tool calls and
 // results; the UI switches on them to pick a renderer.
 const (
-	BashToolName         = "bash"
-	JobOutputToolName    = "job_output"
-	JobKillToolName      = "job_kill"
-	ViewToolName         = "view"
-	WriteToolName        = "write"
-	EditToolName         = "edit"
-	MultiEditToolName    = "multiedit"
-	GlobToolName         = "glob"
-	GrepToolName         = "grep"
-	LSToolName           = "ls"
-	DownloadToolName     = "download"
-	FetchToolName        = "fetch"
-	AgenticFetchToolName = "agentic_fetch"
-	WebFetchToolName     = "web_fetch"
-	WebSearchToolName    = "web_search"
-	SourcegraphToolName  = "sourcegraph"
-	TodosToolName        = "todos"
-	QuestionToolName     = "question"
+	BashToolName        = "bash"
+	JobOutputToolName   = "job_output"
+	JobKillToolName     = "job_kill"
+	ViewToolName        = "view"
+	WriteToolName       = "write"
+	EditToolName        = "edit"
+	MultiEditToolName   = "multiedit"
+	GlobToolName        = "glob"
+	GrepToolName        = "grep"
+	LSToolName          = "ls"
+	DownloadToolName    = "download"
+	FetchToolName       = "fetch"
+	WebFetchToolName    = "web_fetch"
+	WebSearchToolName   = "web_search"
+	SourcegraphToolName = "sourcegraph"
+	TodosToolName       = "todos"
+	QuestionToolName    = "question"
 
 	// BashNoOutput is the result content the bash tool returns for a
 	// command that printed nothing.
 	BashNoOutput = "no output"
-)
-
-// Subagent tool names. They are runtime-only today (an external ACP agent
-// owns its own tools), but the transcript renderer still recognises them.
-const (
-	AgentToolName         = "agent"
-	AgentDispatchToolName = "agent_dispatch"
-	AgentSendToolName     = "agent_send"
-	AgentStatusToolName   = "agent_status"
-	AgentStopToolName     = "agent_stop"
 )

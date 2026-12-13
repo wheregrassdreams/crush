@@ -6,7 +6,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -126,14 +125,9 @@ func queueList(queueItems []string, t *styles.Styles) string {
 	return strings.Join(lines, "\n")
 }
 
-// queueItem renders one queued prompt on a single line. A subagent report
-// reads like its transcript header, not the raw markup the model gets.
+// queueItem renders one queued prompt on a single line.
 func queueItem(item string, t *styles.Styles) string {
-	report, ok := message.ParseSubAgentReportPrompt(item)
-	if !ok {
-		return t.Pills.QueueItemText.Render(singleLine(item))
-	}
-	return chat.SubagentReportTitle(t, report.Label)
+	return t.Pills.QueueItemText.Render(singleLine(item))
 }
 
 // singleLine collapses runs of whitespace, newlines included, so a queued

@@ -46,12 +46,6 @@ type FetchPermissionsParams struct {
 	Timeout int    `json:"timeout,omitempty"`
 }
 
-// AgenticFetchPermissionsParams defines the permission parameters for the agentic fetch tool.
-type AgenticFetchPermissionsParams struct {
-	URL    string `json:"url,omitempty"`
-	Prompt string `json:"prompt"`
-}
-
 type DownloadPermissionsParams struct {
 	URL      string `json:"url"`
 	FilePath string `json:"file_path"`

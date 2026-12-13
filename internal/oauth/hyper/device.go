@@ -13,10 +13,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/oauth"
 )
+
+// defaultBaseURL is the default Hyper proxy URL.
+const defaultBaseURL = "https://hyper.charm.land"
+
+// baseURL returns the Hyper base URL, which is either $HYPER_URL or the
+// default.
+func baseURL() string {
+	if u := os.Getenv("HYPER_URL"); u != "" {
+		return u
+	}
+	return defaultBaseURL
+}
 
 // DeviceAuthResponse contains the response from the device authorization endpoint.
 type DeviceAuthResponse struct {
@@ -38,7 +49,7 @@ type TokenResponse struct {
 
 // InitiateDeviceAuth calls the /device/auth endpoint to start the device flow.
 func InitiateDeviceAuth(ctx context.Context) (*DeviceAuthResponse, error) {
-	url := hyper.BaseURL() + "/device/auth"
+	url := baseURL() + "/device/auth"
 
 	req, err := http.NewRequestWithContext(
 		ctx, http.MethodPost, url,
@@ -116,7 +127,7 @@ func PollForToken(ctx context.Context, deviceCode string, expiresIn int) (string
 
 func pollOnce(ctx context.Context, deviceCode string) (TokenResponse, error) {
 	var result TokenResponse
-	url := fmt.Sprintf("%s/device/auth/%s", hyper.BaseURL(), deviceCode)
+	url := fmt.Sprintf("%s/device/auth/%s", baseURL(), deviceCode)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return result, fmt.Errorf("create request: %w", err)
@@ -160,7 +171,7 @@ func ExchangeToken(ctx context.Context, refreshToken string) (*oauth.Token, erro
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	url := hyper.BaseURL() + "/token/exchange"
+	url := baseURL() + "/token/exchange"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -217,7 +228,7 @@ func IntrospectToken(ctx context.Context, accessToken string) (*IntrospectTokenR
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	url := hyper.BaseURL() + "/token/introspect"
+	url := baseURL() + "/token/introspect"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)

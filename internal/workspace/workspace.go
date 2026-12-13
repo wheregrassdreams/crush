@@ -18,6 +18,18 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 )
 
+// RunComplete reports that a prompt's turn ended. The frontend retires the
+// pending turn, its clock and its spinner from it. It replaces the old agent
+// runtime's notify.RunComplete: in ACP the agent owns the turn, so only the
+// workspace knows when session/prompt returned.
+type RunComplete struct {
+	SessionID string
+	// Text is the assistant's answer, used to detect a ready plan.
+	Text      string
+	Error     string
+	Cancelled bool
+}
+
 // Reasons the coder agent may be unavailable, returned by
 // Workspace.AgentReadyErr so callers can tell a genuinely
 // uninitialized agent apart from a lost server connection.

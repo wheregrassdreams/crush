@@ -4,12 +4,12 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,14 +21,14 @@ func newProgramStatusUI(t *testing.T) *UI {
 	return u
 }
 
-func runCompleteMsg(rc notify.RunComplete) tea.Msg {
+func runCompleteMsg(rc workspace.RunComplete) tea.Msg {
 	if rc.SessionID == "" {
 		rc.SessionID = "s1"
 	}
-	return pubsub.Event[notify.RunComplete]{Type: pubsub.UpdatedEvent, Payload: rc}
+	return pubsub.Event[workspace.RunComplete]{Type: pubsub.UpdatedEvent, Payload: rc}
 }
 
-func finished() tea.Msg { return runCompleteMsg(notify.RunComplete{}) }
+func finished() tea.Msg { return runCompleteMsg(workspace.RunComplete{}) }
 
 func TestProgramStatus(t *testing.T) {
 	cases := []struct {
@@ -110,16 +110,16 @@ func TestTurnOutcome(t *testing.T) {
 		want tea.ProgramState
 	}{
 		{"finished", []tea.Msg{finished()}, tea.ProgramStateDone},
-		{"failed", []tea.Msg{runCompleteMsg(notify.RunComplete{Error: "boom"})}, tea.ProgramStateError},
-		{"cancelled is idle", []tea.Msg{finished(), runCompleteMsg(notify.RunComplete{Error: "context canceled", Cancelled: true})}, ""},
-		{"queued prompt failing after a finished one", []tea.Msg{finished(), runCompleteMsg(notify.RunComplete{Error: "boom"})}, tea.ProgramStateError},
+		{"failed", []tea.Msg{runCompleteMsg(workspace.RunComplete{Error: "boom"})}, tea.ProgramStateError},
+		{"cancelled is idle", []tea.Msg{finished(), runCompleteMsg(workspace.RunComplete{Error: "context canceled", Cancelled: true})}, ""},
+		{"queued prompt failing after a finished one", []tea.Msg{finished(), runCompleteMsg(workspace.RunComplete{Error: "boom"})}, tea.ProgramStateError},
 		// In local mode AgentRun returns only after the turn, so this arrives
 		// after the run completes and must not clear it.
 		{"run submitted after finishing", []tea.Msg{finished(), agentRunSubmittedMsg{}}, tea.ProgramStateDone},
 		{"focus clears", []tea.Msg{finished(), tea.FocusMsg{}}, ""},
-		{"other session ignored", []tea.Msg{finished(), runCompleteMsg(notify.RunComplete{SessionID: "other", Error: "boom"})}, tea.ProgramStateDone},
-		{"other session cancel ignored", []tea.Msg{finished(), runCompleteMsg(notify.RunComplete{SessionID: "other", Cancelled: true})}, tea.ProgramStateDone},
-		{"other session finish ignored", []tea.Msg{runCompleteMsg(notify.RunComplete{SessionID: "child"})}, ""},
+		{"other session ignored", []tea.Msg{finished(), runCompleteMsg(workspace.RunComplete{SessionID: "other", Error: "boom"})}, tea.ProgramStateDone},
+		{"other session cancel ignored", []tea.Msg{finished(), runCompleteMsg(workspace.RunComplete{SessionID: "other", Cancelled: true})}, tea.ProgramStateDone},
+		{"other session finish ignored", []tea.Msg{runCompleteMsg(workspace.RunComplete{SessionID: "child"})}, ""},
 		{"switching session clears", []tea.Msg{finished(), loadSessionMsg{session: &session.Session{ID: "s2"}}}, ""},
 	}
 	for _, c := range cases {

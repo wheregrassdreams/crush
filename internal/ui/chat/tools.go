@@ -17,7 +17,6 @@ import (
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/stringext"
-	"github.com/charmbracelet/crush/internal/toolmeta"
 	tools "github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -287,12 +286,6 @@ func NewToolMessageItem(
 		item = NewFetchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.SourcegraphToolName:
 		item = NewSourcegraphToolMessageItem(sty, toolCall, result, canceled)
-	case toolmeta.AgentToolName, toolmeta.AgentDispatchToolName:
-		item = NewAgentToolMessageItem(sty, toolCall, result, canceled)
-	case toolmeta.AgentSendToolName, toolmeta.AgentStatusToolName, toolmeta.AgentStopToolName:
-		item = NewAgentControlToolMessageItem(sty, toolCall, result, canceled)
-	case tools.AgenticFetchToolName:
-		item = NewAgenticFetchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.WebFetchToolName:
 		item = NewWebFetchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.WebSearchToolName:
@@ -1470,18 +1463,6 @@ func (t *baseToolMessageItem) formatParametersForCopy() string {
 			}
 			return strings.Join(parts, "\n")
 		}
-	case tools.AgenticFetchToolName:
-		var params tools.AgenticFetchParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			var parts []string
-			if params.URL != "" {
-				parts = append(parts, fmt.Sprintf("**URL:** %s", params.URL))
-			}
-			if params.Prompt != "" {
-				parts = append(parts, fmt.Sprintf("**Prompt:** %s", params.Prompt))
-			}
-			return strings.Join(parts, "\n")
-		}
 	case tools.WebFetchToolName:
 		var params tools.WebFetchParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
@@ -1546,37 +1527,6 @@ func (t *baseToolMessageItem) formatParametersForCopy() string {
 			}
 			return strings.Join(parts, "\n")
 		}
-	case toolmeta.AgentToolName:
-		var params toolmeta.AgentParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			return fmt.Sprintf("**Task:**\n%s", params.Prompt)
-		}
-	case toolmeta.AgentDispatchToolName:
-		var params toolmeta.AgentDispatchParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			return fmt.Sprintf("**Task (%s):**\n%s", params.Label, params.Prompt)
-		}
-	case toolmeta.AgentSendToolName:
-		var params toolmeta.AgentSendParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			return fmt.Sprintf("**To %s:**\n%s", params.Label, params.Message)
-		}
-	case toolmeta.AgentStatusToolName:
-		var params toolmeta.AgentStatusParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			if params.Label == "" {
-				return "**Subagents:** all"
-			}
-			return fmt.Sprintf("**Subagent:** %s", params.Label)
-		}
-	case toolmeta.AgentStopToolName:
-		var params toolmeta.AgentStopParams
-		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
-			if params.Reason == "" {
-				return fmt.Sprintf("**Stop:** %s", params.Label)
-			}
-			return fmt.Sprintf("**Stop:** %s\n**Reason:** %s", params.Label, params.Reason)
-		}
 	}
 
 	var params map[string]any
@@ -1621,12 +1571,8 @@ func (t *baseToolMessageItem) formatResultForCopy() string {
 		return t.formatWriteResultForCopy()
 	case tools.FetchToolName:
 		return t.formatFetchResultForCopy()
-	case tools.AgenticFetchToolName:
-		return t.formatAgenticFetchResultForCopy()
 	case tools.WebFetchToolName:
 		return t.formatWebFetchResultForCopy()
-	case toolmeta.AgentToolName, toolmeta.AgentDispatchToolName:
-		return t.formatAgentResultForCopy()
 	case tools.DownloadToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName, tools.SourcegraphToolName, tools.TodosToolName:
 		return fmt.Sprintf("```\n%s\n```", t.result.Content)
 	default:
@@ -1879,32 +1825,6 @@ func (t *baseToolMessageItem) formatFetchResultForCopy() string {
 	return result.String()
 }
 
-// formatAgenticFetchResultForCopy formats agentic fetch tool results for clipboard.
-func (t *baseToolMessageItem) formatAgenticFetchResultForCopy() string {
-	if t.result == nil {
-		return ""
-	}
-
-	var params tools.AgenticFetchParams
-	if json.Unmarshal([]byte(t.toolCall.Input), &params) != nil {
-		return t.result.Content
-	}
-
-	var result strings.Builder
-	if params.URL != "" {
-		fmt.Fprintf(&result, "URL: %s\n", params.URL)
-	}
-	if params.Prompt != "" {
-		fmt.Fprintf(&result, "Prompt: %s\n\n", params.Prompt)
-	}
-
-	result.WriteString("```markdown\n")
-	result.WriteString(t.result.Content)
-	result.WriteString("\n```")
-
-	return result.String()
-}
-
 // formatWebFetchResultForCopy formats web fetch tool results for clipboard.
 func (t *baseToolMessageItem) formatWebFetchResultForCopy() string {
 	if t.result == nil {
@@ -1925,34 +1845,9 @@ func (t *baseToolMessageItem) formatWebFetchResultForCopy() string {
 	return result.String()
 }
 
-// formatAgentResultForCopy formats agent tool results for clipboard.
-func (t *baseToolMessageItem) formatAgentResultForCopy() string {
-	if t.result == nil {
-		return ""
-	}
-
-	var result strings.Builder
-
-	if t.result.Content != "" {
-		fmt.Fprintf(&result, "```markdown\n%s\n```", t.result.Content)
-	}
-
-	return result.String()
-}
-
 // prettifyToolName returns a human-readable name for tool names.
 func prettifyToolName(name string) string {
 	switch name {
-	case toolmeta.AgentToolName:
-		return "Agent"
-	case toolmeta.AgentDispatchToolName:
-		return "Create Subagent"
-	case toolmeta.AgentSendToolName:
-		return "Message Subagent"
-	case toolmeta.AgentStatusToolName:
-		return "Subagent Status"
-	case toolmeta.AgentStopToolName:
-		return "Stop Subagent"
 	case tools.BashToolName:
 		return "Bash"
 	case tools.JobOutputToolName:
@@ -1967,8 +1862,6 @@ func prettifyToolName(name string) string {
 		return "Multi-Edit"
 	case tools.FetchToolName:
 		return "Fetch"
-	case tools.AgenticFetchToolName:
-		return "Agentic Fetch"
 	case tools.WebFetchToolName:
 		return "Fetch"
 	case tools.WebSearchToolName:

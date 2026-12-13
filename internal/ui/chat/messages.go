@@ -170,16 +170,6 @@ func ClearItemCache(item MessageItem) {
 	if ar, ok := item.(animRestyler); ok {
 		ar.restyleAnim()
 	}
-	if c, ok := item.(NestedToolContainer); ok {
-		for _, nested := range c.NestedTools() {
-			if cc, ok := nested.(cacheClearable); ok {
-				cc.clearCache()
-			}
-			if v, ok := nested.(interface{ Bump() }); ok {
-				v.Bump()
-			}
-		}
-	}
 	if v, ok := item.(interface{ Bump() }); ok {
 		v.Bump()
 	}
@@ -472,16 +462,14 @@ func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults m
 		if msg.Content().Hidden {
 			return nil
 		}
-		// Reconstruct shell command and subagent report items from their
-		// parts. Both are carried on user-role messages but neither is
-		// something the user typed, so they render as their own items.
+		// Reconstruct shell command items from their parts. They are
+		// carried on user-role messages but are not something the user
+		// typed, so they render as their own items.
 		var items []MessageItem
 		for _, part := range msg.Parts {
 			switch p := part.(type) {
 			case message.ShellCommand:
 				items = append(items, NewShellItem(sty, p.Command, p.Output, p.ExitCode))
-			case message.SubAgentReport:
-				items = append(items, NewSubAgentReportItem(sty, p.Label, p.Model, p.Output, p.Failed))
 			}
 		}
 		if len(items) > 0 {

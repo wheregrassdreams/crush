@@ -511,6 +511,7 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
 
 	go func() {
+		var complete RunComplete
 		defer func() {
 			w.mu.Lock()
 			w.busy[sessionID] = false
@@ -518,6 +519,15 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 			w.emit(pubsub.Event[message.Message]{
 				Type:    pubsub.UpdatedEvent,
 				Payload: w.messageByID(sessionID, assistant.ID),
+			})
+			complete.SessionID = sessionID
+			if complete.Text == "" {
+				am := w.messageByID(sessionID, assistant.ID)
+				complete.Text = am.Content().Text
+			}
+			w.emit(pubsub.Event[RunComplete]{
+				Type:    pubsub.UpdatedEvent,
+				Payload: complete,
 			})
 		}()
 
@@ -530,6 +540,8 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 			w.lastStop[sessionID] = string(resp.StopReason)
 		} else {
 			w.lastStop[sessionID] = "error"
+			complete.Error = err.Error()
+			complete.Cancelled = errors.Is(err, context.Canceled) || w.ctx.Err() != nil
 		}
 		w.mu.Unlock()
 		if err != nil && w.ctx.Err() == nil {

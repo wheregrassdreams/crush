@@ -14,7 +14,6 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
@@ -422,7 +421,7 @@ func isPlanHandoffInline(u *UI) bool {
 func TestHandlePlanHandoff_MarkerOpensInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -513,7 +512,7 @@ func TestInitializeHelpListsQuitOnce(t *testing.T) {
 func TestHandlePlanHandoff_NoMarkerNoInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan without marker.",
 	})
@@ -525,7 +524,7 @@ func TestHandlePlanHandoff_MarkerInProseNoInline(t *testing.T) {
 	u, _ := newPlanUI(t, "sess-1")
 	// The marker mentioned mid-sentence must not trigger a handoff; it
 	// only counts when emitted on a line by itself.
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "I will end with <!-- CRUSH_PLAN_READY --> once the plan is done.",
 	})
@@ -536,7 +535,7 @@ func TestHandlePlanHandoff_MarkerOwnLineWithTrailingText(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
 	// Marker on its own line still triggers even with trailing notes.
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->\nLet me know if anything is off.",
 	})
@@ -546,7 +545,7 @@ func TestHandlePlanHandoff_MarkerOwnLineWithTrailingText(t *testing.T) {
 func TestHandlePlanHandoff_ErrorRunNoInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 		Error:     "something went wrong",
@@ -557,7 +556,7 @@ func TestHandlePlanHandoff_ErrorRunNoInline(t *testing.T) {
 func TestHandlePlanHandoff_CancelledRunNoInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 		Cancelled: true,
@@ -568,7 +567,7 @@ func TestHandlePlanHandoff_CancelledRunNoInline(t *testing.T) {
 func TestHandlePlanHandoff_SessionMismatchNoInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-OTHER",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -579,7 +578,7 @@ func TestHandlePlanHandoff_CodeModeNoInline(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
 	u.mode = uiInputModeCode
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -589,7 +588,7 @@ func TestHandlePlanHandoff_CodeModeNoInline(t *testing.T) {
 func TestHandlePlanHandoff_DuplicateGuard(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	rc := notify.RunComplete{
+	rc := workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	}
@@ -604,7 +603,7 @@ func TestHandlePlanHandoff_RequestChangesSendsFeedbackInPlanMode(t *testing.T) {
 	t.Parallel()
 	u, ws := newPlanUI(t, "sess-1")
 	ws.agentReady = true
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -635,7 +634,7 @@ func TestPlanHandoffBlurPreservesAndRestoresInline(t *testing.T) {
 	u, _ := newPlanUI(t, "sess-1")
 	u.keyMap = DefaultKeyMap()
 	u.state = uiChat
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -665,7 +664,7 @@ func TestPlanHandoffCollapsedClickRestoresFocus(t *testing.T) {
 
 	u, _ := newPlanUI(t, "sess-1")
 	u.state = uiChat
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "Here is the plan.\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -802,7 +801,7 @@ func TestSetInputMode_TracksModeSwitching(t *testing.T) {
 func TestHandlePlanHandoff_SetsPendingPlan(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -812,7 +811,7 @@ func TestHandlePlanHandoff_SetsPendingPlan(t *testing.T) {
 func TestHandlePlanHandoff_DismissKeepsPendingAndReopens(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	})
@@ -831,7 +830,7 @@ func TestPlanHandoffConfirm_ClearsPendingAndSwitchesMode(t *testing.T) {
 	t.Parallel()
 	u, ws := newPlanUI(t, "sess-1")
 	ws.agentReady = true
-	u.handlePlanHandoff(notify.RunComplete{
+	u.handlePlanHandoff(workspace.RunComplete{
 		SessionID: "sess-1",
 		Text:      "plan\n<!-- CRUSH_PLAN_READY -->",
 	})

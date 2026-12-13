@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/stretchr/testify/require"
 )
@@ -33,44 +32,6 @@ func sgrColor(color string) string {
 	var r, g, b int
 	_, _ = fmt.Sscanf(color, "#%02x%02x%02x", &r, &g, &b)
 	return fmt.Sprintf("2;%d;%d;%dm", r, g, b)
-}
-
-func TestClearItemCache_ReachesNestedTools(t *testing.T) {
-	t.Parallel()
-
-	for _, name := range []string{"agent", "agentic_fetch"} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			sty := styles.CharmtonePantera()
-			parentCall := message.ToolCall{ID: "parent", Name: name, Input: `{"prompt":"look"}`, Finished: true}
-			parentResult := &message.ToolResult{ToolCallID: "parent", Content: "done"}
-			childCall := message.ToolCall{ID: "child", Name: "glob", Input: `{"pattern":"*.go"}`, Finished: true}
-			child := NewToolMessageItem(&sty, "msg", childCall, &message.ToolResult{ToolCallID: "child", Content: "main.go"}, false, "")
-
-			var parent MessageItem
-			switch name {
-			case "agent":
-				p := NewAgentToolMessageItem(&sty, parentCall, parentResult, false)
-				p.SetNestedTools([]ToolMessageItem{child})
-				parent = p
-			default:
-				p := NewAgenticFetchToolMessageItem(&sty, parentCall, parentResult, false)
-				p.SetNestedTools([]ToolMessageItem{child})
-				parent = p
-			}
-
-			// Rendering the parent caches the child's render too.
-			require.NotContains(t, parent.Render(80), sgrColor("#ff0404")+"*.go")
-
-			sty = switchedStyles(t, "#010203")
-			ClearItemCache(parent)
-
-			// The pattern is drawn by the nested tool alone, in
-			// fg_most_subtle.
-			require.Contains(t, parent.Render(80), sgrColor("#ff0404")+"*.go",
-				"nested tool kept its old-theme render")
-		})
-	}
 }
 
 func TestHighlight_UsesCurrentSelectionStyle(t *testing.T) {

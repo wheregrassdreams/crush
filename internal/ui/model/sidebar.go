@@ -86,10 +86,6 @@ func (m *UI) updateSidebarScrollState() {
 		m.modelInfo(contentWidth),
 		"",
 	}
-	subAgents := m.subAgentStatuses()
-	if subAgentSection := m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true); subAgentSection != "" {
-		sections = append(sections, subAgentSection, "")
-	}
 	sections = append(sections, filesSection)
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
 

@@ -4,11 +4,11 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -270,8 +270,8 @@ func TestPendingSpinnerIsNotDuplicated(t *testing.T) {
 
 // runComplete delivers the agent's terminal event for sessionID.
 func runComplete(m *UI, sessionID string, cancelled bool) {
-	m.Update(pubsub.Event[notify.RunComplete]{
-		Payload: notify.RunComplete{SessionID: sessionID, Cancelled: cancelled},
+	m.Update(pubsub.Event[workspace.RunComplete]{
+		Payload: workspace.RunComplete{SessionID: sessionID, Cancelled: cancelled},
 	})
 }
 

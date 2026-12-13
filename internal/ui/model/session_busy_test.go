@@ -12,7 +12,6 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
@@ -270,35 +269,6 @@ func TestMessageCreatedEventRefreshesBusyAndQueue(t *testing.T) {
 	require.Equal(t, 1, m.promptQueue.Shown(), "refreshed queue count must land in the cache")
 	require.False(t, m.busyFetchInFlight)
 	require.False(t, m.promptQueueInFlight)
-}
-
-// TestAgentTerminalNotificationsRefreshBusy pins the busy→idle edge: the
-// agent clears its active request before publishing TypeAgentFinished (and
-// TypeAgentError) precisely so observers can re-probe. The handler must
-// invalidate the memoized busy state and re-fetch busy + queue.
-func TestAgentTerminalNotificationsRefreshBusy(t *testing.T) {
-	pinTTLs(t)
-
-	for _, typ := range []notify.Type{notify.TypeAgentFinished, notify.TypeAgentError} {
-		t.Run(string(typ), func(t *testing.T) {
-			ws := &countingWorkspace{ready: true} // agent now idle
-			m := newBusyUI(ws)
-			warmCaches(m, true) // stale: still busy
-			ws.resetCounters()
-			require.True(t, m.isAgentBusy())
-
-			_, cmd := m.Update(pubsub.Event[notify.Notification]{
-				Type:    pubsub.CreatedEvent,
-				Payload: notify.Notification{Type: typ, SessionID: "s1"},
-			})
-			require.True(t, m.busyFetchInFlight, "terminal notification must schedule a busy refresh")
-			require.True(t, m.promptQueueInFlight, "terminal notification must schedule a queue refresh")
-
-			runCmds(m, cmd)
-			require.False(t, m.isAgentBusy(),
-				"busy→idle edge must reach the cache without waiting for the TTL")
-		})
-	}
 }
 
 // TestSessionSwitchRefreshesQueueAndBusy: switching sessions must drop the

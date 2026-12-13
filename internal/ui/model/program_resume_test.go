@@ -24,7 +24,7 @@ func TestProgramResume(t *testing.T) {
 	require.Equal(t, &tea.ProgramResume{Args: []string{"crush", "--data-dir", "/data"}}, resume())
 
 	// The user quits, so the terminal forgets the command.
-	u.dialog.OpenDialog(dialog.NewQuit(u.com, 0))
+	u.dialog.OpenDialog(dialog.NewQuit(u.com))
 	u.handleDialogMsg(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	require.True(t, u.quitting)
 	require.Nil(t, resume())

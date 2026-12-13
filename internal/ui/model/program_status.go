@@ -2,9 +2,9 @@ package model
 
 import (
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
+	"github.com/charmbracelet/crush/internal/workspace"
 )
 
 // programStatusApp is the stable program name reported to the terminal.
@@ -48,7 +48,7 @@ func (m *UI) trackTurnOutcome(msg tea.Msg) {
 	switch msg := msg.(type) {
 	case tea.FocusMsg:
 		m.turnOutcome = ""
-	case pubsub.Event[notify.RunComplete]:
+	case pubsub.Event[workspace.RunComplete]:
 		if msg.Payload.SessionID != m.currentSessionID() {
 			return
 		}

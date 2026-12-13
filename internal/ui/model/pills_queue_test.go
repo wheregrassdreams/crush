@@ -11,19 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestQueueItemRendersSubagentReport(t *testing.T) {
-	t.Parallel()
-
-	u := newTestUI()
-	report := message.SubAgentReport{
-		Label:  "nancy-roadrunner-recheck",
-		Output: "Verification complete.\n\nFinal verdict below.",
-	}
-	got := ansi.Strip(queueList([]string{report.PromptText()}, u.com.Styles))
-
-	require.Equal(t, "Subagent Report → Nancy roadrunner-recheck", strings.TrimSpace(strings.TrimLeft(got, "•▶ ")))
-}
-
 func TestQueueItemKeepsMultilinePromptOnOneRow(t *testing.T) {
 	t.Parallel()
 

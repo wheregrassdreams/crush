@@ -30,10 +30,7 @@ type Quit struct {
 	compositor *lipgloss.Compositor
 	hoverX     int
 	hoverY     int
-	// runningSubAgents is how many detached subagents are still working.
-	// They die with the process, so quitting throws their work away.
-	runningSubAgents int
-	keyMap           struct {
+	keyMap     struct {
 		LeftRight,
 		EnterSpace,
 		Yes,
@@ -47,11 +44,10 @@ type Quit struct {
 var _ Dialog = (*Quit)(nil)
 
 // NewQuit creates a new quit confirmation dialog.
-func NewQuit(com *common.Common, runningSubAgents int) *Quit {
+func NewQuit(com *common.Common) *Quit {
 	q := &Quit{
-		com:              com,
-		selectedNo:       true,
-		runningSubAgents: runningSubAgents,
+		com:        com,
+		selectedNo: true,
 	}
 	q.keyMap.LeftRight = key.NewBinding(
 		key.WithKeys("left", "right"),
@@ -142,9 +138,8 @@ func (q *Quit) handleMouseClick(msg tea.MouseClickMsg) Action {
 // Draw implements [Dialog].
 func (q *Quit) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	var (
-		baseStyle    = q.com.Styles.Dialog.Quit.Content
-		hintStyle    = q.com.Styles.Dialog.Quit.Hint
-		warningStyle = q.com.Styles.Dialog.Quit.Warning
+		baseStyle = q.com.Styles.Dialog.Quit.Content
+		hintStyle = q.com.Styles.Dialog.Quit.Hint
 	)
 	buttonOpts := []common.ButtonOpts{
 		{Text: "Yep!", Selected: !q.selectedNo, Padding: 3},
@@ -160,35 +155,15 @@ func (q *Quit) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	buttons := strings.Join(buttonViews, " ")
 	buttonsWidth := lipgloss.Width(buttons)
 
-	// Quitting cuts off any subagent mid-turn.
-	var warning string
-	if q.runningSubAgents > 0 {
-		noun := "subagents are"
-		if q.runningSubAgents == 1 {
-			noun = "subagent is"
-		}
-		warning = warningStyle.Render(fmt.Sprintf(
-			"%d %s still running and will be cut off.",
-			q.runningSubAgents, noun,
-		))
-	}
-
 	// buttonLine is the index of the content line reserved for the buttons,
-	// which are drawn as layers on top of the frame. The warning, when
-	// present, pushes that row down by its own height plus a blank line.
+	// which are drawn as layers on top of the frame.
 	buttonLine := 2
-	if warning != "" {
-		buttonLine += lipgloss.Height(warning) + 1
-	}
 
 	// renderContent builds the dialog body around the given button row. A
 	// blank row of the same width reserves space for the buttons, which are
 	// painted as layers so their bounds double as mouse hit regions.
 	renderContent := func(buttonRow string) string {
 		lines := []string{quitQuestion}
-		if warning != "" {
-			lines = append(lines, "", warning)
-		}
 		lines = append(lines,
 			"",
 			buttonRow,

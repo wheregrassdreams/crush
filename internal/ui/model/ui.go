@@ -3,7 +3,6 @@ package model
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -34,7 +33,6 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
 	"github.com/charmbracelet/crush/internal/prompthistory"
@@ -42,7 +40,6 @@ import (
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
-	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -449,12 +446,6 @@ type UI struct {
 	hoverX        int
 	hoverY        int
 
-	// subAgentsRunning is how many subagents were still working as of the
-	// last update. Counting them walks the whole transcript, and the header
-	// needs the number on every frame, so it is counted once per update
-	// rather than once per frame.
-	subAgentsRunning int
-
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
 
@@ -806,11 +797,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.notifyWindowFocused = false
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
-	case pubsub.Event[notify.Notification]:
-		if cmd := m.handleAgentNotification(msg.Payload); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case pubsub.Event[notify.RunComplete]:
+	case pubsub.Event[workspace.RunComplete]:
 		m.endPendingTurn(msg.Payload.SessionID)
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -979,15 +966,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.autoExpandPillsIfReasonable()
 		}
 	case pubsub.Event[message.Message]:
-		// Check if this is a child session message for an agent tool.
 		if m.session == nil {
 			break
 		}
 		if msg.Payload.SessionID != m.session.ID {
-			// This might be a child session message from an agent tool.
-			if cmd := m.handleChildSessionMessage(msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
 			break
 		}
 		switch msg.Type {
@@ -1541,7 +1523,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// scroll, session load); make sure the clock is running. This is the
 	// sole place the clock is armed so a tick never sits inside a caller's
 	// tea.Sequence.
-	m.subAgentsRunning = m.runningSubAgents()
 	if m.state == uiChat {
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -1563,7 +1544,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // spinning or a subagent is running, whose spinners live in the chrome.
 func (m *UI) ensureAnimating() tea.Cmd {
 	return m.animClock.ensure(func() bool {
-		return m.subAgentsRunning > 0 || m.chat.hasVisibleAnimation()
+		return m.chat.hasVisibleAnimation()
 	})
 }
 
@@ -1576,10 +1557,8 @@ func (m *UI) handleAnimTick(msg animTickMsg) {
 		m.markScrollOnly()
 		return
 	}
-	if !m.chat.advanceVisible() && m.subAgentsRunning == 0 {
-		// Nothing moved on screen, so the frame can be reused. It cannot be
-		// when the header is spinning: that spinner is outside the list and
-		// reusing the frame would freeze it.
+	if !m.chat.advanceVisible() {
+		// Nothing moved on screen, so the frame can be reused.
 		m.markScrollOnly()
 		return
 	}
@@ -1619,8 +1598,6 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 		}
 	}
 
-	// Load nested tool calls for agent/agentic_fetch tools.
-	m.loadNestedToolCalls(items)
 	m.setMessagePlanFlags(items)
 
 	// If the user switches between sessions while the agent is working we
@@ -1647,8 +1624,7 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// forEachToolItem visits every tool item in items, including those nested
-// inside another tool.
+// forEachToolItem visits every tool item in items.
 func forEachToolItem(items []chat.MessageItem, visit func(chat.ToolMessageItem)) {
 	for _, item := range items {
 		tool, ok := item.(chat.ToolMessageItem)
@@ -1656,71 +1632,6 @@ func forEachToolItem(items []chat.MessageItem, visit func(chat.ToolMessageItem))
 			continue
 		}
 		visit(tool)
-		if container, ok := item.(chat.NestedToolContainer); ok {
-			nested := make([]chat.MessageItem, 0, len(container.NestedTools()))
-			for _, n := range container.NestedTools() {
-				nested = append(nested, n)
-			}
-			forEachToolItem(nested, visit)
-		}
-	}
-}
-
-// loadNestedToolCalls recursively loads nested tool calls for agent/agentic_fetch tools.
-func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
-	for _, item := range items {
-		nestedContainer, ok := item.(chat.NestedToolContainer)
-		if !ok {
-			continue
-		}
-		toolItem, ok := item.(chat.ToolMessageItem)
-		if !ok {
-			continue
-		}
-
-		tc := toolItem.ToolCall()
-		messageID := toolItem.MessageID()
-
-		// Get the agent tool session ID.
-		agentSessionID := m.com.Workspace.CreateAgentToolSessionID(messageID, tc.ID)
-
-		// Fetch nested messages.
-		nestedMsgs, err := m.com.Workspace.ListMessages(context.Background(), agentSessionID)
-		if err != nil || len(nestedMsgs) == 0 {
-			continue
-		}
-
-		// Build tool result map for nested messages.
-		nestedMsgPtrs := make([]*message.Message, len(nestedMsgs))
-		for i := range nestedMsgs {
-			nestedMsgPtrs[i] = &nestedMsgs[i]
-		}
-		nestedToolResultMap := chat.BuildToolResultMap(nestedMsgPtrs)
-
-		// Extract nested tool items.
-		var nestedTools []chat.ToolMessageItem
-		for _, nestedMsg := range nestedMsgPtrs {
-			nestedItems := chat.ExtractMessageItems(m.com.Styles, nestedMsg, nestedToolResultMap, m.com.Workspace.WorkingDir())
-			for _, nestedItem := range nestedItems {
-				if nestedToolItem, ok := nestedItem.(chat.ToolMessageItem); ok {
-					// Mark nested tools as simple (compact) rendering.
-					if simplifiable, ok := nestedToolItem.(chat.Compactable); ok {
-						simplifiable.SetCompact(true)
-					}
-					nestedTools = append(nestedTools, nestedToolItem)
-				}
-			}
-		}
-
-		// Recursively load nested tool calls for any agent tools within.
-		nestedMessageItems := make([]chat.MessageItem, len(nestedTools))
-		for i, nt := range nestedTools {
-			nestedMessageItems[i] = nt
-		}
-		m.loadNestedToolCalls(nestedMessageItems)
-
-		// Set nested tools on the parent.
-		nestedContainer.SetNestedTools(nestedTools)
 	}
 }
 
@@ -1761,17 +1672,7 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 		if m.takeLiveBangRun(msg) {
 			return nil
 		}
-		// A subagent report arrives on a user-role message but is not
-		// the user speaking, so it does not move the last-user mark. It
-		// does end the dispatch item's spinner, since the report landing
-		// is the only signal that the subagent finished.
-		if reports := msg.SubAgentReports(); len(reports) > 0 {
-			for _, report := range reports {
-				m.markDispatchReported(report.Label)
-			}
-		} else {
-			m.lastUserMessageTime = msg.CreatedAt
-		}
+		m.lastUserMessageTime = msg.CreatedAt
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
 		m.chat.AppendMessages(items...)
 		m.chat.ScrollToBottom()
@@ -1798,14 +1699,6 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 			}
 			if toolMsgItem, ok := toolItem.(chat.ToolMessageItem); ok {
 				toolMsgItem.SetResult(&tr)
-				// Reopening a finished subagent puts it back to work, so
-				// its dispatch item has to start spinning again.
-				if tr.Name == toolmeta.AgentSendToolName && tr.Metadata != "" {
-					var meta toolmeta.AgentSendResponseMetadata
-					if json.Unmarshal([]byte(tr.Metadata), &meta) == nil && meta.Reopened {
-						m.markDispatchRunning(meta.Label)
-					}
-				}
 				if m.chat.Follow() {
 					m.chat.ScrollToBottom()
 				}
@@ -1946,80 +1839,6 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 	}
 
 	m.chat.AppendMessages(items...)
-	if m.chat.Follow() {
-		m.chat.ScrollToBottom()
-		m.chat.SelectLast()
-	}
-
-	return tea.Sequence(cmds...)
-}
-
-// handleChildSessionMessage handles messages from child sessions (agent tools).
-func (m *UI) handleChildSessionMessage(event pubsub.Event[message.Message]) tea.Cmd {
-	var cmds []tea.Cmd
-
-	// Only process messages with tool calls or results.
-	if len(event.Payload.ToolCalls()) == 0 && len(event.Payload.ToolResults()) == 0 {
-		return nil
-	}
-
-	// Check if this is an agent tool session and parse it.
-	childSessionID := event.Payload.SessionID
-	_, toolCallID, ok := m.com.Workspace.ParseAgentToolSessionID(childSessionID)
-	if !ok {
-		return nil
-	}
-	// Nested tool activity means the agent is running; the animation clock
-	// may have been frozen by a non-busy session reload.
-	m.animClock.frozen = false
-
-	// Find the parent agent tool item. A nested tool's ID also maps to its
-	// parent, so the ID check keeps this to the item that owns the session.
-	item := m.chat.MessageItem(toolCallID)
-	agentItem, ok := item.(chat.NestedToolContainer)
-	if tool, isTool := item.(chat.ToolMessageItem); !ok || !isTool || tool.ToolCall().ID != toolCallID {
-		return nil
-	}
-
-	// Get existing nested tools.
-	nestedTools := agentItem.NestedTools()
-
-	// Update or create nested tool calls.
-	for _, tc := range event.Payload.ToolCalls() {
-		found := false
-		for _, existingTool := range nestedTools {
-			if existingTool.ToolCall().ID == tc.ID {
-				existingTool.SetToolCall(tc)
-				found = true
-				break
-			}
-		}
-		if !found {
-			// Create a new nested tool item.
-			nestedItem := chat.NewToolMessageItem(m.com.Styles, event.Payload.ID, tc, nil, false, m.com.Workspace.WorkingDir())
-			if simplifiable, ok := nestedItem.(chat.Compactable); ok {
-				simplifiable.SetCompact(true)
-			}
-			nestedTools = append(nestedTools, nestedItem)
-		}
-	}
-
-	// Update nested tool results.
-	for _, tr := range event.Payload.ToolResults() {
-		for _, nestedTool := range nestedTools {
-			if nestedTool.ToolCall().ID == tr.ToolCallID {
-				nestedTool.SetResult(&tr)
-				break
-			}
-		}
-	}
-
-	// Update the agent item with the new nested tools.
-	agentItem.SetNestedTools(nestedTools)
-
-	// Update the chat so it updates the index map for animations to work as expected
-	m.chat.UpdateNestedToolIDs(toolCallID)
-
 	if m.chat.Follow() {
 		m.chat.ScrollToBottom()
 		m.chat.SelectLast()
@@ -3089,7 +2908,6 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		m.detailsOpen,
 		area.Dx(),
 		m.gitBranchLabel(),
-		m.subAgentsRunning,
 	)
 }
 
@@ -5034,7 +4852,7 @@ func (m *UI) openQuitDialog() tea.Cmd {
 		return nil
 	}
 
-	quitDialog := dialog.NewQuit(m.com, m.runningSubAgents())
+	quitDialog := dialog.NewQuit(m.com)
 	m.dialog.OpenDialog(quitDialog)
 	return nil
 }
@@ -5306,7 +5124,7 @@ func (m *UI) handlePermissionNotification(notification permission.PermissionNoti
 
 // handlePlanHandoff checks whether a completed run in plan mode contained the
 // plan-ready sentinel marker and, if so, opens the plan handoff dialog.
-func (m *UI) handlePlanHandoff(rc notify.RunComplete) tea.Cmd {
+func (m *UI) handlePlanHandoff(rc workspace.RunComplete) tea.Cmd {
 	if m.mode != uiInputModePlan {
 		return nil
 	}
@@ -5391,85 +5209,6 @@ func (m *UI) openPlanHandoff() {
 	if m.status != nil {
 		m.updateLayoutAndSize()
 	}
-}
-
-// handleAgentNotification translates domain agent events into desktop
-// notifications using the UI notification backend.
-func (m *UI) handleAgentNotification(n notify.Notification) tea.Cmd {
-	var cmds []tea.Cmd
-	switch n.Type {
-	case notify.TypeAgentFinished:
-		cmds = append(cmds, m.sendNotification(notification.Notification{
-			Title:   "Crush is waiting...",
-			Message: fmt.Sprintf("Agent's turn completed in \"%s\"", n.SessionTitle),
-		}))
-	case notify.TypeAgentError:
-		// Terminal edge like TypeAgentFinished; fall through to the
-		// busy/queue refresh below.
-		m.endPendingTurn(n.SessionID)
-	case notify.TypeAWSSSOAuth:
-		return m.handleAWSSSOAuth(n.AWSSOCommand, n.AWSSOURL)
-	case notify.TypeAWSSSOAuthResult:
-		return m.handleAWSSSOAuthResult(n.Message)
-	default:
-		return nil
-	}
-	// TypeAgentFinished / TypeAgentError are the busy→idle edge: the agent
-	// clears its active request before publishing precisely so observers
-	// can re-probe. Drop the memoized busy state and re-fetch it and the
-	// prompt queue off-thread.
-	m.invalidateBusyCaches()
-	m.invalidatePromptQueue()
-	if cmd := m.dispatchBusyRefresh(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	return tea.Batch(cmds...)
-}
-
-// handleAWSSSOAuth opens the AWS SSO progress dialog (or updates the SSO URL
-// on an already-open one). The refresh command runs in the coordinator; this
-// dialog is a display surface driven by agent notifications.
-func (m *UI) handleAWSSSOAuth(command, url string) tea.Cmd {
-	// Update the URL on an already-open dialog.
-	if existing := m.dialog.Dialog(dialog.AWSSSOID); existing != nil {
-		if awsDlg, ok := existing.(*dialog.AWSSSO); ok && url != "" {
-			awsDlg.SetURL(url)
-		}
-		m.dialog.BringToFront(dialog.AWSSSOID)
-		return nil
-	}
-	if command == "" {
-		return nil
-	}
-	dlg, cmd := dialog.NewAWSSSO(m.com, command)
-	if url != "" {
-		dlg.SetURL(url)
-	}
-	m.dialog.OpenDialogWithGrace(dlg)
-	return cmd
-}
-
-// handleAWSSSOAuthResult finishes the AWS SSO dialog once the refresh command
-// exits: it closes on success or shows the error so the user can dismiss it.
-func (m *UI) handleAWSSSOAuthResult(errMsg string) tea.Cmd {
-	existing := m.dialog.Dialog(dialog.AWSSSOID)
-	if existing == nil {
-		return nil
-	}
-	awsDlg, ok := existing.(*dialog.AWSSSO)
-	if !ok {
-		return nil
-	}
-	if errMsg == "" {
-		// Success: the turn retries transparently, so no need to linger.
-		m.dialog.CloseDialog(dialog.AWSSSOID)
-		return nil
-	}
-	awsDlg.Finish(errMsg)
-	return nil
 }
 
 // newSession clears the current session state and prepares for a new session.
@@ -5769,23 +5508,13 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	remainingHeight := height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
 
 	const maxSectionWidth = 50
-	// Subagents take the leading column when any exist, since a running
-	// subagent is the one thing here that changes while you watch.
-	subAgents := m.subAgentStatuses()
 	// Files is the only local panel left: MCP servers and skills belong to
 	// the agent, so there is no client-side state to show.
-	columns := 1
-	if len(subAgents) > 0 {
-		columns++
-	}
-	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
-	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
+	sectionWidth := max(1, min(maxSectionWidth, width))
+	maxItemsPerSection := max(0, remainingHeight-3) // Account for section title and spacing
 
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
 	sections := filesSection
-	if len(subAgents) > 0 {
-		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
-	}
 	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
 	uv.NewStyledString(
 		s.CompactDetails.View.
@@ -5823,35 +5552,4 @@ func renderLogo(t *styles.Styles, compact bool, width int) string {
 		VersionColor: t.Logo.VersionColor,
 		Width:        width,
 	})
-}
-
-// markDispatchRunning puts the dispatch item for this label back into its
-// working state after its subagent was reopened with a follow-up. A label
-// can be reused, and only its latest dispatch is the one reopened.
-func (m *UI) markDispatchRunning(label string) {
-	if label == "" {
-		return
-	}
-	for i := m.chat.Len() - 1; i >= 0; i-- {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchRunning()
-			break
-		}
-	}
-	m.animClock.frozen = false
-}
-
-// markDispatchReported stops the spinner on the agent_dispatch item that
-// launched the subagent with this label.
-func (m *UI) markDispatchReported(label string) {
-	if label == "" {
-		return
-	}
-	for i := range m.chat.Len() {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchReported()
-		}
-	}
 }
