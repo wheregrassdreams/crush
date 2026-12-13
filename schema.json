@@ -3,6 +3,30 @@
   "$id": "https://github.com/charmbracelet/crush/internal/config/config",
   "$ref": "#/$defs/Config",
   "$defs": {
+    "ACPOptions": {
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Path to the ACP agent binary the TUI runs against",
+          "examples": [
+            "crush-acp",
+            "/usr/local/bin/claude-code-acp"
+          ]
+        },
+        "args": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "--verbose"
+            ]
+          },
+          "type": "array",
+          "description": "Arguments passed to the ACP agent binary"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
     "Attribution": {
       "properties": {
         "trailer_style": {
@@ -102,16 +126,6 @@
           "$ref": "#/$defs/Tools",
           "description": "Tool configurations"
         },
-        "hooks": {
-          "additionalProperties": {
-            "items": {
-              "$ref": "#/$defs/HookConfig"
-            },
-            "type": "array"
-          },
-          "type": "object",
-          "description": "User-defined shell commands that fire on hook events (e.g. PreToolUse)"
-        },
         "env": {
           "additionalProperties": {
             "type": "string"
@@ -166,32 +180,6 @@
       },
       "additionalProperties": false,
       "type": "object"
-    },
-    "HookConfig": {
-      "properties": {
-        "name": {
-          "type": "string",
-          "description": "Friendly display name shown in the TUI for this hook"
-        },
-        "matcher": {
-          "type": "string",
-          "description": "Regex pattern tested against the tool name. Empty means match all tools."
-        },
-        "command": {
-          "type": "string",
-          "description": "Shell command to execute when the hook fires"
-        },
-        "timeout": {
-          "type": "integer",
-          "description": "Timeout in seconds for the hook command",
-          "default": 30
-        }
-      },
-      "additionalProperties": false,
-      "type": "object",
-      "required": [
-        "command"
-      ]
     },
     "MCPChannelReply": {
       "properties": {
@@ -637,16 +625,9 @@
           "$ref": "#/$defs/ExperimentalOptions",
           "description": "Experimental features. They are unfinished and may change or be removed in any release."
         },
-        "coreutils": {
-          "type": "string",
-          "enum": [
-            "turtle",
-            "system",
-            "auto",
-            "off"
-          ],
-          "description": "How core utilities run in Crush shells.",
-          "default": "auto"
+        "acp": {
+          "$ref": "#/$defs/ACPOptions",
+          "description": "ACP agent configuration. The TUI runs against an external Agent Client Protocol agent."
         }
       },
       "additionalProperties": false,

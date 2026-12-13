@@ -26,7 +26,6 @@ import (
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/home"
-	"github.com/charmbracelet/crush/internal/shellconfig"
 	"github.com/qjebbs/go-jsons"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -285,10 +284,6 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 		return nil, fmt.Errorf("invalid prompt configuration: %w", err)
 	}
 
-	if err := cfg.ValidateCoreutils(); err != nil {
-		return nil, fmt.Errorf("invalid coreutils configuration: %w", err)
-	}
-
 	if !isInsideWorktree(workingDir) {
 		const depth = 2
 		const items = 100
@@ -392,7 +387,7 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 
 	// Capture initial staleness snapshot. Track every discovered config path,
 	// not just the ones that loaded, so a config file created after startup
-	// (e.g. a crushrc added mid-session) is detected as a change.
+	// (e.g. a config file added mid-session) is detected as a change.
 	store.captureStalenessSnapshot(append(slices.Clone(configPaths), loadedPaths...))
 
 	return store, nil
@@ -989,24 +984,18 @@ func applySelection(cfg *Config, def, sel SelectedModel) (SelectedModel, bool) {
 // up. Global user-level config locations are always included
 // regardless of the boundary.
 func lookupConfigs(cwd string) []string {
-	// Prepend global user config and machine-owned data JSON. Only the user
-	// config directory contributes a crushrc; the data directory is writable
-	// machine state and must never be executed as Bash. Missing files are
-	// skipped when loaded.
+	// Prepend global user config and machine-owned data JSON. Missing files
+	// are skipped when loaded.
 	configPaths := []string{
 		systemConfigPath,
 		GlobalConfig(),
-		shellConfigSibling(GlobalConfig()),
 		GlobalConfigData(),
 	}
 
 	// Ordered high-to-low priority within a directory. LookupBounded returns
 	// matches in this order, and the later reverse + merge make the earliest
-	// listed name win on conflict. So: .crushrc beats crushrc, both beat the
-	// JSON configs, and .crush.json beats crush.json.
+	// listed name win on conflict: .crush.json beats crush.json.
 	configNames := []string{
-		"." + appName + "rc",
-		appName + "rc",
 		"." + appName + ".json",
 		appName + ".json",
 	}
@@ -1027,12 +1016,6 @@ func loadFromConfigPaths(ctx context.Context, configPaths []string) (*Config, []
 	var configs [][]byte
 	var loaded []string
 
-	// Track directories that have both crush.json and crushrc to warn
-	// about potential confusion, along with the top-level keys each
-	// defines so we can report conflicts.
-	jsonDirKeys := make(map[string]map[string]bool)
-	shDirKeys := make(map[string]map[string]bool)
-
 	for _, path := range configPaths {
 		if path == "" {
 			continue
@@ -1049,51 +1032,13 @@ func loadFromConfigPaths(ctx context.Context, configPaths []string) (*Config, []
 		}
 
 		dir := filepath.Dir(path)
-		if isShellConfig(path) {
-			jsonBytes, err := shellconfig.LoadShellConfig(ctx, path, data)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to load shell config %s: %w", path, err)
-			}
-			if len(jsonBytes) > 0 {
-				if !json.Valid(jsonBytes) {
-					return nil, nil, fmt.Errorf("shell config %s produced invalid JSON", path)
-				}
-				jsonBytes = anchorPromptPaths(jsonBytes, dir)
-				addTopLevelKeys(shDirKeys, dir, jsonBytes)
-				configs = append(configs, jsonBytes)
-				loaded = append(loaded, path)
-			}
-		} else {
-			if !json.Valid(data) {
-				return nil, nil, fmt.Errorf("invalid JSON in config file %s", path)
-			}
-			data = migrateCatwalkV2File(path, data)
-			data = anchorPromptPaths(data, dir)
-			addTopLevelKeys(jsonDirKeys, dir, data)
-			configs = append(configs, data)
-			loaded = append(loaded, path)
+		if !json.Valid(data) {
+			return nil, nil, fmt.Errorf("invalid JSON in config file %s", path)
 		}
-	}
-
-	// Warn if both a JSON config and a crushrc exist in the same directory
-	// and define overlapping top-level keys. Disjoint coexistence is
-	// intentional and not worth warning about.
-	for dir, jKeys := range jsonDirKeys {
-		sKeys, ok := shDirKeys[dir]
-		if !ok {
-			continue
-		}
-		var conflicts []string
-		for k := range jKeys {
-			if sKeys[k] {
-				conflicts = append(conflicts, k)
-			}
-		}
-		if len(conflicts) > 0 {
-			slices.Sort(conflicts)
-			slog.Warn("Found both a JSON config and a crushrc in the same directory; merging with crushrc taking precedence",
-				"dir", dir, "conflicting_keys", strings.Join(conflicts, ", "))
-		}
+		data = migrateCatwalkV2File(path, data)
+		data = anchorPromptPaths(data, dir)
+		configs = append(configs, data)
+		loaded = append(loaded, path)
 	}
 
 	cfg, err := loadFromBytes(configs)
@@ -1289,20 +1234,6 @@ func GlobalConfig() string {
 		return filepath.Join(crushGlobal, fmt.Sprintf("%s.json", appName))
 	}
 	return filepath.Join(home.Config(), appName, fmt.Sprintf("%s.json", appName))
-}
-
-// shellConfigSibling returns the crushrc path that sits alongside a given
-// crush.json path (same directory). Used so global config locations pick up a
-// shell config, not just JSON.
-func shellConfigSibling(jsonPath string) string {
-	return filepath.Join(filepath.Dir(jsonPath), appName+"rc")
-}
-
-// isShellConfig reports whether a config path is a shell config (crushrc or
-// the hidden .crushrc), as opposed to a JSON config.
-func isShellConfig(path string) bool {
-	base := filepath.Base(path)
-	return base == appName+"rc" || base == "."+appName+"rc"
 }
 
 // GlobalCacheDir returns the path to the global cache directory for the
@@ -1514,20 +1445,6 @@ func (c *Config) ValidatePrompts() error {
 		return nil
 	}
 	return ValidatePromptNames(c.Options.Prompts)
-}
-
-// ValidateCoreutils rejects coreutils modes the shell does not know, so a
-// typo fails at startup instead of silently falling back to a default.
-func (c *Config) ValidateCoreutils() error {
-	if c.Options == nil {
-		return nil
-	}
-	switch c.Options.Coreutils {
-	case "", CoreutilsTurtle, CoreutilsSystem, CoreutilsAuto, CoreutilsOff:
-		return nil
-	default:
-		return fmt.Errorf("unknown coreutils mode %q, expected turtle, system, auto, or off", string(c.Options.Coreutils))
-	}
 }
 
 // ValidatePromptNames rejects any key in prompts that is not a built-in
