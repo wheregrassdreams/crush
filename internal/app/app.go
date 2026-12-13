@@ -30,7 +30,6 @@ import (
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/log"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
@@ -65,8 +64,6 @@ type App struct {
 	Pinentry    *pinentry.Service
 
 	AgentCoordinator agent.Coordinator
-
-	LSPManager *lsp.Manager
 
 	Skills *skills.Manager
 
@@ -140,7 +137,6 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, skillsMgr
 		Questions:   question.NewService(),
 		FileTracker: filetracker.NewService(q, store.WorkingDir()),
 		Pinentry:    pinentry.DefaultService(),
-		LSPManager:  lsp.NewManager(store),
 		Skills:      skillsMgr,
 
 		globalCtx:  ctx,
@@ -256,20 +252,6 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, skillsMgr
 		return nil, fmt.Errorf("failed to initialize coder agent: %w", err)
 	}
 	go app.refreshDiscoveredModels(ctx, app.AgentCoordinator)
-
-	// Set up callback for LSP state updates.
-	app.LSPManager.SetCallback(func(name string, client *lsp.Client) {
-		if client == nil {
-			updateLSPState(name, lsp.StateUnstarted, nil, nil, 0)
-			return
-		}
-		client.SetDiagnosticsCallback(updateLSPDiagnostics)
-		updateLSPState(name, client.GetServerState(), nil, client, 0)
-	})
-
-	// TrackConfigured must run after SetCallback so the callback is already
-	// installed when configured-but-not-yet-started LSPs are announced.
-	go app.LSPManager.TrackConfigured(ctx)
 
 	return app, nil
 }
@@ -754,7 +736,6 @@ func (app *App) setupEvents() {
 	app.subscribeMustDeliver(ctx, "run-completions", app.runCompletions.Subscribe)
 	app.subscribe(ctx, "mcp", mcp.SubscribeEvents)
 	app.subscribe(ctx, "mcp-channels", app.subscribeScopedChannelEvents)
-	app.subscribe(ctx, "lsp", SubscribeLSPEvents)
 	app.subscribe(ctx, "tool-progress", app.toolProgress.Subscribe)
 	if app.Skills != nil {
 		app.subscribe(ctx, "skills", app.Skills.SubscribeEvents)
@@ -949,7 +930,6 @@ func (app *App) initCoderAgent(ctx context.Context, interactive bool) error {
 		Questions:    app.Questions,
 		History:      app.History,
 		FileTracker:  app.FileTracker,
-		LSPManager:   app.LSPManager,
 		Notify:       app.agentNotifications,
 		RunComplete:  app.runCompletions,
 		ToolProgress: app.toolProgress,
@@ -1052,11 +1032,6 @@ func (app *App) Shutdown() {
 	// workspace, so other workspaces' shells must keep running.
 	wg.Go(func() {
 		shell.GetBackgroundShellManager().KillOwned(shutdownCtx, app)
-	})
-
-	// Shutdown all LSP clients.
-	wg.Go(func() {
-		app.LSPManager.KillAll(shutdownCtx)
 	})
 
 	// Call all cleanup functions.

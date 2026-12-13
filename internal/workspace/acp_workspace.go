@@ -30,7 +30,6 @@ import (
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/history"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -765,25 +764,11 @@ func (w *ACPWorkspace) FileTrackerListReadFiles(_ context.Context, sessionID str
 	return out, nil
 }
 
-// --- History / LSP ---
+// --- History ---
 
 // ListSessionHistory is empty: the agent keeps its own history.
 func (w *ACPWorkspace) ListSessionHistory(context.Context, string) ([]history.File, error) {
 	return nil, nil
-}
-
-// LSPStart is a no-op: code intelligence belongs to the agent.
-func (w *ACPWorkspace) LSPStart(context.Context, string) {}
-
-// LSPStopAll is a no-op.
-func (w *ACPWorkspace) LSPStopAll(context.Context) {}
-
-// LSPGetStates is empty.
-func (w *ACPWorkspace) LSPGetStates() map[string]LSPClientInfo { return nil }
-
-// LSPGetDiagnosticCounts returns zero counts.
-func (w *ACPWorkspace) LSPGetDiagnosticCounts(string) lsp.DiagnosticCounts {
-	return lsp.DiagnosticCounts{}
 }
 
 // --- Config ---

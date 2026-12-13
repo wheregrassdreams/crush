@@ -27,8 +27,8 @@ import (
 // so no request is ever issued. The coder agent's allowed-tools list is
 // cleared to keep tool construction cheap and free of subagent wiring.
 //
-// The optional coordinator dependencies (history, filetracker, LSP,
-// notify, runComplete, skills) are nil: run guards the publisher fields
+// The optional coordinator dependencies (history, filetracker, notify,
+// runComplete, skills) are nil: run guards the publisher fields
 // and the cancel-on-entry path never touches the others.
 func NewCoordinator(
 	ctx context.Context,

@@ -137,33 +137,6 @@ mcp add local-server --type http --url "http://localhost:3000/mcp" --header "Aut
 	require.Equal(t, "Bearer token", headers["Authorization"])
 }
 
-// TestLoadShellConfig_LSP verifies the lsp builtin.
-func TestLoadShellConfig_LSP(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	script := `lsp add gopls --command gopls --filetypes go --filetypes mod --root-markers go.mod --timeout 60`
-	path := filepath.Join(dir, "crushrc")
-
-	jsonBytes, err := LoadShellConfig(t.Context(), path, []byte(script))
-	require.NoError(t, err)
-
-	var result map[string]any
-	require.NoError(t, json.Unmarshal(jsonBytes, &result))
-
-	lsps := result["lsp"].(map[string]any)
-	gopls := lsps["gopls"].(map[string]any)
-	require.Equal(t, "gopls", gopls["command"])
-	filetypes := gopls["filetypes"].([]any)
-	require.Len(t, filetypes, 2)
-	require.Equal(t, "go", filetypes[0])
-	require.Equal(t, "mod", filetypes[1])
-	markers := gopls["root_markers"].([]any)
-	require.Len(t, markers, 1)
-	require.Equal(t, "go.mod", markers[0])
-	require.EqualValues(t, 60, gopls["timeout"])
-}
-
 // TestLoadShellConfig_Permissions verifies the permissions builtin.
 func TestLoadShellConfig_Permissions(t *testing.T) {
 	t.Parallel()
@@ -450,9 +423,6 @@ model small anthropic/claude-3-5-haiku
 # MCP
 mcp add github --type stdio --command npx --args "-y" --args "@modelcontextprotocol/server-github"
 
-# LSP
-lsp add gopls --command gopls --filetypes go --root-markers go.mod
-
 # Permissions
 permissions allow bash view
 
@@ -491,10 +461,6 @@ option metrics false`
 	mcps := result["mcp"].(map[string]any)
 	github := mcps["github"].(map[string]any)
 	require.Equal(t, "npx", github["command"])
-
-	// Verify LSP
-	lsps := result["lsp"].(map[string]any)
-	require.Contains(t, lsps, "gopls")
 
 	// Verify permissions
 	perms := result["permissions"].(map[string]any)

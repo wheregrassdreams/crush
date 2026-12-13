@@ -17,7 +17,6 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/history"
 
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/permission"
 )
 
@@ -55,7 +54,6 @@ type editContext struct {
 }
 
 func NewEditTool(
-	lspManager *lsp.Manager,
 	permissions permission.Service,
 	files history.Service,
 	filetracker filetracker.Service,
@@ -120,14 +118,10 @@ func NewEditTool(
 			}
 			if response.IsError {
 				// Return early if there was an error during content replacement
-				// This prevents unnecessary LSP diagnostics processing
 				return response, nil
 			}
 
-			notifyLSPs(ctx, lspManager, params.FilePath)
-
 			text := fmt.Sprintf("<result>\n%s\n</result>\n", response.Content)
-			text += getDiagnostics(params.FilePath, lspManager)
 			response.Content = text
 			return response, nil
 		},

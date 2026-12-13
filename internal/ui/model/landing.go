@@ -23,7 +23,7 @@ func (m *UI) selectedLargeModel() *workspace.AgentModel {
 }
 
 // landingView renders the landing page view showing the current working
-// directory, model information, and LSP/MCP status in a two-column layout.
+// directory, model information, and MCP/skills status in a two-column layout.
 func (m *UI) landingView() string {
 	t := m.com.Styles
 	width := m.layout.main.Dx()
@@ -56,19 +56,18 @@ func (m *UI) landingView() string {
 	// once a server is opted in; otherwise the other columns keep their
 	// full width.
 	channels := m.channelStatusItems()
-	columns := 3
+	columns := 2
 	if len(channels) > 0 {
-		columns = 4
+		columns = 3
 	}
-	mcpLspSectionWidth := min(30, (width-(columns-1))/columns)
+	resourceSectionWidth := min(30, (width-(columns-1))/columns)
 	sectionHeight := max(1, remainingHeightArea.Dy())
 
-	lspSection := m.lspInfo(mcpLspSectionWidth, sectionHeight, false)
-	mcpSection := m.mcpInfo(mcpLspSectionWidth, sectionHeight, false)
-	skillsSection := m.skillsInfo(mcpLspSectionWidth, sectionHeight, false)
-	sections := []string{lspSection, " ", mcpSection, " ", skillsSection}
+	mcpSection := m.mcpInfo(resourceSectionWidth, sectionHeight, false)
+	skillsSection := m.skillsInfo(resourceSectionWidth, sectionHeight, false)
+	sections := []string{mcpSection, " ", skillsSection}
 	if len(channels) > 0 {
-		sections = append(sections, " ", m.channelsInfo(channels, mcpLspSectionWidth, sectionHeight, false))
+		sections = append(sections, " ", m.channelsInfo(channels, resourceSectionWidth, sectionHeight, false))
 	}
 
 	content := lipgloss.JoinHorizontal(lipgloss.Left, sections...)

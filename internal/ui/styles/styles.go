@@ -79,9 +79,9 @@ const (
 
 	ChannelIcon string = "↳"
 
-	// LSP severity icons are Nerd Font glyphs, shown only when the terminal
+	// Severity icons are Nerd Font glyphs, shown only when the terminal
 	// is expected to render them. Each glyph carries a trailing space as a
-	// separator from the count that follows it. Terminals without Nerd
+	// separator from the text that follows it. Terminals without Nerd
 	// Font support fall back to the letters E, W, I, and H through
 	// nerdfont.Glyph at the call sites, which supply their own spacing.
 	LSPErrorIcon   string = "\U000F0159 " // nf-md-close_circle
@@ -278,14 +278,6 @@ type Styles struct {
 		Accent  lipgloss.Style
 	}
 
-	// LSP
-	LSP struct {
-		ErrorDiagnostic   lipgloss.Style
-		WarningDiagnostic lipgloss.Style
-		HintDiagnostic    lipgloss.Style
-		InfoDiagnostic    lipgloss.Style
-	}
-
 	// Sidebar
 	Sidebar struct {
 		SessionTitle lipgloss.Style // Current session title at top of sidebar
@@ -307,10 +299,10 @@ type Styles struct {
 		HypercreditText      lipgloss.Style // Remaining Hypercredits text
 	}
 
-	// Resource styles the LSP/MCP/skills sidebar lists: their heading,
+	// Resource styles the MCP/skills sidebar lists: their heading,
 	// each row's status icon, name, status text, and truncation hints.
 	Resource struct {
-		Heading         lipgloss.Style // Section header ("LSPs", "MCPs", "Skills")
+		Heading         lipgloss.Style // Section header ("MCPs", "Skills")
 		Name            lipgloss.Style // Resource name (e.g. "gopls")
 		StatusText      lipgloss.Style // Row status description (e.g. "starting...")
 		OfflineIcon     lipgloss.Style // Offline/unstarted/stopped status icon

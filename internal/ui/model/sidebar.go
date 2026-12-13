@@ -95,7 +95,6 @@ func (m *UI) updateSidebarScrollState() {
 	contentHeight := contentRect.Dy()
 
 	// Render all items without truncation; virtual scrolling handles overflow.
-	lspSection := m.lspInfo(contentWidth, len(m.lspStates), true)
 	mcpSection := m.mcpInfo(contentWidth, mcpCount(m.com.Config().MCP.Sorted(), m.mcpStates), true)
 	skillsSection := m.skillsInfo(contentWidth, len(m.skillStatusItems()), true)
 	channels := m.channelStatusItems()
@@ -118,7 +117,7 @@ func (m *UI) updateSidebarScrollState() {
 	}
 	sections = append(sections, filesSection)
 	if !workspace.IsACPFrontend(m.com.Workspace) {
-		sections = append(sections, "", lspSection, "", mcpSection, "", skillsSection)
+		sections = append(sections, "", mcpSection, "", skillsSection)
 	}
 	// Channels are experimental and opt-in: only give them a section once
 	// at least one server is opted in.

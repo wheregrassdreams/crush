@@ -44,8 +44,6 @@ func diffParams(params any) (path, oldContent, newContent string, ok bool) {
 		return p.FilePath, p.OldContent, p.NewContent, true
 	case tools.MultiEditPermissionsParams:
 		return p.FilePath, p.OldContent, p.NewContent, true
-	case tools.ReplaceSymbolPermissionsParams:
-		return p.FilePath, p.OldContent, p.NewContent, true
 	default:
 		return "", "", "", false
 	}

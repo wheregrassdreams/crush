@@ -22,8 +22,7 @@ import (
 // SSE pipeline is events-only, so a transition that completes before the
 // stream attaches, or while it is down, is otherwise invisible until the
 // next state change. A few seconds of stale MCP status is invisible,
-// matching the LSP backstop's cadence; see lsp.go. Package var so tests
-// can pin it.
+// matching the MCP backstop's cadence. Package var so tests can pin it.
 var mcpStatesTTL = 5 * time.Second
 
 // mcpStartingRetryDelay is the initial cadence of the retry loop that keeps

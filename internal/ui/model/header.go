@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"charm.land/x/nerdfont"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/session"
@@ -63,9 +62,7 @@ func (h *header) refresh() {
 	h.logo = ""
 }
 
-// drawHeader draws the header for the given session. lspErrorCount comes
-// from the UI's memoized LSP state: drawing runs on every frame and must not
-// probe the workspace (a synchronous HTTP round-trip in client/server mode).
+// drawHeader draws the header for the given session.
 func (h *header) drawHeader(
 	scr uv.Screen,
 	area uv.Rectangle,
@@ -73,7 +70,6 @@ func (h *header) drawHeader(
 	compact bool,
 	detailsOpen bool,
 	width int,
-	lspErrorCount int,
 	hyperCredits *int,
 	gitBranch string,
 	runningSubAgents int,
@@ -102,7 +98,6 @@ func (h *header) drawHeader(
 	details := renderHeaderDetails(
 		h.com,
 		session,
-		lspErrorCount,
 		detailsOpen,
 		availDetailWidth,
 		hyperCredits,
@@ -136,7 +131,6 @@ func (h *header) drawHeader(
 func renderHeaderDetails(
 	com *common.Common,
 	session *session.Session,
-	lspErrorCount int,
 	detailsOpen bool,
 	availWidth int,
 	hyperCredits *int,
@@ -153,10 +147,6 @@ func renderHeaderDetails(
 		parts = append(parts, t.Header.Percentage.Render(fmt.Sprintf(
 			"%s %d", subAgentSpinner(time.Now()), runningSubAgents,
 		)))
-	}
-
-	if lspErrorCount > 0 {
-		parts = append(parts, t.LSP.ErrorDiagnostic.Render(fmt.Sprintf("%s%d", nerdfont.Glyph(styles.LSPErrorIcon, "E"), lspErrorCount)))
 	}
 
 	agentCfg := com.Config().Agents[config.AgentCoder]

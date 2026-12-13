@@ -1016,7 +1016,7 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Initialize.Content = muted
 	s.Initialize.Accent = base.Foreground(o.successMostSubtle)
 
-	// ResourceGroup (LSP/MCP/skills sidebar lists).
+	// ResourceGroup (MCP/skills sidebar lists).
 	s.Resource.Heading = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
 	s.Resource.Name = lipgloss.NewStyle().Foreground(o.fgMoreSubtle)
 	s.Resource.StatusText = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
@@ -1036,12 +1036,6 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Resource.RowDescBase = lipgloss.NewStyle().Foreground(o.fgBase)
 	s.Resource.DefaultTitleFg = o.fgMoreSubtle
 	s.Resource.DefaultDescFg = o.fgMostSubtle
-
-	// LSP
-	s.LSP.ErrorDiagnostic = base.Foreground(o.error)
-	s.LSP.WarningDiagnostic = base.Foreground(o.warningSubtle)
-	s.LSP.HintDiagnostic = base.Foreground(o.fgSubtle)
-	s.LSP.InfoDiagnostic = base.Foreground(o.info)
 
 	// Files
 	s.Files.Path = lipgloss.NewStyle().Foreground(o.fgMoreSubtle)

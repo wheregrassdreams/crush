@@ -11,7 +11,7 @@ import (
 )
 
 // TestDetachProcess_HiddenConsole guards the detached server running without
-// a console, so every console program it starts (git, LSP, MCP, bash) pops
+// a console, so every console program it starts (git, MCP, bash) pops
 // up a visible window of its own.
 func TestDetachProcess_HiddenConsole(t *testing.T) {
 	t.Parallel()

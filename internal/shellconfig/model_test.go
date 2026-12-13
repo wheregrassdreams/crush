@@ -37,7 +37,7 @@ model add openai/gpt-5.6-sol --name "GPT 5.6 Sol" --context-window 200000 --can-
 
 // TestModelAddReplacesDuplicateID verifies that re-adding a model id updates
 // the existing entry in place rather than appending a duplicate, matching the
-// update-in-place behavior of `provider add` and `lsp add`.
+// update-in-place behavior of `provider add`.
 func TestModelAddReplacesDuplicateID(t *testing.T) {
 	t.Parallel()
 

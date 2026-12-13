@@ -203,7 +203,7 @@ func (s *ConfigStore) KnownProviders() []catwalk.Provider {
 // credentials already make a default provider usable. Project and
 // workspace config files do not count: onboarding state lives in the
 // system, global user, and global data configs, so a repository-local
-// config (LSPs, MCPs, etc.) alone must not suppress onboarding.
+// config (MCPs, etc.) alone must not suppress onboarding.
 func (s *ConfigStore) ShouldOnboard() bool {
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
