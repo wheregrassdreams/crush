@@ -167,6 +167,9 @@ func (c *Commands) ID() string {
 	return CommandsID
 }
 
+// commandWheelLines is how many rows one wheel tick scrolls the palette.
+const commandWheelLines = 3
+
 // HandleMsg implements [Dialog].
 func (c *Commands) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -178,6 +181,16 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		}
 	case tea.MouseMotionMsg:
 		hoverListItem(c.list.List, c.listArea, msg)
+	case tea.MouseWheelMsg:
+		// The palette can outgrow its viewport (agent commands plus the
+		// client set), so the wheel scrolls the list instead of the
+		// selection: a wheel tick should not move what Enter will run.
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			c.list.ScrollBy(-commandWheelLines)
+		case tea.MouseWheelDown:
+			c.list.ScrollBy(commandWheelLines)
+		}
 	case tea.MouseClickMsg:
 		return clickListItem(c.list.List, c.listArea, msg, func(int) Action {
 			return c.activateSelected()
