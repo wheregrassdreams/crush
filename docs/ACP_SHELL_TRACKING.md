@@ -7,7 +7,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 
 | Slice | Feature | Disposition | Status | Notes |
 |---|---|---|---|---|
-| V1 | client/server mode | delete | **in progress** | `strip-v1`; no ACP equivalent |
+| V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
 | V2 | LSP | delete (+ optional local diagnostics later) | inventory | smallest; validates the process |
 | V3 | MCP | migrate to `session/new.mcpServers` | inventory | runtime, auth and toggles go; no mid-session add/remove |
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
@@ -31,7 +31,24 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
    against `test/acp-mockagent`, a pty boot capture, `gofmt -l` clean,
    one semantic commit.
 
-## Incident and resolution
+## Completed slices
+
+### V1 — client/server mode (delete) — `cc0c695`
+
+- Deleted: `internal/server` (42), `internal/backend` (37), `internal/cmd` server
+  machinery (21), `internal/proto` (18), `internal/client` (18), workspace
+  client implementation (4), `internal/herdr` (4), UI host-theme/host-context
+  (3), agent host context (2).
+- `internal/backend` went with this slice: it is the server's workspace/client
+  registry, imports `proto` in 37 files, and nothing outside `server` uses it.
+- Adapted: `Workspace` lost `HostContext`; UI lost the connection banner and
+  host-theme pipeline; `crush run|session|logs` use the in-process path.
+- Verified: `go build ./...`, `go vet` on ui/workspace/acp, ACP tests
+  (`ok 31.5s`), pty boot (`HAS_CHARM=True HAS_LSPs=False`), `gofmt -l` empty.
+- Left for later: `options.experimental.client_server` config, stale docs,
+  unused `HostThemeStyles`.
+
+## Incident and resolution (resolved)
 
 `4911b48` swept a parallel agent's staged V1 deletions into a docs commit
 because of `git add -A`, leaving HEAD uncompilable mid-slice. Resolution once
@@ -45,7 +62,8 @@ git add -A                     # V1 tree is complete and verified at this point
 git commit -m "refactor: drop client/server mode from the ACP frontend"
 ```
 
-Resulting history: docs commit, then per-slice commits. Never force-push;
+Result: `870e592` → `fff25cf` (docs) → `cc0c695` (V1). `fff25cf` repeats the
+`870e592` message; reword during the final history cleanup. Never force-push;
 the fork is local-only.
 
 ## Per-slice checklist
