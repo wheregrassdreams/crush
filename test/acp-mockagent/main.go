@@ -24,6 +24,12 @@ var (
 	modelName  = envOr("ACP_MOCK_MODEL", "zcode/GLM-5.3-Flash")
 )
 
+// models the agent advertises through session config options.
+var models = []struct{ id, name string }{
+	{"zcode/GLM-5.3-Flash", "GLM 5.3 Flash"},
+	{"zcode/GLM-5.3", "GLM 5.3"},
+}
+
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -35,12 +41,18 @@ type agent struct {
 	conn *acp.AgentSideConnection
 
 	mu       sync.Mutex
-	sessions map[string]bool
+	sessions map[string]*session
 	turns    map[string]context.CancelFunc
 }
 
+// session tracks the model the client picked for one conversation.
+type session struct {
+	model string
+	mode  string
+}
+
 func main() {
-	a := &agent{sessions: map[string]bool{}, turns: map[string]context.CancelFunc{}}
+	a := &agent{sessions: map[string]*session{}, turns: map[string]context.CancelFunc{}}
 	a.conn = acp.NewAgentSideConnection(a, os.Stdout, os.Stdin)
 	<-a.conn.Done()
 }
@@ -63,9 +75,19 @@ func (a *agent) Logout(context.Context, acp.LogoutRequest) (acp.LogoutResponse, 
 func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	id := fmt.Sprintf("mock-%d", time.Now().UnixNano())
 	a.mu.Lock()
-	a.sessions[id] = true
+	a.sessions[id] = &session{model: modelName, mode: "code"}
 	a.mu.Unlock()
-	return acp.NewSessionResponse{SessionId: acp.SessionId(id)}, nil
+	return acp.NewSessionResponse{
+		SessionId:     acp.SessionId(id),
+		ConfigOptions: modelConfigOptions(modelName),
+		Modes: &acp.SessionModeState{
+			CurrentModeId: "code",
+			AvailableModes: []acp.SessionMode{
+				{Id: "code", Name: "Code"},
+				{Id: "ask", Name: "Ask"},
+			},
+		},
+	}, nil
 }
 
 func (a *agent) ListSessions(context.Context, acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
@@ -84,12 +106,45 @@ func (a *agent) DeleteSession(context.Context, acp.DeleteSessionRequest) (acp.De
 	return acp.DeleteSessionResponse{}, nil
 }
 
-func (a *agent) SetSessionMode(context.Context, acp.SetSessionModeRequest) (acp.SetSessionModeResponse, error) {
+func (a *agent) SetSessionMode(_ context.Context, params acp.SetSessionModeRequest) (acp.SetSessionModeResponse, error) {
+	a.mu.Lock()
+	if s, ok := a.sessions[string(params.SessionId)]; ok {
+		s.mode = string(params.ModeId)
+	}
+	a.mu.Unlock()
 	return acp.SetSessionModeResponse{}, nil
 }
 
-func (a *agent) SetSessionConfigOption(context.Context, acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
-	return acp.SetSessionConfigOptionResponse{}, nil
+func (a *agent) SetSessionConfigOption(_ context.Context, params acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
+	if params.ValueId == nil {
+		return acp.SetSessionConfigOptionResponse{}, nil
+	}
+	req := params.ValueId
+	a.mu.Lock()
+	if s, ok := a.sessions[string(req.SessionId)]; ok && string(req.ConfigId) == "model" {
+		s.model = string(req.Value)
+	}
+	a.mu.Unlock()
+	return acp.SetSessionConfigOptionResponse{
+		ConfigOptions: modelConfigOptions(string(req.Value)),
+	}, nil
+}
+
+// modelConfigOptions builds the "model" select option the client renders.
+func modelConfigOptions(current string) []acp.SessionConfigOption {
+	ungrouped := acp.SessionConfigSelectOptionsUngrouped{}
+	for _, m := range models {
+		ungrouped = append(ungrouped, acp.SessionConfigSelectOption{Value: acp.SessionConfigValueId(m.id), Name: m.name})
+	}
+	return []acp.SessionConfigOption{{
+		Select: &acp.SessionConfigOptionSelect{
+			Id:           "model",
+			Name:         "Model",
+			Type:         "select",
+			CurrentValue: acp.SessionConfigValueId(current),
+			Options:      acp.SessionConfigSelectOptions{Ungrouped: &ungrouped},
+		},
+	}}
 }
 
 func (a *agent) Cancel(_ context.Context, params acp.CancelNotification) error {
@@ -125,8 +180,16 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		cancel()
 	}()
 
+	a.mu.Lock()
+	sess := a.sessions[string(sid)]
+	model, mode := modelName, "code"
+	if sess != nil {
+		model, mode = sess.model, sess.mode
+	}
+	a.mu.Unlock()
+
 	// One visible tool call, then ask permission for it.
-	title := "Ask " + modelName
+	title := "Ask " + model
 	name := "gateway_chat"
 	if err := a.conn.SessionUpdate(turnCtx, acp.SessionNotification{
 		SessionId: sid,
@@ -136,7 +199,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 			Name:       &name,
 			Kind:       acp.ToolKindFetch,
 			Status:     acp.ToolCallStatusInProgress,
-			RawInput:   json.RawMessage(`{"model":"` + modelName + `"}`),
+			RawInput:   json.RawMessage(`{"model":"` + model + `"}`),
 		}},
 	}); err != nil {
 		return acp.PromptResponse{}, err
@@ -162,11 +225,11 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	if !allowed {
 		answer = "permission denied: " + answer
 	} else {
-		reply, err := chat(turnCtx, prompt)
+		reply, err := chat(turnCtx, model, prompt)
 		if err != nil {
 			answer = "gateway error: " + err.Error()
 		} else {
-			answer = reply
+			answer = "[model=" + model + "] [mode=" + mode + "] " + reply
 		}
 	}
 
@@ -204,11 +267,11 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 }
 
-func chat(ctx context.Context, prompt string) (string, error) {
+func chat(ctx context.Context, model, prompt string) (string, error) {
 	body, _ := json.Marshal(map[string]any{
-		"model":      modelName,
+		"model":      model,
 		"messages":   []map[string]string{{"role": "user", "content": prompt}},
-		"max_tokens": 200,
+		"max_tokens": 400,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL, bytes.NewReader(body))
 	if err != nil {
@@ -223,7 +286,8 @@ func chat(ctx context.Context, prompt string) (string, error) {
 	var out struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 		Error any `json:"error"`
@@ -231,10 +295,18 @@ func chat(ctx context.Context, prompt string) (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", err
 	}
-	if len(out.Choices) == 0 || out.Choices[0].Message.Content == "" {
+	if len(out.Choices) == 0 {
+		return "", fmt.Errorf("no choices (error: %v)", out.Error)
+	}
+	text := out.Choices[0].Message.Content
+	if text == "" {
+		// Reasoning models answer with reasoning_content only.
+		text = out.Choices[0].Message.ReasoningContent
+	}
+	if text == "" {
 		return "", fmt.Errorf("no content (error: %v)", out.Error)
 	}
-	return out.Choices[0].Message.Content, nil
+	return text, nil
 }
 
 func chunk(s string, n int) []string {

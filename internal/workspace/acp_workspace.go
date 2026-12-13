@@ -59,6 +59,8 @@ type ACPWorkspace struct {
 	cancel context.CancelFunc
 
 	mu       sync.Mutex
+	models   map[string]string
+	modes    map[string]string
 	sessions map[string]session.Session
 	order    []string
 	messages map[string][]message.Message
@@ -91,6 +93,8 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		store:     store,
 		cfg:       cfg,
 		cwd:       cwd,
+		models:    make(map[string]string),
+		modes:     make(map[string]string),
 		sessions:  make(map[string]session.Session),
 		messages:  make(map[string][]message.Message),
 		busy:      make(map[string]bool),
@@ -167,6 +171,12 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.order = append(w.order, id)
 	w.messages[id] = nil
 	w.mu.Unlock()
+	w.applyConfigOptions(id, resp.ConfigOptions)
+	if resp.Modes != nil {
+		w.mu.Lock()
+		w.modes[id] = string(resp.Modes.CurrentModeId)
+		w.mu.Unlock()
+	}
 	go w.pump(id)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
 	return sess, nil
@@ -395,9 +405,22 @@ func (w *ACPWorkspace) AgentIsSessionBusy(sessionID string) bool {
 	return w.busy[sessionID]
 }
 
-// AgentModel reports the model label the agent advertises, if any.
+// AgentModel reports the model the agent currently runs for the session the
+// UI is viewing, when the agent advertises one.
 func (w *ACPWorkspace) AgentModel() AgentModel {
-	return AgentModel{Agent: "acp"}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	model := w.models[w.current]
+	if model == "" {
+		return AgentModel{Agent: "acp"}
+	}
+	return AgentModel{
+		Agent: "acp",
+		ModelCfg: config.SelectedModel{
+			Provider: "acp",
+			Model:    model,
+		},
+	}
 }
 
 // AgentIsReady reports whether the client is usable.
@@ -481,11 +504,36 @@ func (w *ACPWorkspace) PermissionMode() permission.PermissionMode {
 	return w.permMode
 }
 
-// PermissionSetMode sets the current mode.
+// PermissionSetMode sets the current mode and, when the agent advertises
+// session modes, asks it to switch as well.
 func (w *ACPWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 	w.permMu.Lock()
 	w.permMode = mode
 	w.permMu.Unlock()
+
+	modeID := "ask"
+	if mode != permission.PermissionModeNormal {
+		modeID = "code"
+	}
+	w.mu.Lock()
+	sessionID := w.current
+	if sessionID == "" && len(w.order) > 0 {
+		sessionID = w.order[len(w.order)-1]
+	}
+	w.mu.Unlock()
+	if sessionID == "" {
+		return
+	}
+	if _, err := w.client.SetMode(w.ctx, acpsdk.SetSessionModeRequest{
+		SessionId: acpsdk.SessionId(sessionID),
+		ModeId:    acpsdk.SessionModeId(modeID),
+	}); err != nil {
+		slog.Warn("ACP set mode failed", "error", err, "mode", modeID)
+		return
+	}
+	w.mu.Lock()
+	w.modes[sessionID] = modeID
+	w.mu.Unlock()
 }
 
 // handlePermission bridges an ACP permission request to the TUI modal.
@@ -667,9 +715,43 @@ func (w *ACPWorkspace) Resolver() config.VariableResolver {
 	return w.store.Resolver()
 }
 
-// UpdatePreferredModel is a no-op: model choice goes through ACP config options.
-func (w *ACPWorkspace) UpdatePreferredModel(config.Scope, config.SelectedModelType, config.SelectedModel) error {
+// UpdatePreferredModel switches the agent's model through the session config
+// option named "model". The value must be one the agent advertised.
+func (w *ACPWorkspace) UpdatePreferredModel(_ config.Scope, _ config.SelectedModelType, model config.SelectedModel) error {
+	w.mu.Lock()
+	sessionID := w.current
+	if sessionID == "" && len(w.order) > 0 {
+		sessionID = w.order[len(w.order)-1]
+	}
+	w.mu.Unlock()
+	if sessionID == "" || model.Model == "" {
+		return nil
+	}
+	if _, err := w.client.SetConfigOption(w.ctx, acpsdk.SetSessionConfigOptionRequest{
+		ValueId: &acpsdk.SetSessionConfigOptionValueId{
+			SessionId: acpsdk.SessionId(sessionID),
+			ConfigId:  "model",
+			Value:     acpsdk.SessionConfigValueId(model.Model),
+		},
+	}); err != nil {
+		return fmt.Errorf("set model: %w", err)
+	}
+	w.mu.Lock()
+	w.models[sessionID] = model.Model
+	w.mu.Unlock()
 	return nil
+}
+
+// applyConfigOptions records the option values a session starts with.
+func (w *ACPWorkspace) applyConfigOptions(sessionID string, options []acpsdk.SessionConfigOption) {
+	for _, option := range options {
+		if option.Select == nil || string(option.Select.Id) != "model" {
+			continue
+		}
+		w.mu.Lock()
+		w.models[sessionID] = string(option.Select.CurrentValue)
+		w.mu.Unlock()
+	}
 }
 
 // SetCompactMode is a no-op.
@@ -856,6 +938,12 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate) {
 		w.applyToolCall(sessionID, u.ToolCall)
 	case u.ToolCallUpdate != nil:
 		w.applyToolCallUpdate(sessionID, u.ToolCallUpdate)
+	case u.ConfigOptionUpdate != nil:
+		w.applyConfigOptions(sessionID, u.ConfigOptionUpdate.ConfigOptions)
+	case u.CurrentModeUpdate != nil:
+		w.mu.Lock()
+		w.modes[sessionID] = string(u.CurrentModeUpdate.CurrentModeId)
+		w.mu.Unlock()
 	}
 }
 
