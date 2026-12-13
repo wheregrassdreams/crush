@@ -234,13 +234,10 @@ func hasTerminal(isTerminal func(uintptr) bool, stdin, stdout uintptr) bool {
 }
 
 func Execute() {
-	// FIXME: config.Load uses slog internally during provider resolution,
-	// but the file-based logger isn't set up until after config is loaded
-	// (because the log path depends on the data directory from config).
-	// This creates a window where slog calls in config.Load leak to
-	// stderr. We discard early logs here as a workaround. The proper
-	// fix is to remove slog calls from config.Load and have it return
-	// warnings/diagnostics instead of logging them as a side effect.
+	// The file-based logger is not set up until after config is loaded
+	// (the log path depends on the data directory from config), so discard
+	// any slog output from the early config load instead of leaking it to
+	// stderr.
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 
 	resumeToken = takeResumeToken()

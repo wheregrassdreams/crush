@@ -46,6 +46,7 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 	}
 	store.setConfig(cfg)
 	store.loadedPaths = loaded
+	store.workspacePath = filepath.Join(cfg.Options.DataDirectory, fmt.Sprintf("%s.json", appName))
 	return store, nil
 }
 
