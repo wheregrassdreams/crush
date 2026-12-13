@@ -132,10 +132,9 @@ func TestPermissions_DefaultSelectionAvoidsApprovingDangerousRequests(t *testing
 	}
 }
 
-// TestPermissions_CtrlYDoesNotRespond verifies that ctrl+y, the global
-// yolo-mode toggle, does not resolve the dialog. Dialogs see keys before
-// the global handler, so accepting it here would silently approve whatever
-// is on screen.
+// TestPermissions_CtrlYDoesNotRespond verifies that ctrl+y does not resolve
+// the dialog. It is a fast select elsewhere, and accepting it here would
+// silently approve whatever is on screen.
 func TestPermissions_CtrlYDoesNotRespond(t *testing.T) {
 	t.Parallel()
 

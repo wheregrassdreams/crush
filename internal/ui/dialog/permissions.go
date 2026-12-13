@@ -121,9 +121,9 @@ func defaultPermissionsKeyMap() permissionsKeyMap {
 			key.WithHelp("tab", "next option"),
 		),
 		Select: key.NewBinding(
-			// ctrl+y is deliberately absent: it is the global yolo-mode
-			// toggle, and dialogs see keys first, so accepting it here
-			// turns "stop asking me" into "approve this one".
+			// Approval stays on enter only: ctrl+y is a fast select in the
+			// other dialogs, and a slip here approves a tool the user has
+			// not read.
 			key.WithKeys("enter"),
 			key.WithHelp("enter", "confirm"),
 		),

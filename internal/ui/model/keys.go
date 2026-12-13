@@ -124,8 +124,10 @@ func DefaultKeyMap() KeyMap {
 			key.WithHelp("tab", "change focus"),
 		),
 		ToggleYolo: key.NewBinding(
-			key.WithKeys("ctrl+y"),
-			key.WithHelp("ctrl+y", "toggle yolo"),
+			// ctrl+y belongs to dialogs (select/confirm); yolo moved off it
+			// so a key meant for choosing never changes the permission mode.
+			key.WithKeys("alt+y"),
+			key.WithHelp("alt+y", "toggle yolo"),
 		),
 		ShiftTab: key.NewBinding(
 			key.WithKeys("shift+tab"),
