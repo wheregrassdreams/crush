@@ -266,7 +266,7 @@ func (m *UI) openSkillsTogglesDialog() tea.Cmd {
 
 // applySkillToggle persists a skills toggle. Local toggles write a
 // repository-scoped override; global toggles edit the config's
-// options.disabled_skills list. Mirrors applyMCPToggle.
+// options.disabled_skills list, mirroring the MCP server editor.
 func (m *UI) applySkillToggle(msg dialog.ActionToggleSkill) tea.Cmd {
 	name := msg.Name
 	disable := msg.Disabled

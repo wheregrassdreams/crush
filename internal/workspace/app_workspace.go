@@ -3,7 +3,6 @@ package workspace
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
@@ -11,7 +10,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	mcptools "github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/app"
-	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/gitutil"
 	"github.com/charmbracelet/crush/internal/history"
@@ -390,98 +388,10 @@ func (w *AppWorkspace) ReadSkill(_ context.Context, skillID string) ([]byte, ski
 }
 
 // -- MCP operations --
-
-func (w *AppWorkspace) MCPGetStates() map[string]mcptools.ClientInfo {
-	return mcptools.GetStates()
-}
-
-func (w *AppWorkspace) MCPRefreshPrompts(ctx context.Context, name string) {
-	mcptools.RefreshPrompts(ctx, name)
-}
-
-func (w *AppWorkspace) MCPRefreshResources(ctx context.Context, name string) {
-	mcptools.RefreshResources(ctx, name)
-}
-
-func (w *AppWorkspace) RefreshMCPTools(ctx context.Context, name string) {
-	mcptools.RefreshTools(ctx, w.store, name)
-}
-
-func (w *AppWorkspace) ReadMCPResource(ctx context.Context, name, uri string) ([]MCPResourceContents, error) {
-	contents, err := mcptools.ReadResource(ctx, w.store, name, uri)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]MCPResourceContents, len(contents))
-	for i, c := range contents {
-		result[i] = MCPResourceContents{
-			URI:      c.URI,
-			MIMEType: c.MIMEType,
-			Text:     c.Text,
-			Blob:     c.Blob,
-		}
-	}
-	return result, nil
-}
-
-func (w *AppWorkspace) ListMCPPrompts(context.Context) ([]commands.MCPPrompt, error) {
-	return commands.LoadMCPPrompts()
-}
-
-func (w *AppWorkspace) GetMCPPrompt(clientID, promptID string, args map[string]string) (string, error) {
-	return commands.GetMCPPrompt(w.store, clientID, promptID, args)
-}
-
-func (w *AppWorkspace) EnableDockerMCP(ctx context.Context) error {
-	mcpConfig, err := w.store.PrepareDockerMCPConfig()
-	if err != nil {
-		return err
-	}
-
-	if err := mcptools.InitializeSingle(ctx, config.DockerMCPName, w.store); err != nil {
-		disableErr := mcptools.DisableSingle(w.store, config.DockerMCPName)
-		w.store.RemoveDockerMCPInMemory()
-		return fmt.Errorf("failed to start docker MCP: %w", errors.Join(err, disableErr))
-	}
-
-	if err := w.store.PersistDockerMCPConfig(mcpConfig); err != nil {
-		disableErr := mcptools.DisableSingle(w.store, config.DockerMCPName)
-		w.store.RemoveDockerMCPInMemory()
-		return fmt.Errorf("docker MCP started but failed to persist configuration: %w", errors.Join(err, disableErr))
-	}
-
-	return nil
-}
-
-func (w *AppWorkspace) DisableDockerMCP() error {
-	if err := mcptools.DisableSingle(w.store, config.DockerMCPName); err != nil {
-		return fmt.Errorf("failed to disable docker MCP: %w", err)
-	}
-	return w.store.DisableDockerMCP()
-}
-
-// MCPServersDisabled returns the MCP servers disabled for this
-// repository. The override set is shared by every session, including
-// subagent sessions.
-func (w *AppWorkspace) MCPServersDisabled(ctx context.Context) ([]string, error) {
-	return w.app.Sessions.MCPDisabledServers(ctx)
-}
-
-// MCPServersEnabled returns the MCP servers with a repository-scoped
-// enabled override: config-disabled servers the user enabled here. Startup
-// force-starts them so the toggle survives restarts.
-func (w *AppWorkspace) MCPServersEnabled(ctx context.Context) ([]string, error) {
-	return w.app.Sessions.MCPServersEnabled(ctx)
-}
-
-// MCPSetServerDisabled adds or removes a repository-scoped MCP override
-// and applies it to the running client. Config files are never touched.
-func (w *AppWorkspace) MCPSetServerDisabled(ctx context.Context, name string, disabled bool) error {
-	if err := w.app.Sessions.SetMCPServerDisabled(ctx, name, disabled); err != nil {
-		return err
-	}
-	return mcptools.SetLocalDisabled(ctx, w.store, name, disabled)
-}
+//
+// MCP servers belong to whichever backend runs them: ACP agents get the
+// list at session/new, the local runtime connects them at startup. The UI
+// only writes the disabled flag, and asks which transports are available.
 
 // MCPSetServerConfigDisabled toggles an MCP server's disabled flag in the
 // global config and applies the change to the running client unless a
@@ -494,12 +404,10 @@ func (w *AppWorkspace) MCPSetServerConfigDisabled(ctx context.Context, name stri
 	return mcptools.SetConfigDisabled(ctx, w.store, config.ScopeGlobal, name, disabled, override)
 }
 
-// MCPStartServer starts the named MCP server even when its config entry is
-// disabled. The repository-scoped enabled override recorded by
-// MCPSetServerDisabled makes the start survive restarts. Config files are
-// never touched.
-func (w *AppWorkspace) MCPStartServer(ctx context.Context, name string) error {
-	return mcptools.InitializeSingleForced(ctx, name, w.store)
+// MCPTransportSupport reports that the local runtime supports every
+// transport.
+func (w *AppWorkspace) MCPTransportSupport() MCPTransportSupport {
+	return MCPTransportSupport{Stdio: true, HTTP: true, SSE: true}
 }
 
 // SkillsDisabled returns the skills disabled for this repository.
@@ -522,18 +430,6 @@ func (w *AppWorkspace) SkillSetDisabled(ctx context.Context, name string, disabl
 // config's options.disabled_skills list.
 func (w *AppWorkspace) SkillSetConfigDisabled(ctx context.Context, name string, disabled bool) error {
 	return w.store.SetSkillDisabledConfig(config.ScopeGlobal, name, disabled)
-}
-
-func (w *AppWorkspace) MCPAuthenticate(ctx context.Context, name string) error {
-	return mcptools.AuthenticateMCP(ctx, w.store, name)
-}
-
-func (w *AppWorkspace) MCPPendingAuth() []mcptools.PendingAuthServer {
-	return mcptools.PendingAuthMCPs(w.store)
-}
-
-func (w *AppWorkspace) MCPAuthURL(name string) string {
-	return mcptools.MCPAuthURL(name)
 }
 
 // -- Lifecycle --

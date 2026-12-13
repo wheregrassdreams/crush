@@ -211,11 +211,7 @@ func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 					return ActionCmd{Cmd: warning}
 				}
 
-				switch action := a.resultAction.(type) {
-				case ActionRunCustomCommand:
-					action.Args = args
-					return action
-				case ActionRunMCPPrompt:
+				if action, ok := a.resultAction.(ActionRunCustomCommand); ok {
 					action.Args = args
 					return action
 				}

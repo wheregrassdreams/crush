@@ -15,6 +15,24 @@ import (
 // SkillsTogglesID is the identifier for the skills toggles dialog.
 const SkillsTogglesID = "skills_toggles"
 
+// ToggleScope selects which config the toggles dialog writes to.
+type ToggleScope int
+
+const (
+	// ToggleScopeLocal persists repository-scoped overrides.
+	ToggleScopeLocal ToggleScope = iota
+	// ToggleScopeGlobal writes the disabled flag to the config.
+	ToggleScopeGlobal
+)
+
+// String returns the radio label for the scope.
+func (s ToggleScope) String() string {
+	if s == ToggleScopeGlobal {
+		return "Global"
+	}
+	return "Local"
+}
+
 // SkillToggleItem describes one skill in the toggles dialog.
 type SkillToggleItem struct {
 	Name string
@@ -60,7 +78,7 @@ type SkillToggles struct {
 	cursor int
 	// offset is the first visible row; the window follows the cursor.
 	offset int
-	scope  MCPToggleScope
+	scope  ToggleScope
 	help   help.Model
 	keyMap struct {
 		Up     key.Binding
@@ -124,7 +142,7 @@ func (m *SkillToggles) SetItems(items []SkillToggleItem) {
 }
 
 // Scope returns the selected toggle scope.
-func (m *SkillToggles) Scope() MCPToggleScope {
+func (m *SkillToggles) Scope() ToggleScope {
 	return m.scope
 }
 
@@ -140,10 +158,10 @@ func (m *SkillToggles) HandleMsg(msg tea.Msg) Action {
 			m.cursor = min(len(m.items)-1, m.cursor+1)
 			m.offset = toggleVisibleOffset(m.cursor, m.offset, len(m.items), maxVisibleToggleRows)
 		case key.Matches(msg, m.keyMap.Scope):
-			if m.scope == MCPToggleScopeLocal {
-				m.scope = MCPToggleScopeGlobal
+			if m.scope == ToggleScopeLocal {
+				m.scope = ToggleScopeGlobal
 			} else {
-				m.scope = MCPToggleScopeLocal
+				m.scope = ToggleScopeLocal
 			}
 		case key.Matches(msg, m.keyMap.Toggle):
 			if m.cursor < 0 || m.cursor >= len(m.items) {
@@ -151,11 +169,11 @@ func (m *SkillToggles) HandleMsg(msg tea.Msg) Action {
 			}
 			item := m.items[m.cursor]
 			currentlyDisabled := item.localDisabled()
-			if m.scope == MCPToggleScopeGlobal {
+			if m.scope == ToggleScopeGlobal {
 				currentlyDisabled = item.ConfigDisabled
 			}
 			newState := !currentlyDisabled
-			if m.scope == MCPToggleScopeGlobal {
+			if m.scope == ToggleScopeGlobal {
 				m.items[m.cursor].ConfigDisabled = newState
 			} else {
 				m.items[m.cursor].Disabled = newState
@@ -166,7 +184,7 @@ func (m *SkillToggles) HandleMsg(msg tea.Msg) Action {
 			return ActionToggleSkill{
 				Name:     item.Name,
 				Disabled: newState,
-				Global:   m.scope == MCPToggleScopeGlobal,
+				Global:   m.scope == ToggleScopeGlobal,
 			}
 		case key.Matches(msg, m.keyMap.Close):
 			return ActionClose{}
@@ -213,14 +231,14 @@ func (m *SkillToggles) dialogContent() string {
 // scopeRadioView renders the Local/Global radio selector, mirroring the
 // command palette's System/User switch on the title line.
 func (m *SkillToggles) scopeRadioView(t *styles.Styles) string {
-	radio := func(s MCPToggleScope) string {
+	radio := func(s ToggleScope) string {
 		bullet := t.Radio.Off
 		if s == m.scope {
 			bullet = t.Radio.On
 		}
 		return bullet.Render() + t.Radio.Label.Padding(0, 1).Render(s.String())
 	}
-	return " " + radio(MCPToggleScopeLocal) + " " + radio(MCPToggleScopeGlobal)
+	return " " + radio(ToggleScopeLocal) + " " + radio(ToggleScopeGlobal)
 }
 
 func (m *SkillToggles) innerContent() string {
@@ -253,8 +271,7 @@ func (m *SkillToggles) innerContent() string {
 	for i := first; i < last; i++ {
 		item := m.items[i]
 		// Enabled skills get a green check in a fixed-width column so
-		// names align; disabled skills show nothing in it — skills have
-		// no connection state worth a status column like MCPs. Errored
+		// names align; disabled skills show nothing in it. Errored
 		// skills show a red × regardless of the toggle state: they are
 		// "on" but failed to load.
 		mark := " " // Reserved check column so names align.
@@ -314,7 +331,7 @@ func (m *SkillToggles) visibleOffset(visible int) int {
 // active scope: Local reads the repository overrides, Global reads the
 // config's raw disabled flag.
 func (m *SkillToggles) itemDisabled(item SkillToggleItem) bool {
-	if m.scope == MCPToggleScopeGlobal {
+	if m.scope == ToggleScopeGlobal {
 		return item.ConfigDisabled
 	}
 	return item.localDisabled()

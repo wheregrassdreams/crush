@@ -27,9 +27,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/charmbracelet/crush/internal/acp"
-	mcptools "github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/bang"
-	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/contextfiles"
 	"github.com/charmbracelet/crush/internal/history"
@@ -93,6 +91,10 @@ type ACPWorkspace struct {
 	// initialize. It is written once during the handshake and read-only
 	// afterwards.
 	auth []AuthMethod
+	// mcpSupport holds the MCP transports the agent accepts. stdio is
+	// mandatory in ACP; http and sse are capability-gated, so a server on
+	// an unsupported transport is never sent.
+	mcpSupport MCPTransportSupport
 
 	mu            sync.Mutex
 	options       map[string][]acpsdk.SessionConfigOption
@@ -222,6 +224,11 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		w.agentName = resp.AgentInfo.Name
 	}
 	w.auth = authMethodsFromACP(resp.AuthMethods)
+	w.mcpSupport = MCPTransportSupport{
+		Stdio: true,
+		HTTP:  resp.AgentCapabilities.McpCapabilities.Http,
+		SSE:   resp.AgentCapabilities.McpCapabilities.Sse,
+	}
 
 	// Sessions the agent already knows about become resumable entries.
 	w.mergeAgentSessions(w.ctx)
@@ -253,9 +260,14 @@ func (w *ACPWorkspace) nextID(prefix string) string {
 // user context files as an append-only system prompt when the agent accepts
 // one.
 func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session.Session, error) {
+	servers, warnings, err := w.mcpServers()
+	if err != nil {
+		return session.Session{}, fmt.Errorf("mcp servers: %w", err)
+	}
+	w.logMCPWarnings(warnings)
 	req := acpsdk.NewSessionRequest{
 		Cwd:        w.cwd,
-		McpServers: []acpsdk.McpServer{},
+		McpServers: servers,
 	}
 	// Context files are re-read on every session creation so edits to
 	// AGENTS.md and friends are picked up without a restart.
@@ -1183,20 +1195,55 @@ func authMethodsFromACP(methods []acpsdk.AuthMethod) []AuthMethod {
 func (w *ACPWorkspace) SetCompactMode(config.Scope, bool) error { return nil }
 
 // SetConfigField persists client-local options (theme, mouse, transparency,
-// notifications). Provider and model keys belong to the agent and are
-// ignored here.
+// notifications) and MCP server entries. Provider and model keys belong to
+// the agent and are ignored here.
 func (w *ACPWorkspace) SetConfigField(scope config.Scope, key string, value any) error {
-	if w.store == nil || !strings.HasPrefix(key, "options.") {
+	if w.store == nil {
+		return nil
+	}
+	if !strings.HasPrefix(key, "options.") && !strings.HasPrefix(key, "mcp.") {
 		return nil
 	}
 	return w.store.SetConfigField(scope, key, value)
 }
 
-// SetConfigFields is a no-op.
-func (w *ACPWorkspace) SetConfigFields(config.Scope, map[string]any) error { return nil }
+// SetConfigFields persists client-local options and MCP server entries in one
+// write. Provider and model keys belong to the agent and are dropped.
+func (w *ACPWorkspace) SetConfigFields(scope config.Scope, fields map[string]any) error {
+	if w.store == nil {
+		return nil
+	}
+	kept := make(map[string]any, len(fields))
+	for key, value := range fields {
+		if strings.HasPrefix(key, "options.") || strings.HasPrefix(key, "mcp.") {
+			kept[key] = value
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return w.store.SetConfigFields(scope, kept)
+}
 
-// RemoveConfigField is a no-op.
-func (w *ACPWorkspace) RemoveConfigField(config.Scope, string) error { return nil }
+// RemoveConfigField deletes a client-local option or MCP server entry. Keys
+// that belong to the agent are ignored.
+func (w *ACPWorkspace) RemoveConfigField(scope config.Scope, key string) error {
+	if w.store == nil {
+		return nil
+	}
+	if !strings.HasPrefix(key, "options.") && !strings.HasPrefix(key, "mcp.") {
+		return nil
+	}
+	return w.store.RemoveConfigField(scope, key)
+}
+
+// logMCPWarnings reports servers that were configured but not sent. It is one
+// line per server per session so a user can see why a server is missing.
+func (w *ACPWorkspace) logMCPWarnings(warnings []string) {
+	for _, warning := range warnings {
+		slog.Warn("ACP: MCP server not sent", "detail", warning)
+	}
+}
 
 // --- Project lifecycle ---
 
@@ -1219,64 +1266,15 @@ func (w *ACPWorkspace) ReadSkill(context.Context, string) ([]byte, skills.SkillR
 
 // --- MCP ---
 
-// MCPGetStates is empty: MCP servers belong to the agent.
-func (w *ACPWorkspace) MCPGetStates() map[string]mcptools.ClientInfo { return nil }
-
-// MCPRefreshPrompts is a no-op.
-func (w *ACPWorkspace) MCPRefreshPrompts(context.Context, string) {}
-
-// MCPRefreshResources is a no-op.
-func (w *ACPWorkspace) MCPRefreshResources(context.Context, string) {}
-
-// RefreshMCPTools is a no-op.
-func (w *ACPWorkspace) RefreshMCPTools(context.Context, string) {}
-
-// ReadMCPResource returns nothing.
-func (w *ACPWorkspace) ReadMCPResource(context.Context, string, string) ([]MCPResourceContents, error) {
-	return nil, nil
+// MCPSetServerConfigDisabled persists the server's disabled flag. Servers are
+// read at session/new, so the change applies to the next session, not the
+// running one.
+func (w *ACPWorkspace) MCPSetServerConfigDisabled(_ context.Context, name string, disabled bool) error {
+	if w.store == nil {
+		return ErrACPUnsupported
+	}
+	return w.store.SetMCPServerDisabledConfig(config.ScopeGlobal, name, disabled)
 }
-
-// ListMCPPrompts returns nothing.
-func (w *ACPWorkspace) ListMCPPrompts(context.Context) ([]commands.MCPPrompt, error) {
-	return nil, nil
-}
-
-// GetMCPPrompt returns an empty prompt.
-func (w *ACPWorkspace) GetMCPPrompt(string, string, map[string]string) (string, error) {
-	return "", nil
-}
-
-// EnableDockerMCP is a no-op.
-func (w *ACPWorkspace) EnableDockerMCP(context.Context) error { return nil }
-
-// DisableDockerMCP is a no-op.
-func (w *ACPWorkspace) DisableDockerMCP() error { return nil }
-
-// MCPServersDisabled returns nothing.
-func (w *ACPWorkspace) MCPServersDisabled(context.Context) ([]string, error) { return nil, nil }
-
-// MCPSetServerDisabled is a no-op.
-func (w *ACPWorkspace) MCPSetServerDisabled(context.Context, string, bool) error { return nil }
-
-// MCPSetServerConfigDisabled is a no-op.
-func (w *ACPWorkspace) MCPSetServerConfigDisabled(context.Context, string, bool) error {
-	return nil
-}
-
-// MCPServersEnabled returns nothing.
-func (w *ACPWorkspace) MCPServersEnabled(context.Context) ([]string, error) { return nil, nil }
-
-// MCPStartServer is a no-op.
-func (w *ACPWorkspace) MCPStartServer(context.Context, string) error { return nil }
-
-// MCPAuthenticate is a no-op.
-func (w *ACPWorkspace) MCPAuthenticate(context.Context, string) error { return nil }
-
-// MCPPendingAuth returns nothing.
-func (w *ACPWorkspace) MCPPendingAuth() []mcptools.PendingAuthServer { return nil }
-
-// MCPAuthURL returns an empty URL.
-func (w *ACPWorkspace) MCPAuthURL(string) string { return "" }
 
 // --- Skills toggles ---
 
@@ -1629,10 +1627,18 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	w.replay[sessionID] = false
 	w.mu.Unlock()
 
+	// Per spec the server list is the complete resulting set, so an empty
+	// list would strip the session's servers. Re-sending the current config
+	// also means reopening a session re-applies it.
+	servers, warnings, err := w.mcpServers()
+	if err != nil {
+		return
+	}
+	w.logMCPWarnings(warnings)
 	_, updates, err := w.client.LoadSessionReplay(ctx, acpsdk.LoadSessionRequest{
 		SessionId:  acpsdk.SessionId(sessionID),
 		Cwd:        w.cwd,
-		McpServers: []acpsdk.McpServer{},
+		McpServers: servers,
 	})
 	if err != nil {
 		slog.Warn("ACP load session failed; will retry", "error", err, "sessionId", sessionID)

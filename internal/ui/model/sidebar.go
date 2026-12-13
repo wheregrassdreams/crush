@@ -5,8 +5,6 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	mcp "github.com/charmbracelet/crush/internal/agent/tools/mcp"
-	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/logo"
@@ -75,9 +73,7 @@ func (m *UI) updateSidebarScrollState() {
 	contentHeight := contentRect.Dy()
 
 	// Render all items without truncation; virtual scrolling handles overflow.
-	mcpSection := m.mcpInfo(contentWidth, mcpCount(m.com.Config().MCP.Sorted(), m.mcpStates), true)
 	skillsSection := m.skillsInfo(contentWidth, len(m.skillStatusItems()), true)
-	channels := m.channelStatusItems()
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true)
 
 	// Build the scrollable content. The subagent section renders empty
@@ -97,12 +93,7 @@ func (m *UI) updateSidebarScrollState() {
 	}
 	sections = append(sections, filesSection)
 	if !workspace.IsACPFrontend(m.com.Workspace) {
-		sections = append(sections, "", mcpSection, "", skillsSection)
-	}
-	// Channels are experimental and opt-in: only give them a section once
-	// at least one server is opted in.
-	if len(channels) > 0 {
-		sections = append(sections, "", m.channelsInfo(channels, contentWidth, len(channels), true))
+		sections = append(sections, "", skillsSection)
 	}
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
 
@@ -190,15 +181,4 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 // without diff statistics still counts: the agent reported a real path.
 func fileChangeCount(files []SessionFile) int {
 	return len(files)
-}
-
-// mcpCount returns the number of MCP servers that have a state entry.
-func mcpCount(mcpCfgs []config.MCP, states map[string]mcp.ClientInfo) int {
-	count := 0
-	for _, cfg := range mcpCfgs {
-		if _, ok := states[cfg.Name]; ok {
-			count++
-		}
-	}
-	return count
 }

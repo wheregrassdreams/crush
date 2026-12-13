@@ -65,11 +65,11 @@ func TestSkillsToggles_GlobalScopeUsesConfigFlag(t *testing.T) {
 		// and toggle the raw config flag.
 		{Name: "pair", ConfigDisabled: true, EnabledOverride: true},
 	})
-	require.Equal(t, MCPToggleScopeLocal, m.Scope())
+	require.Equal(t, ToggleScopeLocal, m.Scope())
 	require.False(t, m.itemDisabled(m.Items()[0]))
 
 	require.Nil(t, m.HandleMsg(tea.KeyPressMsg{Code: tea.KeyTab}))
-	require.Equal(t, MCPToggleScopeGlobal, m.Scope())
+	require.Equal(t, ToggleScopeGlobal, m.Scope())
 	require.True(t, m.itemDisabled(m.Items()[0]))
 
 	action := m.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})

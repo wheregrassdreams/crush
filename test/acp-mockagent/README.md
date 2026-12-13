@@ -7,8 +7,13 @@ against a real model without depending on any vendor CLI's configuration.
 A prompt is a plain chat turn: the agent streams the model's answer and never
 asks for permission. A model call is not a tool call.
 
-Every reply is prefixed with `[sysprompt=...]`, the first 24 characters of the
-`systemPrompt` the client sent on `session/new` (whitespace collapsed), or
+Every reply is prefixed with `[mcp=N]`, the number of servers the client sent
+in `session/new.mcpServers` (0 when it sent none). That is the echo probe the
+MCP payload test asserts on: a config with two enabled servers produces
+`[mcp=2]`.
+
+Replies are also prefixed with `[sysprompt=...]`, the first 24 characters of
+the `systemPrompt` the client sent on `session/new` (whitespace collapsed), or
 `none` when it sent none. That is the echo probe the context-file tests assert
 on: a workspace with an `AGENTS.md` produces
 `[sysprompt=# Project-Specific Conte]`.

@@ -98,17 +98,6 @@ func (m *AWSSSO) RefreshStyles() {
 }
 
 // RefreshStyles implements [StyleRefresher].
-func (m *MCPAuth) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-	m.spinner.Style = m.com.Styles.Dialog.OAuth.Spinner
-}
-
-// RefreshStyles implements [StyleRefresher].
-func (m *MCPToggles) RefreshStyles() {
-	m.help.Styles = m.com.Styles.DialogHelpStyles()
-}
-
-// RefreshStyles implements [StyleRefresher].
 func (a *Auth) RefreshStyles() {
 	a.help.Styles = a.com.Styles.DialogHelpStyles()
 	a.input.SetStyles(a.com.Styles.TextInput)

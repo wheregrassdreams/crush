@@ -10,19 +10,19 @@ package model
 // yolo and ready/model caches synchronously so the first frame has values to
 // render; Init then refreshes them off-thread.)
 //
-//   - Reads (isAgentBusy, permModeCached, promptQueue, selectedLargeModel,
-//     mcpInfo) always return the memoized value, stale or not.
+//   - Reads (isAgentBusy, permModeCached, promptQueue, selectedLargeModel)
+//     always return the memoized value, stale or not.
 //   - State edges (message created, agent finished/errored, prompt
-//     submitted, cancel, session switch, yolo toggle, model change, MCP
-//     events) invalidate or write through the caches and dispatch an
-//     off-thread refresh cmd.
+//     submitted, cancel, session switch, yolo toggle, model change)
+//     invalidate or write through the caches and dispatch an off-thread
+//     refresh cmd.
 //   - A TTL backstop at the end of Update re-dispatches a refresh whenever
 //     the memoized state has gone stale, so unrelated churn (typing,
 //     resize storms, spinner ticks) only ever schedules async work.
 //
-// Fresh values arrive as busyStateMsg / promptQueueMsg / mcpStateChangedMsg and
-// are applied on the Update goroutine, per the UI guidelines (no IO in
-// Update, no model mutation inside commands).
+// Fresh values arrive as busyStateMsg / promptQueueMsg and are applied on
+// the Update goroutine, per the UI guidelines (no IO in Update, no model
+// mutation inside commands).
 
 import (
 	"slices"
@@ -346,11 +346,6 @@ func (m *UI) staleWorkspaceRefreshCmds() []tea.Cmd {
 	}
 	if m.hasSession() && time.Since(m.promptQueueCheckedAt) >= promptQueueTTL {
 		if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	}
-	if time.Since(m.mcpCheckedAt) >= mcpStatesTTL {
-		if cmd := m.dispatchMCPRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}

@@ -11,8 +11,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/catwalk/v3/pkg/catwalk"
-	mcptools "github.com/charmbracelet/crush/internal/agent/tools/mcp"
-	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
@@ -180,24 +178,12 @@ type Workspace interface {
 	ListSkills(ctx context.Context) ([]skills.CatalogEntry, error)
 	ReadSkill(ctx context.Context, skillID string) ([]byte, skills.SkillReadResult, error)
 
-	// MCP operations (server-side in client mode)
-	MCPGetStates() map[string]mcptools.ClientInfo
-	MCPRefreshPrompts(ctx context.Context, name string)
-	MCPRefreshResources(ctx context.Context, name string)
-	RefreshMCPTools(ctx context.Context, name string)
-	ReadMCPResource(ctx context.Context, name, uri string) ([]MCPResourceContents, error)
-	ListMCPPrompts(ctx context.Context) ([]commands.MCPPrompt, error)
-	GetMCPPrompt(clientID, promptID string, args map[string]string) (string, error)
-	EnableDockerMCP(ctx context.Context) error
-	DisableDockerMCP() error
-	MCPServersDisabled(ctx context.Context) ([]string, error)
-	MCPSetServerDisabled(ctx context.Context, name string, disabled bool) error
+	// MCP session config. Servers are sent to the agent at session/new;
+	// the workspace no longer runs or probes them. Only the disabled flag
+	// is written back, plus the transports the agent accepts so the
+	// editor can explain what will not be sent.
 	MCPSetServerConfigDisabled(ctx context.Context, name string, disabled bool) error
-	MCPServersEnabled(ctx context.Context) ([]string, error)
-	MCPStartServer(ctx context.Context, name string) error
-	MCPAuthenticate(ctx context.Context, name string) error
-	MCPPendingAuth() []mcptools.PendingAuthServer
-	MCPAuthURL(name string) string
+	MCPTransportSupport() MCPTransportSupport
 
 	// Skills toggles
 	SkillsDisabled(ctx context.Context) ([]string, error)
@@ -208,12 +194,4 @@ type Workspace interface {
 	// Events
 	Subscribe(program *tea.Program)
 	Shutdown()
-}
-
-// MCPResourceContents holds the contents of an MCP resource.
-type MCPResourceContents struct {
-	URI      string `json:"uri"`
-	MIMEType string `json:"mime_type,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Blob     []byte `json:"blob,omitempty"`
 }

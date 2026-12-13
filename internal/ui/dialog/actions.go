@@ -1,7 +1,6 @@
 package dialog
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -137,41 +136,25 @@ type (
 		ID   string
 		Name string
 	}
-	// ActionRunMCPPrompt is a message to run a custom command.
-	ActionRunMCPPrompt struct {
-		Title       string
-		Description string
-		PromptID    string
-		ClientID    string
-		Arguments   []commands.Argument
-		Args        map[string]string // Actual argument values
-	}
-	// ActionEnableDockerMCP is a message to enable Docker MCP.
-	ActionEnableDockerMCP struct{}
-	// ActionDisableDockerMCP is a message to disable Docker MCP.
-	ActionDisableDockerMCP struct{}
 )
 
-// Messages for MCP OAuth authentication dialog.
+// MCP session-config editor actions. They only touch the config store: the
+// connected agent keeps the servers it was started with, so every change
+// applies to the next session.
 type (
-	// ActionMCPAuthStarted is sent when the user approves authentication
-	// for an MCP server. The UI should initiate the actual auth flow
-	// using the provided context, which the dialog will cancel if the
-	// user closes it.
-	ActionMCPAuthStarted struct {
-		Name string
-		Ctx  context.Context
+	// ActionMCPConfigToggle flips one server's disabled flag.
+	ActionMCPConfigToggle struct {
+		Name     string
+		Disabled bool
 	}
-
-	// ActionMCPAuthComplete is sent when MCP authentication succeeds.
-	ActionMCPAuthComplete struct {
+	// ActionMCPConfigDelete removes a server from the config.
+	ActionMCPConfigDelete struct {
 		Name string
 	}
-
-	// ActionMCPAuthErrored is sent when MCP authentication fails.
-	ActionMCPAuthErrored struct {
-		Name  string
-		Error error
+	// ActionMCPConfigSave writes a server's fields, adding or renaming it
+	// when Draft.OriginalName differs from Draft.Name.
+	ActionMCPConfigSave struct {
+		Draft MCPConfigDraft
 	}
 )
 

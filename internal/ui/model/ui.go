@@ -2,7 +2,6 @@ package model
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,7 +30,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	agenttools "github.com/charmbracelet/crush/internal/agent/tools"
-	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/clipboard"
 	"github.com/charmbracelet/crush/internal/commands"
@@ -186,14 +184,6 @@ type (
 	userCommandsLoadedMsg struct {
 		Commands []commands.CustomCommand
 	}
-	// mcpPromptsLoadedMsg is sent when mcp prompts are loaded.
-	mcpPromptsLoadedMsg struct {
-		Prompts []commands.MCPPrompt
-	}
-	// mcpStateChangedMsg is sent when there is a change in MCP client states.
-	mcpStateChangedMsg struct {
-		states map[string]mcp.ClientInfo
-	}
 	// skillsOverridesLoadedMsg carries the repository-scoped skill toggle
 	// sets after a workspace fetch so the sidebar and the toggles dialog
 	// can filter without blocking on workspace calls during render.
@@ -202,7 +192,6 @@ type (
 		enabled  map[string]bool
 	}
 	// sendMessageMsg is sent to send a message.
-	// currently only used for mcp prompts.
 	sendMessageMsg struct {
 		Content     string
 		Attachments []message.Attachment
@@ -362,22 +351,6 @@ type UI struct {
 	// Chat components
 	chat *Chat
 
-	// mcpStates memoizes the workspace MCP state (a synchronous probe in
-	// client/server mode) and its off-thread refresh bookkeeping. MCP
-	// state_changed events refresh it off-thread with a TTL backstop and a
-	// retry loop while servers are starting; see mcp.go.
-	mcpStates        map[string]mcp.ClientInfo
-	mcpFetchInFlight bool
-	// mcpRefreshQueued records that a refresh was requested while a fetch
-	// was already in flight; applyMCPStates re-dispatches so the freshest
-	// state still lands.
-	mcpRefreshQueued bool
-	mcpCheckedAt     time.Time
-	// mcpStartingRetries counts the consecutive starting-state re-probes
-	// driving the retry loop's exponential backoff. Event-driven refreshes
-	// renew the budget; settled states reset it.
-	mcpStartingRetries int
-
 	// skills
 	skillStates []*skills.SkillState
 	// skillsDisabledOverrides mirrors the repository-scoped disabled set
@@ -405,9 +378,8 @@ type UI struct {
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
-	// custom commands & mcp commands
+	// custom commands
 	customCommands []commands.CustomCommand
-	mcpPrompts     []commands.MCPPrompt
 
 	// forceCompactMode tracks whether compact mode is forced by user toggle
 	forceCompactMode bool
@@ -591,7 +563,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		attachments:         attachments,
 		todoSpinner:         todoSpinner,
 		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
-		mcpStates:           make(map[string]mcp.ClientInfo),
 		notifyBackend:       notification.NoopBackend{},
 		notifyWindowFocused: true,
 		initialSessionID:    initialSessionID,
@@ -682,14 +653,6 @@ func (m *UI) Init() tea.Cmd {
 	// polling for checkouts made outside Crush.
 	cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
 	cmds = append(cmds, detectNerdFonts(m.com.Config().Options.TUI))
-	// Prime the memoized MCP state off-thread. There is deliberately no
-	// wait for server-side MCP initialization: the init gate is
-	// process-local and only armed where mcp.Initialize runs (the server),
-	// so waiting here is a no-op in client/server mode. The retry loop and
-	// TTL backstop in mcp.go converge on the settled states instead.
-	if cmd := m.requestMCPRefresh(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
 	return tea.Batch(cmds...)
 }
 
@@ -845,19 +808,6 @@ func (m *UI) applyChatScroll(lines int) {
 	m.chat.SelectNearestInView(lines < 0)
 }
 
-// loadMCPrompts loads the MCP prompts asynchronously.
-func (m *UI) loadMCPrompts() tea.Msg {
-	prompts, err := m.com.Workspace.ListMCPPrompts(context.Background())
-	if err != nil {
-		slog.Error("Failed to load MCP prompts", "error", err)
-	}
-	if prompts == nil {
-		// flag them as loaded even if there is none or an error
-		prompts = []commands.MCPPrompt{}
-	}
-	return mcpPromptsLoadedMsg{Prompts: prompts}
-}
-
 // Update handles updates to the UI model.
 func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
@@ -1007,25 +957,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			commands.SetCustomCommands(m.customCommands)
 		}
 
-	case mcpStateChangedMsg:
-		if dia := m.dialog.Dialog(dialog.MCPTogglesID); dia != nil {
-			if toggles, ok := dia.(*dialog.MCPToggles); ok {
-				for name, info := range msg.states {
-					toggles.SetItemStatus(name, mcpStatusText(info))
-				}
-			}
-		}
-		if channels, ok := m.dialog.Dialog(dialog.ChannelsID).(*dialog.Channels); ok {
-			channels.SetStates(msg.states)
-		}
-		cmds = append(cmds, m.applyMCPStates(msg)...)
-	case mcpStartingRetryMsg:
-		// A server was still connecting when the last fetch landed; re-probe
-		// so "starting..." converges without depending on state_changed
-		// events (which can be missed in client/server mode).
-		if cmd := m.requestMCPRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 	case skillsOverridesLoadedMsg:
 		m.skillsDisabledOverrides = msg.disabled
 		m.skillsEnabledOverrides = msg.enabled
@@ -1034,16 +965,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				toggles.SetItems(m.skillsTogglesList())
 			}
 		}
-	case mcpPromptsLoadedMsg:
-		m.mcpPrompts = msg.Prompts
-		dia := m.dialog.Dialog(dialog.CommandsID)
-		if dia == nil {
-			break
-		}
-
-		commands, ok := dia.(*dialog.Commands)
-		if ok {
-			commands.SetMCPPrompts(m.mcpPrompts)
+	case mcpConfigItemsMsg:
+		if dia := m.dialog.Dialog(dialog.MCPConfigID); dia != nil {
+			if editor, ok := dia.(*dialog.MCPConfig); ok {
+				editor.SetItems(msg.items)
+				editor.SetSupport(m.mcpConfigSupport())
+			}
 		}
 
 	case promptHistoryLoadedMsg:
@@ -1147,19 +1074,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.chat.ScrollToBottom()
 				}
 			}
-		}
-	case pubsub.Event[mcp.Event]:
-		switch msg.Payload.Type {
-		case mcp.EventStateChanged:
-			return m, tea.Batch(m.handleStateChanged()...)
-		case mcp.EventPromptsListChanged:
-			return m, handleMCPPromptsEvent(m.com.Workspace, msg.Payload.Name)
-		case mcp.EventToolsListChanged:
-			return m, handleMCPToolsEvent(m.com.Workspace, msg.Payload.Name)
-		case mcp.EventResourcesListChanged:
-			return m, handleMCPResourcesEvent(m.com.Workspace, msg.Payload.Name)
-		case mcp.EventChannelMessage:
-			return m, m.handleChannelMessage(msg.Payload)
 		}
 	case pubsub.Event[permission.PermissionRequest]:
 		// The server re-sends a pending request whenever a client reports
@@ -1624,27 +1538,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status.ClearInfoMsg(msg.Seq)
 	case completions.CompletionItemsLoadedMsg:
 		if m.completionsOpen {
-			m.completions.SetItems(msg.Files, msg.Resources)
+			m.completions.SetItems(msg.Files)
 		}
 	case uv.KittyGraphicsEvent:
 		if !bytes.HasPrefix(msg.Payload, []byte("OK")) {
 			slog.Warn("Unexpected Kitty graphics response",
 				"response", string(msg.Payload),
 				"options", msg.Options)
-		}
-	case dialog.ActionMCPAuthStarted:
-		cmds = append(cmds, m.authenticateMCP(msg.Ctx, msg.Name))
-	case dialog.ActionMCPAuthComplete, dialog.ActionMCPAuthErrored:
-		// The OAuth flow finished server-side: refresh the memoized states
-		// so the sidebar reflects the outcome even when the state_changed
-		// event was missed.
-		if cmd := m.requestMCPRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if m.dialog.HasDialogs() {
-			if cmd := m.handleDialogMsg(msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
 		}
 	default:
 		if m.dialog.HasDialogs() {
@@ -2555,14 +2455,12 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionQuit:
 		m.quitting = true
 		cmds = append(cmds, tea.Quit)
-	case dialog.ActionEnableDockerMCP:
-		m.dialog.CloseDialog(dialog.CommandsID)
-		cmds = append(cmds, m.enableDockerMCP)
-	case dialog.ActionDisableDockerMCP:
-		m.dialog.CloseDialog(dialog.CommandsID)
-		cmds = append(cmds, m.disableDockerMCP)
-	case dialog.ActionToggleMCP:
-		cmds = append(cmds, m.applyMCPToggle(msg))
+	case dialog.ActionMCPConfigToggle:
+		cmds = append(cmds, m.applyMCPConfigToggle(msg))
+	case dialog.ActionMCPConfigDelete:
+		cmds = append(cmds, m.applyMCPConfigDelete(msg))
+	case dialog.ActionMCPConfigSave:
+		cmds = append(cmds, m.applyMCPConfigSave(msg))
 	case dialog.ActionToggleSkill:
 		// Sequence apply then refresh: the refresh must read the
 		// overrides after the toggle commits, or the dialog shows stale
@@ -2643,21 +2541,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionAttachSkill:
 		m.dialog.CloseFrontDialog()
 		cmds = append(cmds, m.attachSkill(msg.ID, msg.Name))
-	case dialog.ActionRunMCPPrompt:
-		if len(msg.Arguments) > 0 && msg.Args == nil {
-			m.dialog.CloseFrontDialog()
-			title := cmp.Or(msg.Title, "MCP Prompt Arguments")
-			argsDialog := dialog.NewArguments(
-				m.com,
-				title,
-				msg.Description,
-				msg.Arguments,
-				msg, // Pass the action as the result
-			)
-			m.dialog.OpenDialog(argsDialog)
-			break
-		}
-		cmds = append(cmds, m.runMCPPrompt(msg.ClientID, msg.PromptID, msg.Args))
 	default:
 		cmds = append(cmds, util.CmdHandler(msg))
 	}
@@ -2918,11 +2801,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					switch msg := msg.(type) {
 					case completions.SelectionMsg[completions.FileCompletionValue]:
 						cmds = append(cmds, m.insertFileCompletion(msg.Value.Path))
-						if !msg.KeepOpen {
-							m.closeCompletions()
-						}
-					case completions.SelectionMsg[completions.ResourceCompletionValue]:
-						cmds = append(cmds, m.insertMCPResourceCompletion(msg.Value))
 						if !msg.KeepOpen {
 							m.closeCompletions()
 						}
@@ -4741,67 +4619,6 @@ func (m *UI) insertFileCompletion(path string) tea.Cmd {
 	return tea.Batch(heightCmd, fileCmd)
 }
 
-// insertMCPResourceCompletion inserts the selected resource into the textarea,
-// replacing the @query, and adds the resource as an attachment.
-func (m *UI) insertMCPResourceCompletion(item completions.ResourceCompletionValue) tea.Cmd {
-	displayText := cmp.Or(item.Title, item.URI)
-
-	prevHeight := m.textarea.Height()
-	if !m.insertCompletionText(displayText) {
-		return nil
-	}
-	heightCmd := m.handleTextareaHeightChange(prevHeight)
-
-	resourceCmd := func() tea.Msg {
-		contents, err := m.com.Workspace.ReadMCPResource(
-			context.Background(),
-			item.MCPName,
-			item.URI,
-		)
-		if err != nil {
-			slog.Warn("Failed to read MCP resource", "uri", item.URI, "error", err)
-			return nil
-		}
-		if len(contents) == 0 {
-			return nil
-		}
-
-		content := contents[0]
-		var data []byte
-		if content.Text != "" {
-			data = []byte(content.Text)
-		} else if len(content.Blob) > 0 {
-			data = content.Blob
-		}
-		if len(data) == 0 {
-			return nil
-		}
-
-		mimeType := item.MIMEType
-		if mimeType == "" && content.MIMEType != "" {
-			mimeType = content.MIMEType
-		}
-		if mimeType == "" {
-			mimeType = "text/plain"
-		}
-
-		if !m.currentModelSupportsImages() && strings.HasPrefix(mimeType, "image/") {
-			return util.NewWarnMsg("The current model does not support image attachments")
-		}
-		if !m.currentModelSupportsAudio() && strings.HasPrefix(mimeType, "audio/") {
-			return util.NewWarnMsg("The current model does not support audio attachments")
-		}
-
-		return message.Attachment{
-			FilePath: item.URI,
-			FileName: displayText,
-			MimeType: mimeType,
-			Content:  data,
-		}
-	}
-	return tea.Batch(heightCmd, resourceCmd)
-}
-
 // completionsPosition returns the X and Y position for the completions popup.
 func (m *UI) completionsPosition() image.Point {
 	cur := m.textarea.Cursor()
@@ -5121,53 +4938,6 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	return tea.Batch(cmds...)
 }
 
-// handleChannelMessage injects a channel event pushed by an MCP server into a
-// session so the agent reacts to it on its next turn. The rendered <channel>
-// element is already validated and escaped by the mcp package. If no session is
-// active yet, one is created so a pushed event is never silently dropped; if the
-// agent is busy, AgentRun enqueues the message and it is picked up on the next
-// step.
-//
-// Injection is skipped entirely when the workspace routes channel events
-// itself (client/server mode): the server injects each event exactly once,
-// and injecting here as well would duplicate the turn once per attached
-// client. The injected turn still reaches this client through the normal
-// session/message event stream.
-func (m *UI) handleChannelMessage(ev mcp.Event) tea.Cmd {
-	if m.com.Workspace.RoutesChannelEvents() {
-		return nil
-	}
-	if ev.ChannelMessage == "" || !m.com.Workspace.AgentIsReady() {
-		return nil
-	}
-	loadCmd, err := m.ensureSession()
-	if err != nil {
-		slog.Debug("Failed to create session for channel message", "error", err)
-		return nil
-	}
-	if !m.hasSession() {
-		slog.Debug("Channel message dropped: no active session after ensureSession", "channel", ev.Name)
-		return loadCmd
-	}
-	// The coordinator sets the channel binding during the turn
-	// (syncSessionChannel), so there is no need to write it here —
-	// doing so would race with the coordinator's own write and
-	// publish a duplicate session update.
-	sessionID := m.session.ID
-	channel := ev.Name
-	content := ev.ChannelMessage
-	runCmd := func() tea.Msg {
-		if err := m.com.Workspace.AgentRunChannel(context.Background(), channel, sessionID, content); err != nil {
-			slog.Debug("Failed to inject channel message", "error", err, "session", sessionID)
-		}
-		return nil
-	}
-	if loadCmd != nil {
-		return tea.Batch(loadCmd, runCmd)
-	}
-	return runCmd
-}
-
 // runShellCommand executes a shell command locally, without triggering the
 // LLM. The result is displayed as a tool-style item in the chat, and for the
 // ACP workspace it never reaches the agent.
@@ -5346,8 +5116,8 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openNotificationsDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-	case dialog.MCPTogglesID:
-		if cmd := m.openMCPTogglesDialog(); cmd != nil {
+	case dialog.MCPConfigID:
+		if cmd := m.openMCPConfigDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.SkillsTogglesID:
@@ -5364,8 +5134,6 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		m.openThemeNewDialog()
 	case dialog.ThemeEditorID:
 		m.openThemeEditorDialog("")
-	case dialog.ChannelsID:
-		m.openChannelsDialog()
 	case dialog.QuitID:
 		if cmd := m.openQuitDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -5452,7 +5220,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
 	hasQueue := m.promptQueue.Shown() > 0
 
-	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands, m.mcpPrompts)
+	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands)
 	if err != nil {
 		return util.ReportError(err)
 	}
@@ -5472,16 +5240,6 @@ func (m *UI) openNotificationsDialog() tea.Cmd {
 	notificationsDialog := dialog.NewNotifications(m.com)
 	m.dialog.OpenDialog(notificationsDialog)
 	return nil
-}
-
-// openChannelsDialog opens the channels management dialog.
-func (m *UI) openChannelsDialog() {
-	if m.dialog.ContainsDialog(dialog.ChannelsID) {
-		m.dialog.BringToFront(dialog.ChannelsID)
-		return
-	}
-	channelsDialog := dialog.NewChannels(m.com, m.mcpStates)
-	m.dialog.OpenDialog(channelsDialog)
 }
 
 // openSessionsDialog opens the sessions dialog. If the dialog is already open,
@@ -6112,17 +5870,18 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	// Subagents take the leading column when any exist, since a running
 	// subagent is the one thing here that changes while you watch.
 	subAgents := m.subAgentStatuses()
-	columns := 3
+	// Files and skills are the only local panels left: MCP servers belong
+	// to the agent, so there is no client-side state to show.
+	columns := 2
 	if len(subAgents) > 0 {
 		columns++
 	}
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
 	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
 
-	mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
 	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", mcpSection, " ", skillsSection)
+	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", skillsSection)
 	if len(subAgents) > 0 {
 		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
 	}
@@ -6141,69 +5900,6 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	).Draw(scr, area)
 }
 
-func (m *UI) runMCPPrompt(clientID, promptID string, arguments map[string]string) tea.Cmd {
-	load := func() tea.Msg {
-		prompt, err := m.com.Workspace.GetMCPPrompt(clientID, promptID, arguments)
-		if err != nil {
-			// TODO: make this better
-			return util.ReportError(err)()
-		}
-
-		if prompt == "" {
-			return nil
-		}
-		return sendMessageMsg{
-			Content: prompt,
-		}
-	}
-
-	var cmds []tea.Cmd
-	if cmd := m.dialog.StartLoading(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	cmds = append(cmds, load, func() tea.Msg {
-		return closeDialogMsg{}
-	})
-
-	return tea.Sequence(cmds...)
-}
-
-// handleStateChanged reacts to an MCP state change: the memoized sidebar
-// states refresh off-thread (an authoritative re-fetch rather than the event
-// payload, so a missed field cannot drift), the coordinator rebuilds to pick
-// up newly registered tools, and the MCP prompts reload.
-func (m *UI) handleStateChanged() []tea.Cmd {
-	return []tea.Cmd{
-		m.requestMCPRefresh(),
-		m.updateAgentModelCmd(func() tea.Msg {
-			m.com.Workspace.UpdateAgentModel(context.Background())
-			return nil
-		}),
-		m.loadMCPrompts,
-	}
-}
-
-func handleMCPPromptsEvent(ws workspace.Workspace, name string) tea.Cmd {
-	return func() tea.Msg {
-		ws.MCPRefreshPrompts(context.Background(), name)
-		return nil
-	}
-}
-
-func handleMCPToolsEvent(ws workspace.Workspace, name string) tea.Cmd {
-	return func() tea.Msg {
-		ws.RefreshMCPTools(context.Background(), name)
-		return nil
-	}
-}
-
-func handleMCPResourcesEvent(ws workspace.Workspace, name string) tea.Cmd {
-	return func() tea.Msg {
-		ws.MCPRefreshResources(context.Background(), name)
-		return nil
-	}
-}
-
 func (m *UI) copyChatHighlight() tea.Cmd {
 	text := m.chat.HighlightContent()
 	return common.CopyToClipboardWithCallback(
@@ -6214,23 +5910,6 @@ func (m *UI) copyChatHighlight() tea.Cmd {
 			return nil
 		},
 	)
-}
-
-func (m *UI) enableDockerMCP() tea.Msg {
-	ctx := context.Background()
-	if err := m.com.Workspace.EnableDockerMCP(ctx); err != nil {
-		return util.ReportError(err)()
-	}
-
-	return util.NewInfoMsg("Docker MCP enabled and started successfully")
-}
-
-func (m *UI) disableDockerMCP() tea.Msg {
-	if err := m.com.Workspace.DisableDockerMCP(); err != nil {
-		return util.ReportError(err)()
-	}
-
-	return util.NewInfoMsg("Docker MCP disabled successfully")
 }
 
 // renderLogo renders the Crush logo with the given styles and dimensions.

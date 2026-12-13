@@ -23,7 +23,8 @@ func (m *UI) selectedLargeModel() *workspace.AgentModel {
 }
 
 // landingView renders the landing page view showing the current working
-// directory, model information, and MCP/skills status in a two-column layout.
+// directory, model information, and files/skills status in a two-column
+// layout.
 func (m *UI) landingView() string {
 	t := m.com.Styles
 	width := m.layout.main.Dx()
@@ -52,23 +53,15 @@ func (m *UI) landingView() string {
 		layout.Fill(1),
 	).Split(m.layout.main).Assign(new(image.Rectangle), &remainingHeightArea)
 
-	// Channels are experimental and opt-in, so their column only appears
-	// once a server is opted in; otherwise the other columns keep their
-	// full width.
-	channels := m.channelStatusItems()
-	columns := 2
-	if len(channels) > 0 {
-		columns = 3
-	}
+	// Only the local runtime renders this page; MCP servers and channels
+	// belong to the agent in ACP mode and have no client-side status.
+	const columns = 2
 	resourceSectionWidth := min(30, (width-(columns-1))/columns)
 	sectionHeight := max(1, remainingHeightArea.Dy())
 
-	mcpSection := m.mcpInfo(resourceSectionWidth, sectionHeight, false)
+	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), resourceSectionWidth, sectionHeight, false)
 	skillsSection := m.skillsInfo(resourceSectionWidth, sectionHeight, false)
-	sections := []string{mcpSection, " ", skillsSection}
-	if len(channels) > 0 {
-		sections = append(sections, " ", m.channelsInfo(channels, resourceSectionWidth, sectionHeight, false))
-	}
+	sections := []string{filesSection, " ", skillsSection}
 
 	content := lipgloss.JoinHorizontal(lipgloss.Left, sections...)
 

@@ -65,7 +65,10 @@ type session struct {
 	cwd          string
 	title        string
 	systemPrompt string
-	updatedAt    time.Time
+	// mcpCount is how many servers session/new handed the agent. The
+	// prompt echo exposes it so a test can assert the client payload.
+	mcpCount  int
+	updatedAt time.Time
 	// transcript is what session/load replays.
 	transcript []entry
 }
@@ -116,6 +119,7 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 		cwd:          params.Cwd,
 		title:        title,
 		systemPrompt: systemPromptText(params.SystemPrompt),
+		mcpCount:     len(params.McpServers),
 		updatedAt:    time.Now(),
 	}
 	a.mu.Unlock()
@@ -156,6 +160,9 @@ func (a *agent) LoadSession(ctx context.Context, params acp.LoadSessionRequest) 
 	var transcript []entry
 	if s != nil {
 		transcript = append(transcript, s.transcript...)
+		// Per spec the list is the complete resulting set, so a load
+		// re-applies it rather than merging.
+		s.mcpCount = len(params.McpServers)
 	}
 	a.mu.Unlock()
 
@@ -270,8 +277,10 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	sess := a.sessions[string(sid)]
 	model, mode := modelName, "code"
 	systemPrompt := ""
+	mcpCount := 0
 	if sess != nil {
 		model, mode, systemPrompt = sess.model, sess.mode, sess.systemPrompt
+		mcpCount = sess.mcpCount
 	}
 	a.mu.Unlock()
 
@@ -297,6 +306,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	// Echo the system prompt so a test can assert that session/new carried
 	// it. A gateway failure still gets the probe, so the assertion does not
 	// depend on the model being reachable.
+	answer = "[mcp=" + fmt.Sprintf("%d", mcpCount) + "] " + answer
 	answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
 
 	// Keep the transcript that session/load replays.
