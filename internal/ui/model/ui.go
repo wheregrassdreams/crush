@@ -34,12 +34,10 @@ import (
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/pinentry"
 	"github.com/charmbracelet/crush/internal/prompthistory"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/sshaskpass"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -1027,12 +1025,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pubsub.Event[permission.PermissionNotification]:
 		m.handlePermissionNotification(msg.Payload)
-	case pubsub.Event[pinentry.Event]:
-		cmds = append(cmds, m.handlePinentryEvent(msg.Payload))
-	case pubsub.Event[pinentry.PromptRequest]:
-		cmds = append(cmds, m.openPinentryDialog(msg.Payload))
-	case pubsub.Event[pinentry.Notification]:
-		m.handlePinentryNotification(msg.Payload)
 	case pubsub.Event[question.Request]:
 		// CRUSH_QUESTIONS_PIPED=1: another client (an editor Crush runs in)
 		// shows the questions and answers them, so this UI doesn't ask twice.
@@ -1053,10 +1045,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pubsub.Event[question.Notification]:
 		m.handleQuestionNotification(msg.Payload)
-	case pubsub.Event[sshaskpass.PromptRequest]:
-		cmds = append(cmds, m.handleSSHPrompt(msg.Payload)...)
-	case pubsub.Event[sshaskpass.Notification]:
-		m.handleSSHNotification(msg.Payload)
 	case cancelTimerExpiredMsg:
 		m.isCanceling = false
 	case tea.TerminalVersionMsg:
@@ -2212,19 +2200,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		case dialog.PermissionDeny:
 			m.com.Workspace.PermissionDeny(msg.Permission)
 		}
-
-	case dialog.ActionPinentrySubmit:
-		m.dialog.CloseDialog(dialog.PinentryID)
-		m.com.Workspace.PinentryRespond(msg.RequestID, msg.Secret)
-	case dialog.ActionPinentryCancel:
-		m.dialog.CloseDialog(dialog.PinentryID)
-		m.com.Workspace.PinentryCancel(msg.RequestID)
-	case dialog.ActionSSHSubmit:
-		m.dialog.CloseDialog(dialog.SSHID)
-		m.com.Workspace.SSHRespond(msg.RequestID, msg.Secret)
-	case dialog.ActionSSHCancel:
-		m.dialog.CloseDialog(dialog.SSHID)
-		m.com.Workspace.SSHCancel(msg.RequestID)
 
 	case dialog.ActionFilePickerSelected:
 		cmds = append(cmds, tea.Sequence(

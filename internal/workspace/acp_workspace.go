@@ -882,18 +882,6 @@ func (w *ACPWorkspace) QuestionAnswer(string, []question.Answer) bool { return f
 // QuestionCancel always reports that no batch was pending.
 func (w *ACPWorkspace) QuestionCancel(string) bool { return false }
 
-// PinentryRespond always reports that no prompt was pending.
-func (w *ACPWorkspace) PinentryRespond(string, string) bool { return false }
-
-// PinentryCancel always reports that no prompt was pending.
-func (w *ACPWorkspace) PinentryCancel(string) bool { return false }
-
-// SSHRespond always reports that no prompt was pending.
-func (w *ACPWorkspace) SSHRespond(string, string) bool { return false }
-
-// SSHCancel always reports that no prompt was pending.
-func (w *ACPWorkspace) SSHCancel(string) bool { return false }
-
 // --- File tracker ---
 
 // FileTrackerRecordRead remembers that a file was read.
