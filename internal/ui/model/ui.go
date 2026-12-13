@@ -3005,6 +3005,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		m.chat.Draw(scr, layout.main)
+		m.drawHoverTooltip(scr, layout.main)
 		if layout.pills.Dy() > 0 && m.pillsView != "" {
 			uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
 		}
@@ -3181,6 +3182,46 @@ func (m *UI) clearChatHover() {
 	if m.chat != nil && m.chat.ClearHover() {
 		m.invalidateFrames()
 	}
+}
+
+// drawHoverTooltip paints the hover tooltip over the chat area, near the
+// pointer and clamped inside the viewport. It draws above the transcript
+// but below dialogs, which are painted later.
+func (m *UI) drawHoverTooltip(scr uv.Screen, area image.Rectangle) {
+	if !m.mouseHover || m.chat == nil || m.dialog.HasDialogs() {
+		return
+	}
+	pt, ok := m.chat.HoverPoint()
+	if !ok {
+		return
+	}
+	tip, ok := m.chat.HoverTooltip(area.Dx())
+	if !ok {
+		return
+	}
+	w, h := lipgloss.Width(tip), lipgloss.Height(tip)
+	if w > area.Dx() || h > area.Dy() {
+		return
+	}
+	origin := tooltipOrigin(image.Pt(area.Min.X+pt.X, area.Min.Y+pt.Y), w, h, area)
+	uv.NewStyledString(tip).Draw(scr, image.Rect(origin.X, origin.Y, origin.X+w, origin.Y+h))
+}
+
+// tooltipOrigin picks the top-left cell for a tooltip of size (w, h) placed
+// just below-right of the cursor, clamped so it stays inside area. When the
+// tooltip is larger than the area it is pinned to the top-left corner (the
+// caller is expected to size it to fit).
+func tooltipOrigin(cursor image.Point, w, h int, area image.Rectangle) image.Point {
+	x, y := cursor.X+1, cursor.Y+1
+	if x+w > area.Max.X {
+		x = area.Max.X - w
+	}
+	if y+h > area.Max.Y {
+		y = area.Max.Y - h
+	}
+	x = max(x, area.Min.X)
+	y = max(y, area.Min.Y)
+	return image.Pt(x, y)
 }
 
 // View renders the UI model's view.

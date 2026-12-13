@@ -488,6 +488,12 @@ type Styles struct {
 
 		// Hover affordances.
 		HoverHint lipgloss.Style // "click to expand" suffix on a hovered card
+		// Tooltip is the box drawn near the pointer over a tool card. Its
+		// background is opaque so it hides the transcript underneath.
+		Tooltip      lipgloss.Style
+		TooltipName  lipgloss.Style // Tool name line
+		TooltipParam lipgloss.Style // Primary path/command line
+		TooltipMeta  lipgloss.Style // Elapsed time / status line
 	}
 
 	// Dialog styles

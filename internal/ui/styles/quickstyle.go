@@ -917,9 +917,26 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Tool.ResultItemName = lipgloss.NewStyle().Foreground(o.fgBase)
 	s.Tool.ResultItemDesc = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
 
-	// Hover affordances. The hint shares the footer line, so it needs only
-	// a subtle foreground.
+	// Hover affordances. The tooltip paints an opaque background so the
+	// transcript underneath does not show through; every inner style sets
+	// the same background because an inner reset would otherwise punch a
+	// hole in the box.
 	s.Tool.HoverHint = lipgloss.NewStyle().Foreground(o.fgMoreSubtle).Italic(true)
+	s.Tool.Tooltip = lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(o.fgMoreSubtle).
+		Background(o.bgLessVisible).
+		Padding(0, 1)
+	s.Tool.TooltipName = lipgloss.NewStyle().
+		Foreground(o.info).
+		Background(o.bgLessVisible).
+		Bold(true)
+	s.Tool.TooltipParam = lipgloss.NewStyle().
+		Foreground(o.fgBase).
+		Background(o.bgLessVisible)
+	s.Tool.TooltipMeta = lipgloss.NewStyle().
+		Foreground(o.fgMoreSubtle).
+		Background(o.bgLessVisible)
 
 	// Buttons
 	s.Button.Focused = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.button)

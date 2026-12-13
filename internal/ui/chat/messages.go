@@ -52,13 +52,23 @@ type KeyEventHandler interface {
 	HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd)
 }
 
+// HoverInfo is the plain-text content of a hover tooltip.
+type HoverInfo struct {
+	Title  string // Tool name, always set.
+	Detail string // Primary path, command, or pattern, when there is one.
+	Meta   string // Elapsed time and status, when known.
+}
+
 // Hoverable is an interface for items that react to the mouse pointer
 // resting over them. It is opt-in: items that do not implement it never
-// become hover targets.
+// become hover targets and draw no tooltip.
 type Hoverable interface {
 	// SetHovered sets the hovered state and reports whether the item's
 	// rendered output changed.
 	SetHovered(hovered bool) bool
+	// HoverInfo returns a short summary shown near the pointer while the
+	// item is hovered.
+	HoverInfo() HoverInfo
 }
 
 // MessageItem represents a [message.Message] item that can be displayed in the

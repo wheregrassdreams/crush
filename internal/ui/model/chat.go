@@ -544,6 +544,12 @@ type RenderState struct {
 	ScrollbarVisible bool
 	// ItemsVersion changes when any message mutates its rendered output.
 	ItemsVersion uint64
+	// HoverTool is the ID of the hovered tool card, empty when none. HoverX
+	// and HoverY locate the pointer within the viewport so a cached frame
+	// is never reused for a tooltip at a different cell.
+	HoverTool string
+	HoverX    int
+	HoverY    int
 }
 
 // RenderState returns the current render-affecting chat state. It renders
@@ -558,6 +564,9 @@ func (m *Chat) RenderState() RenderState {
 		Focused:          m.Focused(),
 		ScrollbarVisible: m.scrollbarVisible,
 		ItemsVersion:     m.list.ItemsVersion(),
+		HoverTool:        m.HoverTargetID(),
+		HoverX:           m.hoverX,
+		HoverY:           m.hoverY,
 	}
 }
 
@@ -1186,6 +1195,57 @@ func (m *Chat) HoverTargetID() string {
 		return ""
 	}
 	return m.hoverID
+}
+
+// HoverPoint returns the pointer cell within the chat viewport while an item
+// is hovered. The tooltip is placed relative to it.
+func (m *Chat) HoverPoint() (image.Point, bool) {
+	if m.hoverItem < 0 {
+		return image.Point{}, false
+	}
+	return image.Pt(m.hoverX, m.hoverY), true
+}
+
+// HoverTooltip builds the styled tooltip box for the hovered tool card. The
+// content is clamped to maxWidth columns (including the frame) so it always
+// fits the area the caller reserves for it. It reports false when no tool
+// card is hovered.
+func (m *Chat) HoverTooltip(maxWidth int) (string, bool) {
+	if maxWidth <= 0 || m.HoverTargetID() == "" {
+		return "", false
+	}
+	item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable)
+	if !ok {
+		return "", false
+	}
+	info := item.HoverInfo()
+	if info.Title == "" {
+		return "", false
+	}
+
+	sty := m.com.Styles
+	frameWidth := sty.Tool.Tooltip.GetHorizontalFrameSize()
+	contentWidth := min(maxWidth-frameWidth, 64)
+	if contentWidth < 8 {
+		// Too narrow for a bordered tooltip; hide it rather than overflow.
+		return "", false
+	}
+
+	truncate := func(s string) string {
+		return ansi.Truncate(s, contentWidth, "…")
+	}
+	lines := []string{sty.Tool.TooltipName.Render(truncate(info.Title))}
+	if info.Detail != "" {
+		lines = append(lines, sty.Tool.TooltipParam.Render(truncate(info.Detail)))
+	}
+	if info.Meta != "" {
+		lines = append(lines, sty.Tool.TooltipMeta.Render(truncate(info.Meta)))
+	}
+	box := sty.Tool.Tooltip.Render(strings.Join(lines, "\n"))
+	if lipgloss.Width(box) > maxWidth {
+		return "", false
+	}
+	return box, true
 }
 
 // HasHighlight returns whether there is currently highlighted content.

@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/chat"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,10 +81,13 @@ func TestChatSetHoverHitTest(t *testing.T) {
 	require.True(t, u.chat.SetHover(2, 0))
 	require.True(t, u.chat.SetHover(2, u.chat.Height()), "moving past the viewport clears the target")
 	require.Empty(t, u.chat.HoverTargetID())
+	_, ok := u.chat.HoverTooltip(80)
+	require.False(t, ok)
 }
 
 // TestChatHoverSameItemNoRepaint asserts that moving within the same card
-// reports no target change. The UI still reuses the frame for the same cell.
+// reports no target change. The UI still reuses the frame for the same cell
+// and only re-renders when the cell (tooltip placement) moves.
 func TestChatHoverSameItemNoRepaint(t *testing.T) {
 	t.Parallel()
 
@@ -96,9 +100,10 @@ func TestChatHoverSameItemNoRepaint(t *testing.T) {
 	require.False(t, u.chat.SetHover(2, 0), "same cell must not report a change")
 	require.False(t, u.chat.SetHover(3, 0), "another cell in the same card is still the same target")
 
+	pt, ok := u.chat.HoverPoint()
+	require.True(t, ok)
+	require.Equal(t, image.Pt(3, 0), pt, "hover point tracks the pointer for tooltip placement")
 	require.Equal(t, "tool-1", u.chat.HoverTargetID())
-	require.Equal(t, image.Pt(3, 0), image.Pt(u.chat.hoverX, u.chat.hoverY),
-		"hover point tracks the pointer")
 }
 
 // TestToolCardHoverRendersAccentAndHint checks the hovered card is accented,
@@ -130,31 +135,59 @@ func TestToolCardHoverRendersAccentAndHint(t *testing.T) {
 		"hover must keep the header width")
 }
 
-// TestHoverClearsOnLeave covers pointer motion leaving the chat viewport.
-func TestHoverClearsOnLeave(t *testing.T) {
+// TestToolCardHoverInfo checks the tooltip summary reuses the call's name,
+// primary parameter, and elapsed time.
+func TestToolCardHoverInfo(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	item := newHoverTestTool(t, u, "tool-1", "internal/ui/model/ui.go")
+	hoverable := item.(chat.Hoverable)
+
+	info := hoverable.HoverInfo()
+	require.Equal(t, "View", info.Title)
+	require.Contains(t, info.Detail, "ui.go")
+	require.Contains(t, info.Meta, "done")
+	require.Contains(t, info.Meta, "s · done", "meta must show the elapsed time and status")
+}
+
+// TestHoverTooltipHidesOnLeaveOrKeypress covers the two dismissal paths the
+// tooltip promises: the pointer leaving the viewport and any keypress.
+func TestHoverTooltipHidesOnLeaveOrKeypress(t *testing.T) {
 	t.Parallel()
 
 	u := newFrameTestUI(t)
 	u.mouseHover = true
-	tool := newHoverTestTool(t, u, "tool-1", "a.go")
-	u.chat.SetMessages(tool)
+	u.chat.SetMessages(newHoverTestTool(t, u, "tool-1", "a.go"))
 	u.chat.ScrollToBottom()
 	u.updateLayoutAndSize()
 
 	inside := tea.MouseMotionMsg{X: u.layout.main.Min.X + 2, Y: u.layout.main.Min.Y}
 	u.Update(inside)
-	require.Equal(t, "tool-1", u.chat.HoverTargetID())
-	require.Contains(t, tool.Render(u.chat.list.Width()), "click to expand")
+	tip, ok := u.chat.HoverTooltip(u.layout.main.Dx())
+	require.True(t, ok, "hovering a tool card must show a tooltip")
+	require.Contains(t, ansi.Strip(tip), "View")
 
 	// Moving into the editor below the chat leaves the chat viewport.
 	outside := tea.MouseMotionMsg{X: u.layout.main.Min.X + 2, Y: u.layout.editor.Min.Y}
 	u.Update(outside)
-	require.Empty(t, u.chat.HoverTargetID(), "leaving the chat clears the hover")
-	require.NotContains(t, tool.Render(u.chat.list.Width()), "click to expand")
+	_, ok = u.chat.HoverTooltip(u.layout.main.Dx())
+	require.False(t, ok, "leaving the chat must hide the tooltip")
+	_, hovered := u.chat.HoverPoint()
+	require.False(t, hovered)
+
+	// Re-enter and dismiss with a keypress.
+	u.Update(inside)
+	_, ok = u.chat.HoverTooltip(u.layout.main.Dx())
+	require.True(t, ok)
+	u.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	_, ok = u.chat.HoverTooltip(u.layout.main.Dx())
+	require.False(t, ok, "any keypress must hide the tooltip")
 }
 
-// TestHoverMotionFrameReuse checks that motion within the same hover cell
-// reuses the memoized frame instead of repainting.
+// TestHoverMotionFrameReuse checks the two halves of the repaint contract:
+// an unchanged hover cell reuses the memoized frame, while a new cell
+// repaints so the tooltip follows the pointer.
 func TestHoverMotionFrameReuse(t *testing.T) {
 	t.Parallel()
 
@@ -176,4 +209,52 @@ func TestHoverMotionFrameReuse(t *testing.T) {
 	u.Update(tea.MouseMotionMsg{X: x, Y: y})
 	u.View()
 	require.Equal(t, hits+1, u.frames.hits, "unchanged hover must reuse the frame")
+
+	// New cell in the same card: no target change, but the tooltip moves,
+	// so the frame key changes and the frame is rendered again.
+	misses := u.frames.misses
+	u.lastHover = time.Time{}
+	u.Update(tea.MouseMotionMsg{X: x + 1, Y: y})
+	u.View()
+	require.Equal(t, hits+1, u.frames.hits, "a moved tooltip must not reuse the old frame")
+	require.Equal(t, misses+1, u.frames.misses)
+}
+
+// TestTooltipOriginClampedToEdges checks placement near the right and bottom
+// edges, and that a tooltip is never placed outside the viewport.
+func TestTooltipOriginClampedToEdges(t *testing.T) {
+	t.Parallel()
+
+	area := image.Rect(5, 3, 45, 23) // 40x20 viewport
+	const w, h = 20, 5
+
+	tests := []struct {
+		name   string
+		cursor image.Point
+		want   image.Point
+	}{
+		{name: "below right of cursor", cursor: image.Pt(10, 6), want: image.Pt(11, 7)},
+		{name: "clamped at right edge", cursor: image.Pt(44, 6), want: image.Pt(25, 7)},
+		{name: "clamped at bottom edge", cursor: image.Pt(10, 22), want: image.Pt(11, 18)},
+		{name: "clamped at both edges", cursor: image.Pt(44, 22), want: image.Pt(25, 18)},
+		{name: "before top left corner", cursor: image.Pt(-10, -10), want: image.Pt(5, 3)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := tooltipOrigin(tt.cursor, w, h, area)
+			require.Equal(t, tt.want, got)
+
+			// A box that fits must stay inside the frame.
+			require.GreaterOrEqual(t, got.X, area.Min.X)
+			require.GreaterOrEqual(t, got.Y, area.Min.Y)
+			require.LessOrEqual(t, got.X+w, area.Max.X)
+			require.LessOrEqual(t, got.Y+h, area.Max.Y)
+		})
+	}
+
+	// A box larger than the viewport cannot fit; it is pinned to the
+	// top-left corner instead of running off the frame.
+	require.Equal(t, image.Pt(5, 3), tooltipOrigin(image.Pt(30, 15), 100, 30, area))
 }

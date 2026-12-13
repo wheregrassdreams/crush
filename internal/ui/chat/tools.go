@@ -181,6 +181,17 @@ type baseToolMessageItem struct {
 	// hovered marks the card under the pointer. It changes only the
 	// prefixed render, never the layout.
 	hovered bool
+	// hoverSummary caches the name and primary parameter shown in the
+	// tooltip. It is computed once per tool call and invalidated when the
+	// call changes.
+	hoverSummary *toolHoverSummary
+}
+
+// toolHoverSummary is the cached, layout-independent description of a tool
+// call used by the hover tooltip.
+type toolHoverSummary struct {
+	name  string
+	param string
 }
 
 // LiveOutputItem is implemented by tool items that can show output while
@@ -452,6 +463,7 @@ func (t *baseToolMessageItem) ToolCall() message.ToolCall {
 // SetToolCall sets the tool call associated with this message item.
 func (t *baseToolMessageItem) SetToolCall(tc message.ToolCall) {
 	t.toolCall = tc
+	t.hoverSummary = nil
 	t.clearCache()
 	t.Bump()
 }
@@ -588,6 +600,85 @@ func (t *baseToolMessageItem) SetHovered(hovered bool) bool {
 	t.clearCache()
 	t.Bump()
 	return true
+}
+
+// HoverInfo implements [Hoverable]. It reuses the summary computed on the
+// first hover instead of re-parsing the call's parameters on every pointer
+// motion.
+func (t *baseToolMessageItem) HoverInfo() HoverInfo {
+	summary := t.hover()
+	return HoverInfo{
+		Title:  summary.name,
+		Detail: summary.param,
+		Meta:   t.hoverMeta(),
+	}
+}
+
+// hover returns the cached name and primary parameter for the tooltip.
+func (t *baseToolMessageItem) hover() *toolHoverSummary {
+	if t.hoverSummary == nil {
+		t.hoverSummary = &toolHoverSummary{
+			name:  prettifyToolName(t.toolCall.Name),
+			param: primaryToolParam(t.toolCall.Input),
+		}
+	}
+	return t.hoverSummary
+}
+
+// hoverMeta returns the elapsed time and status line for the tooltip.
+func (t *baseToolMessageItem) hoverMeta() string {
+	var parts []string
+	if d := t.elapsed(); d > 0 {
+		parts = append(parts, common.FormatDuration(d))
+	}
+	if status := hoverStatusText(t.computeStatus()); status != "" {
+		parts = append(parts, status)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// hoverStatusText returns the short human-readable status used by the
+// hover tooltip.
+func hoverStatusText(status ToolStatus) string {
+	switch status {
+	case ToolStatusAwaitingPermission:
+		return "waiting for permission"
+	case ToolStatusRunning:
+		return "running"
+	case ToolStatusSuccess:
+		return "done"
+	case ToolStatusError:
+		return "failed"
+	case ToolStatusCanceled:
+		return "canceled"
+	default:
+		return ""
+	}
+}
+
+// primaryToolParam extracts the most useful single parameter of a tool call
+// (a path, command, URL, or pattern) for the hover tooltip. It reuses the
+// partial-JSON recovery so a tool whose arguments are still streaming also
+// gets a sensible summary.
+func primaryToolParam(input string) string {
+	if strings.TrimSpace(input) == "" {
+		return ""
+	}
+	fields := partialJSONFields(input)
+	for _, key := range []string{
+		"file_path", "path", "command", "url", "pattern", "query",
+		"description", "name", "prompt",
+	} {
+		s, ok := fields[key].(string)
+		if !ok {
+			continue
+		}
+		s = strings.Join(strings.Fields(s), " ")
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // hoverHint is appended to the last line of a hovered card's output. Keeping
