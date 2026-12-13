@@ -407,8 +407,19 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		item := NewCommandItem(c.com.Styles, "agent_"+cmd.Name, "/"+cmd.Name, "", ActionInsertCommand{
 			Text: "/" + cmd.Name + " ",
 		})
-		if cmd.Description != "" {
-			item = item.WithDescription(cmd.Description)
+		// The agent's argument hint is the only guidance the frontend has
+		// for what belongs after the command, so show it next to the
+		// description rather than hiding it in the protocol.
+		desc := cmd.Description
+		if cmd.Hint != "" {
+			if desc != "" {
+				desc += " · " + cmd.Hint
+			} else {
+				desc = cmd.Hint
+			}
+		}
+		if desc != "" {
+			item = item.WithDescription(desc)
 		}
 		commands = append(commands, item)
 	}
