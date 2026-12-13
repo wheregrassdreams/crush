@@ -55,7 +55,10 @@ func (c *Capabilities) Update(msg any) {
 		c.PixelX = m.Width
 		c.PixelY = m.Height
 	case uv.KittyGraphicsEvent:
-		c.KittyGraphics = true
+		// The terminal answers the a=q probe with "OK" when it can draw.
+		// Anything else (an error code, an empty payload, or a stray reply)
+		// means it will print the placeholder glyphs instead of an image.
+		c.KittyGraphics = kittyProbeAccepted(m.Payload)
 	case uv.PrimaryDeviceAttributesEvent:
 		if slices.Contains(m, 4) {
 			c.SixelGraphics = true
@@ -96,6 +99,12 @@ func QueryCmd(env uv.Environ) tea.Cmd {
 	}
 
 	return tea.Raw(sb.String())
+}
+
+// kittyProbeAccepted reports whether a KittyGraphicsEvent is a successful
+// reply to the capability probe rather than an error or a stray message.
+func kittyProbeAccepted(payload []byte) bool {
+	return strings.EqualFold(strings.TrimSpace(string(payload)), "OK")
 }
 
 // SupportsTrueColor returns true if the terminal supports true color.
