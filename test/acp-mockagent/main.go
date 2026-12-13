@@ -282,14 +282,11 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 			{OptionId: "deny", Kind: acp.PermissionOptionKindRejectOnce, Name: "Deny"},
 		},
 	})
-	if err != nil {
-		return acp.PromptResponse{}, err
-	}
-	allowed := perm.Outcome.Selected != nil && perm.Outcome.Selected.OptionId == "allow"
+	allowed := err == nil && perm.Outcome.Selected != nil && perm.Outcome.Selected.OptionId == "allow"
 
 	answer := "permission denied"
 	if !allowed {
-		answer = "permission denied: " + answer
+		answer = "permission denied by the client"
 	} else {
 		reply, err := chat(turnCtx, model, prompt)
 		if err != nil {
@@ -308,7 +305,8 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	}
 	a.mu.Unlock()
 
-	// Mark the tool call done.
+	// Mark the tool call done. This must happen even when the permission
+	// round trip failed, or the client shows a spinner forever.
 	completed := acp.ToolCallStatusCompleted
 	if !allowed {
 		completed = acp.ToolCallStatusFailed

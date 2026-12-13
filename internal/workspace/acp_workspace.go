@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,10 @@ type ACPWorkspace struct {
 	permMode permission.PermissionMode
 	pending  map[string]*pendingPermission
 
+	// permissionTimeout bounds how long a request may block the agent when
+	// the modal is never answered.
+	permissionTimeout time.Duration
+
 	events chan tea.Msg
 	msgSeq atomic.Uint64
 
@@ -93,20 +98,21 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		cwd = store.WorkingDir()
 	}
 	w := &ACPWorkspace{
-		store:     store,
-		cfg:       cfg,
-		cwd:       cwd,
-		models:    make(map[string]string),
-		modes:     make(map[string]string),
-		loaded:    make(map[string]bool),
-		replay:    make(map[string]bool),
-		lastStop:  make(map[string]string),
-		sessions:  make(map[string]session.Session),
-		messages:  make(map[string][]message.Message),
-		busy:      make(map[string]bool),
-		readFiles: make(map[string]map[string]time.Time),
-		pending:   make(map[string]*pendingPermission),
-		events:    make(chan tea.Msg, 512),
+		store:             store,
+		cfg:               cfg,
+		cwd:               cwd,
+		models:            make(map[string]string),
+		modes:             make(map[string]string),
+		loaded:            make(map[string]bool),
+		replay:            make(map[string]bool),
+		lastStop:          make(map[string]string),
+		sessions:          make(map[string]session.Session),
+		messages:          make(map[string][]message.Message),
+		busy:              make(map[string]bool),
+		readFiles:         make(map[string]map[string]time.Time),
+		pending:           make(map[string]*pendingPermission),
+		events:            make(chan tea.Msg, 512),
+		permissionTimeout: permissionTimeoutFromEnv(),
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 
@@ -595,8 +601,13 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 	})
 
 	var allow bool
+	timedOut := false
 	select {
 	case allow = <-p.result:
+	case <-time.After(w.permissionTimeout):
+		// Nobody answered: deny rather than block the agent forever. The
+		// modal may have been dismissed without resolving the request.
+		timedOut = true
 	case <-ctx.Done():
 		return acpsdk.RequestPermissionResponse{
 			Outcome: acpsdk.RequestPermissionOutcome{
@@ -611,6 +622,9 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 		}, nil
 	}
 
+	if timedOut {
+		slog.Warn("ACP permission request timed out; denying", "toolCall", id)
+	}
 	option := pickPermissionOption(req.Options, allow)
 	w.emit(pubsub.Event[permission.PermissionNotification]{
 		Type: pubsub.UpdatedEvent,
@@ -1190,6 +1204,17 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string) {
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
+}
+
+// permissionTimeoutFromEnv reads ACP_PERMISSION_TIMEOUT_SECONDS, defaulting
+// to two minutes.
+func permissionTimeoutFromEnv() time.Duration {
+	if v := os.Getenv("ACP_PERMISSION_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 2 * time.Minute
 }
 
 // IsACPFrontend reports whether the workspace is driven by an external ACP

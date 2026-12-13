@@ -298,3 +298,40 @@ func TestACPWorkspaceCancel(t *testing.T) {
 		t.Fatalf("stop reason = %q, want cancelled", stop)
 	}
 }
+
+// TestACPWorkspacePermissionTimeout verifies that an unanswered permission
+// request is denied instead of blocking the turn forever.
+func TestACPWorkspacePermissionTimeout(t *testing.T) {
+	agent := os.Getenv("ACP_ECHO_AGENT")
+	if agent == "" {
+		t.Skip("set ACP_ECHO_AGENT to an ACP agent binary to run this test")
+	}
+	t.Setenv("ACP_PERMISSION_TIMEOUT_SECONDS", "2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	w, err := NewACPWorkspace(ctx, agent, nil, nil)
+	if err != nil {
+		t.Fatalf("NewACPWorkspace: %v", err)
+	}
+	defer w.Shutdown()
+
+	sess, err := w.CreateSession(ctx, "timeout")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// No event collector: nothing answers the permission request.
+	if err := w.AgentRun(ctx, sess.ID, "never answered"); err != nil {
+		t.Fatalf("AgentRun: %v", err)
+	}
+	waitIdle(t, w, sess.ID)
+
+	msgs, err := w.ListMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if !replayHas(t, msgs, "permission denied") {
+		t.Fatalf("turn did not recover from the unanswered permission; got %d messages", len(msgs))
+	}
+}
