@@ -501,6 +501,10 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 	if v, ok := req.ToolCall.Title.Value(); ok {
 		title = v
 	}
+	path := ""
+	if locs, ok := req.ToolCall.Locations.Value(); ok && len(locs) > 0 {
+		path = locs[0].Path
+	}
 	w.emit(pubsub.Event[permission.PermissionRequest]{
 		Type: pubsub.CreatedEvent,
 		Payload: permission.PermissionRequest{
@@ -509,6 +513,7 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 			ToolCallID:  id,
 			ToolName:    title,
 			Description: title,
+			Path:        path,
 		},
 	})
 
