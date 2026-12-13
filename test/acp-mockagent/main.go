@@ -254,40 +254,18 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	}
 	a.mu.Unlock()
 
-	// One visible tool call, then ask permission for it.
-	title := "Ask " + model
-	name := "gateway_chat"
-	if err := a.conn.SessionUpdate(turnCtx, acp.SessionNotification{
-		SessionId: sid,
-		Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
-			ToolCallId: acp.ToolCallId("call-1"),
-			Title:      title,
-			Name:       &name,
-			Kind:       acp.ToolKindFetch,
-			Status:     acp.ToolCallStatusInProgress,
-			RawInput:   json.RawMessage(`{"model":"` + model + `"}`),
-		}},
-	}); err != nil {
-		return acp.PromptResponse{}, err
+	// A model call is a prompt turn, never a tool call. Only prompts that
+	// explicitly ask for a tool exercise tool_call and request_permission.
+	useTool := strings.HasPrefix(prompt, "tool:")
+	prompt = strings.TrimSpace(strings.TrimPrefix(prompt, "tool:"))
+
+	allowed := true
+	if useTool {
+		allowed = a.runDemoTool(turnCtx, sid, model)
 	}
 
-	perm, err := a.conn.RequestPermission(turnCtx, acp.RequestPermissionRequest{
-		SessionId: sid,
-		ToolCall: acp.ToolCallUpdate{
-			ToolCallId: acp.ToolCallId("call-1"),
-			Title:      acp.PatchFromPtr(&title),
-		},
-		Options: []acp.PermissionOption{
-			{OptionId: "allow", Kind: acp.PermissionOptionKindAllowOnce, Name: "Allow"},
-			{OptionId: "deny", Kind: acp.PermissionOptionKindRejectOnce, Name: "Deny"},
-		},
-	})
-	allowed := err == nil && perm.Outcome.Selected != nil && perm.Outcome.Selected.OptionId == "allow"
-
-	answer := "permission denied"
-	if !allowed {
-		answer = "permission denied by the client"
-	} else {
+	answer := "permission denied by the client"
+	if allowed {
 		reply, err := chat(turnCtx, model, prompt)
 		if err != nil {
 			answer = "gateway error: " + err.Error()
@@ -296,6 +274,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		}
 	}
 
+	// Keep the transcript that session/load replays.
 	a.mu.Lock()
 	if s := a.sessions[string(sid)]; s != nil {
 		if s.title == "" {
@@ -304,20 +283,6 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		s.transcript = append(s.transcript, entry{user: prompt, reply: answer})
 	}
 	a.mu.Unlock()
-
-	// Mark the tool call done. This must happen even when the permission
-	// round trip failed, or the client shows a spinner forever.
-	completed := acp.ToolCallStatusCompleted
-	if !allowed {
-		completed = acp.ToolCallStatusFailed
-	}
-	_ = a.conn.SessionUpdate(turnCtx, acp.SessionNotification{
-		SessionId: sid,
-		Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
-			ToolCallId: acp.ToolCallId("call-1"),
-			Status:     acp.PatchSet(completed),
-		}},
-	})
 
 	// Stream the answer in small chunks so the client must render
 	// incrementally.
@@ -338,6 +303,52 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	}
 
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+// runDemoTool emits one tool call and asks the client for permission. It
+// always closes the call, even when the permission round trip fails, so the
+// client never shows a spinner forever.
+func (a *agent) runDemoTool(ctx context.Context, sid acp.SessionId, model string) bool {
+	callID := acp.ToolCallId("call-1")
+	title := "Write demo.txt"
+	name := "demo_write"
+	defer func() {
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: sid,
+			Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
+				ToolCallId: callID,
+				Status:     acp.PatchSet(acp.ToolCallStatusCompleted),
+			}},
+		})
+	}()
+
+	if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+			ToolCallId: callID,
+			Title:      title,
+			Name:       &name,
+			Kind:       acp.ToolKindEdit,
+			Status:     acp.ToolCallStatusInProgress,
+			RawInput:   json.RawMessage(`{"path":"demo.txt","model":"` + model + `"}`),
+			Locations:  []acp.ToolCallLocation{{Path: "/tmp/demo.txt"}},
+		}},
+	}); err != nil {
+		return false
+	}
+
+	perm, err := a.conn.RequestPermission(ctx, acp.RequestPermissionRequest{
+		SessionId: sid,
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: callID,
+			Title:      acp.PatchFromPtr(&title),
+		},
+		Options: []acp.PermissionOption{
+			{OptionId: "allow", Kind: acp.PermissionOptionKindAllowOnce, Name: "Allow"},
+			{OptionId: "deny", Kind: acp.PermissionOptionKindRejectOnce, Name: "Deny"},
+		},
+	})
+	return err == nil && perm.Outcome.Selected != nil && perm.Outcome.Selected.OptionId == "allow"
 }
 
 func chat(ctx context.Context, model, prompt string) (string, error) {

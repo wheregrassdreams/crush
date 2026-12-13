@@ -4,9 +4,13 @@ A minimal Agent Client Protocol agent that answers through an
 OpenAI-compatible gateway. It exists so the ACP frontend can be exercised
 against a real model without depending on any vendor CLI's configuration.
 
-It streams its answer in chunks and emits one tool call plus one
-permission request, which is exactly what the TUI needs to render tool
-cards and the permission modal. It advertises two models and two session
+A prompt is a plain chat turn: the agent streams the model's answer and never
+asks for permission. A model call is not a tool call.
+
+Prefix a prompt with `tool:` to exercise the tool path: the agent emits one
+`tool_call` (`demo_write`, a fake file write), asks the client for permission,
+and only calls the gateway when the client allows it. That is exactly what the
+TUI needs to render tool cards and the permission modal. It advertises two models and two session
 modes through ACP, so model and mode switching can be exercised too: the
 reply is prefixed with `[model=...] [mode=...]` to make the switch visible.
 

@@ -116,7 +116,7 @@ func TestACPWorkspaceEchoAgent(t *testing.T) {
 
 	log := collectTexts(ctx, w)
 
-	if err := w.AgentRun(ctx, sess.ID, "say pineapple"); err != nil {
+	if err := w.AgentRun(ctx, sess.ID, "tool: say pineapple"); err != nil {
 		t.Fatalf("AgentRun: %v", err)
 	}
 	log.waitFor(t, "pineapple", 90*time.Second)
@@ -322,7 +322,7 @@ func TestACPWorkspacePermissionTimeout(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 	// No event collector: nothing answers the permission request.
-	if err := w.AgentRun(ctx, sess.ID, "never answered"); err != nil {
+	if err := w.AgentRun(ctx, sess.ID, "tool: never answered"); err != nil {
 		t.Fatalf("AgentRun: %v", err)
 	}
 	waitIdle(t, w, sess.ID)
