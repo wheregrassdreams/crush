@@ -23,10 +23,9 @@ import (
 // loadSessionMsg is a message indicating that a session and its files have
 // been loaded.
 type loadSessionMsg struct {
-	session   *session.Session
-	files     []SessionFile
-	readFiles []string
-	messages  []message.Message
+	session  *session.Session
+	files    []SessionFile
+	messages []message.Message
 }
 
 // SessionFile is one file the agent reported as modified in a session.
@@ -57,11 +56,6 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 
 		sessionFiles := m.loadSessionFiles(sessionID)
 
-		readFiles, err := m.com.Workspace.FileTrackerListReadFiles(context.Background(), sessionID)
-		if err != nil {
-			slog.Error("Failed to load read files for session", "error", err)
-		}
-
 		// Read the transcript here, not in Update: a long session is tens
 		// of megabytes and would freeze the event loop while it loads.
 		messages, err := m.com.Workspace.ListMessages(context.Background(), sessionID)
@@ -70,10 +64,9 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 		}
 
 		return loadSessionMsg{
-			session:   &session,
-			files:     sessionFiles,
-			readFiles: readFiles,
-			messages:  messages,
+			session:  &session,
+			files:    sessionFiles,
+			messages: messages,
 		}
 	}
 	return tea.Batch(load, m.reportCurrentSession(sessionID))

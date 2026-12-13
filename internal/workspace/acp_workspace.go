@@ -30,7 +30,6 @@ import (
 	"github.com/charmbracelet/crush/internal/bang"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/contextfiles"
-	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
@@ -117,9 +116,6 @@ type ACPWorkspace struct {
 	// replay the same transcript at once.
 	loadLocks map[string]*sync.Mutex
 
-	readMu    sync.Mutex
-	readFiles map[string]map[string]time.Time
-
 	permMu   sync.Mutex
 	permMode permission.PermissionMode
 	pending  map[string]*pendingPermission
@@ -167,7 +163,6 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		titleOverride:     make(map[string]string),
 		files:             make(map[string]map[string]modifiedFile),
 		loadLocks:         make(map[string]*sync.Mutex),
-		readFiles:         make(map[string]map[string]time.Time),
 		pending:           make(map[string]*pendingPermission),
 		events:            make(chan tea.Msg, 512),
 		permissionTimeout: permissionTimeoutFromEnv(),
@@ -878,43 +873,6 @@ func (w *ACPWorkspace) QuestionAnswer(string, []question.Answer) bool { return f
 
 // QuestionCancel always reports that no batch was pending.
 func (w *ACPWorkspace) QuestionCancel(string) bool { return false }
-
-// --- File tracker ---
-
-// FileTrackerRecordRead remembers that a file was read.
-func (w *ACPWorkspace) FileTrackerRecordRead(_ context.Context, sessionID, path string) {
-	w.readMu.Lock()
-	defer w.readMu.Unlock()
-	if w.readFiles[sessionID] == nil {
-		w.readFiles[sessionID] = make(map[string]time.Time)
-	}
-	w.readFiles[sessionID][path] = time.Now()
-}
-
-// FileTrackerLastReadTime reports when a file was last read.
-func (w *ACPWorkspace) FileTrackerLastReadTime(_ context.Context, sessionID, path string) time.Time {
-	w.readMu.Lock()
-	defer w.readMu.Unlock()
-	return w.readFiles[sessionID][path]
-}
-
-// FileTrackerListReadFiles lists the files read in a session.
-func (w *ACPWorkspace) FileTrackerListReadFiles(_ context.Context, sessionID string) ([]string, error) {
-	w.readMu.Lock()
-	defer w.readMu.Unlock()
-	out := make([]string, 0, len(w.readFiles[sessionID]))
-	for path := range w.readFiles[sessionID] {
-		out = append(out, path)
-	}
-	return out, nil
-}
-
-// --- History ---
-
-// ListSessionHistory is empty: the agent keeps its own history.
-func (w *ACPWorkspace) ListSessionHistory(context.Context, string) ([]history.File, error) {
-	return nil, nil
-}
 
 // --- Config ---
 

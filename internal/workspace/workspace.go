@@ -6,12 +6,10 @@ package workspace
 import (
 	"context"
 	"errors"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/question"
@@ -141,14 +139,6 @@ type Workspace interface {
 	// QuestionCancel cancels the pending question batch with the
 	// given ID.
 	QuestionCancel(batchID string) bool
-
-	// FileTracker
-	FileTrackerRecordRead(ctx context.Context, sessionID, path string)
-	FileTrackerLastReadTime(ctx context.Context, sessionID, path string) time.Time
-	FileTrackerListReadFiles(ctx context.Context, sessionID string) ([]string, error)
-
-	// History
-	ListSessionHistory(ctx context.Context, sessionID string) ([]history.File, error)
 
 	// Config (read-only data)
 	Config() *config.Config

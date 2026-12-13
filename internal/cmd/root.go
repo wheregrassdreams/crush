@@ -55,7 +55,6 @@ func init() {
 
 	rootCmd.AddCommand(
 		dirsCmd,
-		projectsCmd,
 		updateProvidersCmd,
 		logsCmd,
 		schemaCmd,

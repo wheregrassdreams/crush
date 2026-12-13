@@ -4277,15 +4277,9 @@ func (m *UI) insertFileCompletion(path string) tea.Cmd {
 
 		absPath, _ := filepath.Abs(path)
 
-		if m.hasSession() {
-			// Skip attachment if file was already read and hasn't been modified.
-			lastRead := m.com.Workspace.FileTrackerLastReadTime(context.Background(), m.session.ID, absPath)
-			if !lastRead.IsZero() {
-				if info, err := os.Stat(path); err == nil && !info.ModTime().After(lastRead) {
-					return nil
-				}
-			}
-		} else if slices.Contains(m.sessionFileReads, absPath) {
+		// Skip attachment if it was already read in this session. The agent
+		// owns read tracking across turns, so this is a local-only guard.
+		if slices.Contains(m.sessionFileReads, absPath) {
 			return nil
 		}
 
@@ -4557,14 +4551,6 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 			m.chat.ScrollToBottom()
 		}
 	}
-
-	ctx := context.Background()
-	cmds = append(cmds, func() tea.Msg {
-		for _, path := range m.sessionFileReads {
-			m.com.Workspace.FileTrackerRecordRead(ctx, m.session.ID, path)
-		}
-		return nil
-	})
 
 	// sessionID is captured above, before the commands below run, so it
 	// cannot race the main goroutine updating m.session.
