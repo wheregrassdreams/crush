@@ -767,16 +767,6 @@ func (c *Config) setDefaults(workingDir, dataDir string) {
 	slices.Sort(c.Options.ContextPaths)
 	c.Options.ContextPaths = slices.Compact(c.Options.ContextPaths)
 
-	// Add the default skills directories if not already present.
-	for _, dir := range GlobalSkillsDirs() {
-		if !slices.Contains(c.Options.SkillsPaths, dir) {
-			c.Options.SkillsPaths = append(c.Options.SkillsPaths, dir)
-		}
-	}
-
-	// Project specific skills dirs.
-	c.Options.SkillsPaths = append(c.Options.SkillsPaths, ProjectSkillsDir(workingDir)...)
-
 	if str, ok := os.LookupEnv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE"); ok {
 		c.Options.DisableProviderAutoUpdate, _ = strconv.ParseBool(str)
 	}
@@ -1368,72 +1358,6 @@ func projectBoundary(dir string) string {
 		return dir
 	}
 	return abs
-}
-
-// GlobalSkillsDirs returns the default directories for Agent Skills.
-// Skills in these directories are auto-discovered and their files can be read
-// without permission prompts.
-func GlobalSkillsDirs() []string {
-	if crushSkills := os.Getenv("CRUSH_SKILLS_DIR"); crushSkills != "" {
-		return []string{crushSkills}
-	}
-
-	paths := []string{
-		filepath.Join(home.Config(), appName, "skills"),
-		filepath.Join(home.Config(), "agents", "skills"),
-		// Per the Agent Skills spec, scan ~/.agents/skills
-		filepath.Join(home.Dir(), ".agents", "skills"),
-		filepath.Join(home.Dir(), ".claude", "skills"),
-	}
-
-	// On Windows, also load from app data on top of `$HOME/.config/crush`.
-	// This is here mostly for backwards compatibility.
-	if runtime.GOOS == "windows" {
-		appData := cmp.Or(
-			os.Getenv("LOCALAPPDATA"),
-			filepath.Join(os.Getenv("USERPROFILE"), "AppData", "Local"),
-		)
-		paths = append(
-			paths,
-			filepath.Join(appData, appName, "skills"),
-			filepath.Join(appData, "agents", "skills"),
-		)
-	}
-
-	return paths
-}
-
-// projectSkillSubdirs lists the conventional subdirectories where
-// project-level skills are discovered. Shared across working-dir and
-// git-root lookups to prevent drift when a new convention is added.
-var projectSkillSubdirs = []string{
-	".agents/skills",
-	".crush/skills",
-	".claude/skills",
-	".cursor/skills",
-}
-
-// ProjectSkillsDir returns the default project directories for which Crush
-// will look for skills. In addition to the working directory, it also
-// checks the git working tree root so that monorepo-level skills are
-// discovered when the user is inside a subdirectory.
-// Working-directory paths come first so local skills take precedence
-// over monorepo-level ones.
-func ProjectSkillsDir(workingDir string) []string {
-	dirs := make([]string, 0, len(projectSkillSubdirs)*2)
-	for _, sub := range projectSkillSubdirs {
-		dirs = append(dirs, filepath.Join(workingDir, sub))
-	}
-
-	// When the working directory is inside a git repository, also look at
-	// the repository root so monorepo-level .agents/skills are found.
-	if root := worktreeRoot(workingDir); root != "" && root != workingDir {
-		for _, sub := range projectSkillSubdirs {
-			dirs = append(dirs, filepath.Join(root, sub))
-		}
-	}
-
-	return dirs
 }
 
 func isAppleTerminal() bool { return os.Getenv("TERM_PROGRAM") == "Apple_Terminal" }

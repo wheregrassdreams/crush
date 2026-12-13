@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/home"
-	"github.com/charmbracelet/crush/internal/skills"
 )
 
 var namedArgPattern = regexp.MustCompile(`\$([A-Z][A-Z0-9_]*)`)
@@ -33,8 +32,6 @@ type CustomCommand struct {
 	Name      string
 	Content   string
 	Arguments []Argument
-	// Skill is set when this command represents a user-invocable skill
-	Skill *skills.Skill
 }
 
 type commandSource struct {
@@ -46,31 +43,6 @@ type commandSource struct {
 // XDG config directory, home directory, and project directory.
 func LoadCustomCommands(cfg *config.Config) ([]CustomCommand, error) {
 	return loadAll(buildCommandSources(cfg))
-}
-
-// FromSkillCatalog converts user-invocable catalog entries into custom
-// command entries for the command palette.
-func FromSkillCatalog(entries []skills.CatalogEntry) []CustomCommand {
-	commands := make([]CustomCommand, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.UserInvocable {
-			continue
-		}
-		name := entry.Label
-		if name == "" {
-			name = userCommandPrefix + entry.Name
-		}
-		commands = append(commands, CustomCommand{
-			ID:   name,
-			Name: name,
-			Skill: &skills.Skill{
-				Name:          entry.Name,
-				Description:   entry.Description,
-				SkillFilePath: entry.ID,
-			},
-		})
-	}
-	return commands
 }
 
 func buildCommandSources(cfg *config.Config) []commandSource {

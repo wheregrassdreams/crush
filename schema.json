@@ -479,17 +479,6 @@
             "~/.config/AGENTS.md"
           ]
         },
-        "skills_paths": {
-          "items": {
-            "type": "string",
-            "examples": [
-              "~/.config/crush/skills",
-              "./skills"
-            ]
-          },
-          "type": "array",
-          "description": "Paths to directories containing Agent Skills (folders with SKILL.md files)"
-        },
         "tui": {
           "$ref": "#/$defs/TUIOptions",
           "description": "Terminal user interface options"
@@ -574,16 +563,6 @@
           ],
           "description": "Notification style to use. Options: auto (default), native, osc, bell, disabled. Auto selects based on environment: native for local sessions, osc for SSH (with automatic OSC 99/777 detection).",
           "default": "auto"
-        },
-        "disabled_skills": {
-          "items": {
-            "type": "string",
-            "examples": [
-              "crush-config"
-            ]
-          },
-          "type": "array",
-          "description": "List of skill names to disable and hide from the agent"
         },
         "request_timeout": {
           "type": "integer",
