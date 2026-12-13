@@ -44,6 +44,15 @@ func WithSystemPrompt(text string) ClientOption {
 	return func(c *Client) { c.systemPrompt = text }
 }
 
+// WithLogger sets the logger used by the client. Defaults to slog.Default.
+func WithLogger(l *slog.Logger) ClientOption {
+	return func(c *Client) {
+		if l != nil {
+			c.log = l
+		}
+	}
+}
+
 // WithElicitationHandler installs the client-side elicitation UI handler.
 func WithElicitationHandler(handler ElicitationHandler) ClientOption {
 	return func(c *Client) { c.elicitationHandler = handler }
@@ -92,6 +101,7 @@ type Client struct {
 func NewClient(ctx context.Context, agentPath string, args []string, opts ...ClientOption) (*Client, error) {
 	c := &Client{
 		cwd:                 ".",
+		log:                 slog.Default(),
 		sessionChs:          make(map[acp.SessionId]chan acp.SessionUpdate),
 		terminals:           newTerminalRegistry(),
 		elicitations:        make(map[acp.ElicitationId]struct{}),
@@ -185,7 +195,11 @@ func (c *Client) Initialize(ctx context.Context, req acp.InitializeRequest) (acp
 	if err != nil {
 		return acp.InitializeResponse{}, fmt.Errorf("initialize: %w", err)
 	}
-	c.log.Info("ACP client: initialized", "version", resp.ProtocolVersion, "agent", resp.AgentInfo.Name)
+	agentName := ""
+	if resp.AgentInfo != nil {
+		agentName = resp.AgentInfo.Name
+	}
+	c.log.Info("ACP client: initialized", "version", resp.ProtocolVersion, "agent", agentName)
 	return resp, nil
 }
 
@@ -214,6 +228,32 @@ func (c *Client) NewSession(ctx context.Context, req acp.NewSessionRequest) (acp
 // ListSessions lists active sessions on the agent.
 func (c *Client) ListSessions(ctx context.Context, req acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
 	return c.conn.ListSessions(ctx, req)
+}
+
+// LoadSession resumes an existing session. Replayed history arrives as
+// session updates, so the channel is registered before the call.
+func (c *Client) LoadSession(ctx context.Context, req acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
+	c.sessMu.Lock()
+	if _, ok := c.sessionChs[req.SessionId]; !ok {
+		c.sessionChs[req.SessionId] = make(chan acp.SessionUpdate, 256)
+	}
+	c.sessMu.Unlock()
+	resp, err := c.conn.LoadSession(ctx, req)
+	if err != nil {
+		return acp.LoadSessionResponse{}, fmt.Errorf("load session: %w", err)
+	}
+	c.clearPermissionCancel(req.SessionId)
+	return resp, nil
+}
+
+// SetMode switches the session to another agent-advertised mode.
+func (c *Client) SetMode(ctx context.Context, req acp.SetSessionModeRequest) (acp.SetSessionModeResponse, error) {
+	return c.conn.SetSessionMode(ctx, req)
+}
+
+// SetConfigOption sets a session config option, such as the model.
+func (c *Client) SetConfigOption(ctx context.Context, req acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
+	return c.conn.SetSessionConfigOption(ctx, req)
 }
 
 // CloseSession closes an existing session.

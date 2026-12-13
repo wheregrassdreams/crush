@@ -76,6 +76,8 @@ func init() {
 	rootCmd.PersistentFlags().CountP("yolo", "y", "Skip permission prompts: -y to stop being asked and block dangerous commands, -yy to allow them too")
 	rootCmd.PersistentFlags().StringSlice("channels", nil, "MCP servers to enable as channels (repeatable), e.g. --channels server:webhook")
 	_ = rootCmd.PersistentFlags().MarkHidden("channels")
+	rootCmd.PersistentFlags().String("acp-agent", "", "Run the TUI against an external ACP agent binary instead of Crush's own agent")
+	rootCmd.PersistentFlags().StringSlice("acp-agent-arg", nil, "Arguments passed to the ACP agent binary (repeatable)")
 	addPromptFlag(rootCmd.PersistentFlags())
 	rootCmd.Flags().StringP("session", "s", "", "Continue a previous session by ID")
 	rootCmd.Flags().BoolP("continue", "C", false, "Continue the most recent session")
@@ -432,6 +434,9 @@ func setupWorkspaceWithProgressBar(cmd *cobra.Command) (workspace.Workspace, fun
 // a ClientWorkspace. Otherwise it creates an in-process app.App and
 // returns an AppWorkspace.
 func setupWorkspace(cmd *cobra.Command) (workspace.Workspace, func(), error) {
+	if agent, _ := cmd.Flags().GetString("acp-agent"); agent != "" {
+		return setupACPWorkspace(cmd, agent)
+	}
 	clientServer, store, err := clientServerMode(cmd)
 	if err != nil {
 		return nil, nil, err
@@ -440,6 +445,22 @@ func setupWorkspace(cmd *cobra.Command) (workspace.Workspace, func(), error) {
 		return setupClientServerWorkspace(cmd)
 	}
 	return setupLocalWorkspace(cmd, store)
+}
+
+// setupACPWorkspace runs the TUI against an external ACP agent instead of
+// Crush's own agent runtime. The agent owns the model, the tools and the
+// session store; the TUI only renders what the agent streams back.
+func setupACPWorkspace(cmd *cobra.Command, agentPath string) (workspace.Workspace, func(), error) {
+	store, err := loadLocalConfig(cmd)
+	if err != nil {
+		return nil, nil, err
+	}
+	args, _ := cmd.Flags().GetStringSlice("acp-agent-arg")
+	ws, err := workspace.NewACPWorkspace(cmd.Context(), agentPath, args, store)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ws, ws.Shutdown, nil
 }
 
 // sysadminModeWarning is printed to stderr whenever -yy puts a session in
