@@ -45,16 +45,13 @@ func TestResumeCommand(t *testing.T) {
 	c.Flags().StringSlice("channels", nil, "")
 	c.Flags().String("acp-agent", "", "")
 	c.Flags().StringSlice("acp-agent-arg", nil, "")
-	addPromptFlag(c.Flags())
 	require.NoError(t, c.Flags().Parse([]string{
 		"--data-dir", "data", "-yy", "--channels", "server:webhook",
-		"--prompt", "coder=/p/coder.md", "--prompt", "task=/p/task.md",
 		"--acp-agent", "/opt/acp-agent", "--acp-agent-arg", "--verbose", "--acp-agent-arg", "--model=x",
 	}))
 	require.Equal(t,
 		[]string{
 			"crush", "--data-dir", filepath.Join(wd, "data"),
-			"--prompt", "coder=/p/coder.md", "--prompt", "task=/p/task.md",
 			"--acp-agent", "/opt/acp-agent",
 			"--acp-agent-arg", "--verbose", "--acp-agent-arg", "--model=x",
 		},

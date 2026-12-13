@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -20,16 +17,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"charm.land/tone"
 	"github.com/charmbracelet/colorprofile"
-	"github.com/charmbracelet/crush/internal/app"
-	"github.com/charmbracelet/crush/internal/appworkspace"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/event"
 	crushlog "github.com/charmbracelet/crush/internal/log"
-	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/projects"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/exitbanner"
 	ui "github.com/charmbracelet/crush/internal/ui/model"
@@ -42,7 +33,6 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 )
 
 // resumeToken is the terminal's Program Resume Protocol (OSC 7577) token. See
@@ -59,20 +49,16 @@ func init() {
 	_ = rootCmd.PersistentFlags().MarkHidden("channels")
 	rootCmd.PersistentFlags().String("acp-agent", "", "Run the TUI against an external ACP agent binary instead of Crush's own agent")
 	rootCmd.PersistentFlags().StringSlice("acp-agent-arg", nil, "Arguments passed to the ACP agent binary (repeatable)")
-	addPromptFlag(rootCmd.PersistentFlags())
 	rootCmd.Flags().StringP("session", "s", "", "Continue a previous session by ID")
 	rootCmd.Flags().BoolP("continue", "C", false, "Continue the most recent session")
 	rootCmd.MarkFlagsMutuallyExclusive("session", "continue")
 
 	rootCmd.AddCommand(
-		runCmd,
 		dirsCmd,
 		projectsCmd,
 		updateProvidersCmd,
 		logsCmd,
 		schemaCmd,
-		statsCmd,
-		sessionCmd,
 		acpCmd,
 	)
 }
@@ -81,27 +67,12 @@ var rootCmd = &cobra.Command{
 	Use:   "crush",
 	Short: "A terminal-first AI assistant for software development",
 	Long:  "A glamorous, terminal-first AI assistant for software development and adjacent tasks",
-	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-		return resolveFlagPaths(cmd)
-	},
 	Example: `
-# Run in interactive mode
-crush
-
-# Run non-interactively
-crush run "Guess my 5 favorite Pokémon"
-
-# Run a non-interactively with pipes and redirection
-cat README.md | crush run "make this more glamorous" > GLAMOROUS_README.md
+# Run the TUI against an external ACP agent
+crush --acp-agent /path/to/agent
 
 # Run with debug logging in a specific directory
 crush --debug --cwd /path/to/project
-
-# Run in yolo mode (skip permission prompts, block dangerous commands)
-crush -y
-
-# Run in sysadmin mode (skip prompts and allow dangerous commands too)
-crush -yy
 
 # Run with custom data directory
 crush --data-dir /path/to/custom/.crush
@@ -117,7 +88,7 @@ crush --continue
 		// no terminal to draw on, e.g. package manager validators that run
 		// the binary with redirected streams and no console.
 		if !hasTerminal(term.IsTerminal, os.Stdin.Fd(), os.Stdout.Fd()) {
-			fmt.Fprintln(cmd.ErrOrStderr(), "Crush needs an interactive terminal. Use `crush run` for non-interactive use.")
+			fmt.Fprintln(cmd.ErrOrStderr(), "Crush needs an interactive terminal.")
 			return nil
 		}
 
@@ -242,11 +213,6 @@ func resumeCommand(cmd *cobra.Command) []string {
 			dataDir = abs
 		}
 		args = append(args, "--data-dir", dataDir)
-	}
-	// resolveFlagPaths already made these paths absolute.
-	prompts, _ := cmd.Flags().GetStringArray("prompt")
-	for _, p := range prompts {
-		args = append(args, "--prompt", p)
 	}
 	// A resumed TUI must keep running against the same external agent;
 	// without this the relaunch falls back to Crush's own local runtime.
@@ -386,9 +352,7 @@ var activeACPAgent struct {
 }
 
 // setupWorkspace returns the TUI's workspace. The interactive frontend is
-// ACP-only, so this always starts an external agent. The local in-process
-// runtime (AppWorkspace) stays for `crush run`, `crush session`, `crush stats`
-// and the `crush acp` server until V6b deletes it; see setupLocalWorkspace.
+// ACP-only, so this always starts an external agent.
 func setupWorkspace(cmd *cobra.Command) (workspace.Workspace, func(), error) {
 	store, err := loadLocalConfig(cmd)
 	if err != nil {
@@ -461,150 +425,6 @@ func setupACPWorkspace(cmd *cobra.Command, store *config.ConfigStore, agentPath 
 	return ws, ws.Shutdown, nil
 }
 
-// sysadminModeWarning is printed to stderr whenever -yy puts a session in
-// sysadmin mode.
-const sysadminModeWarning = "Warning: sysadmin mode is active. Every command is auto-approved, and the block list that catches dangerous commands at run time is switched off."
-
-// setupLocalWorkspace creates an in-process app.App and wraps it in an
-// AppWorkspace. A nil store is loaded here.
-//
-// The interactive TUI never calls this: after the cutover `crush` is an
-// ACP-only frontend. The in-process runtime stays reachable for `crush run`,
-// `crush session`, `crush stats` and the `crush acp` server until V6b deletes
-// it.
-func setupLocalWorkspace(cmd *cobra.Command, store *config.ConfigStore) (workspace.Workspace, func(), error) {
-	debug, _ := cmd.Flags().GetBool("debug")
-	yoloCount, _ := cmd.Flags().GetCount("yolo")
-	channels, _ := cmd.Flags().GetStringSlice("channels")
-	ctx := cmd.Context()
-
-	prompts, err := promptOverrides(cmd)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if store == nil {
-		if store, err = loadLocalConfig(cmd); err != nil {
-			return nil, nil, err
-		}
-	}
-	cwd := store.WorkingDir()
-
-	cfg := store.Config()
-	store.Overrides().EnabledChannels = channels
-	store.Overrides().Prompts = prompts
-	if yoloCount > 1 {
-		store.Overrides().PermissionMode = permission.PermissionModeSysadmin
-		fmt.Fprintln(os.Stderr, sysadminModeWarning)
-	} else if yoloCount == 1 {
-		store.Overrides().PermissionMode = permission.PermissionModeYolo
-	}
-
-	if err := os.MkdirAll(cfg.Options.DataDirectory, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("failed to create data directory: %q %w", cfg.Options.DataDirectory, err)
-	}
-
-	gitIgnorePath := filepath.Join(cfg.Options.DataDirectory, ".gitignore")
-	if _, err := os.Stat(gitIgnorePath); os.IsNotExist(err) {
-		if err := os.WriteFile(gitIgnorePath, []byte("*\n"), 0o644); err != nil {
-			return nil, nil, fmt.Errorf("failed to create .gitignore file: %q %w", gitIgnorePath, err)
-		}
-	}
-
-	if err := projects.Register(cwd, cfg.Options.DataDirectory); err != nil {
-		slog.Warn("Failed to register project", "error", err)
-	}
-
-	conn, err := db.Connect(ctx, cfg.Options.DataDirectory)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	logFile := filepath.Join(cfg.Options.DataDirectory, "logs", "crush.log")
-	crushlog.Setup(logFile, debug)
-
-	// Discover skills once before app.New. Local mode hosts a single
-	// workspace per process, so WithGlobalMirror keeps the package
-	// globals (which the TUI reads via skills.GetLatestStates) in sync
-	// with the manager.
-	discoveryCfg := localSkillsDiscoveryConfig(store)
-	allSkills, activeSkills, skillStates := skills.DiscoverFromConfig(discoveryCfg)
-	skillsMgr := skills.NewManager(
-		allSkills, activeSkills, skillStates,
-		skills.WithGlobalMirror(),
-		skills.WithResolvedPaths(discoveryCfg.ResolvePaths()),
-		skills.WithWorkingDir(discoveryCfg.WorkingDir),
-	)
-
-	appInstance, err := app.New(ctx, conn, store, skillsMgr)
-	if err != nil {
-		_ = conn.Close()
-		slog.Error("Failed to create app instance", "error", err)
-		return nil, nil, err
-	}
-
-	if shouldEnableMetrics(cfg) {
-		event.Init()
-	}
-
-	ws := appworkspace.NewAppWorkspace(appInstance, store)
-	cleanup := func() { appInstance.Shutdown() }
-	return ws, cleanup, nil
-}
-
-// localSkillsDiscoveryConfig adapts a *config.ConfigStore to the inputs
-// skills.DiscoverFromConfig expects.
-func localSkillsDiscoveryConfig(store *config.ConfigStore) skills.DiscoveryConfig {
-	opts := store.Config().Options
-	var paths, disabled []string
-	if opts != nil {
-		paths = opts.SkillsPaths
-		disabled = opts.DisabledSkills
-	}
-	var resolver func(string) (string, error)
-	if r := store.Resolver(); r != nil {
-		resolver = r.ResolveValue
-	}
-	return skills.DiscoveryConfig{
-		SkillsPaths:    paths,
-		DisabledSkills: disabled,
-		WorkingDir:     store.WorkingDir(),
-		Resolver:       resolver,
-	}
-}
-
-func shouldEnableMetrics(cfg *config.Config) bool {
-	if v, _ := strconv.ParseBool(os.Getenv("CRUSH_DISABLE_METRICS")); v {
-		return false
-	}
-	if v, _ := strconv.ParseBool(os.Getenv("DO_NOT_TRACK")); v {
-		return false
-	}
-	if cfg.Options.DisableMetrics {
-		return false
-	}
-	return true
-}
-
-func MaybePrependStdin(prompt string) (string, error) {
-	if term.IsTerminal(os.Stdin.Fd()) {
-		return prompt, nil
-	}
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return prompt, err
-	}
-	// Check if stdin is a named pipe ( | ) or regular file ( < ).
-	if fi.Mode()&os.ModeNamedPipe == 0 && !fi.Mode().IsRegular() {
-		return prompt, nil
-	}
-	bts, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return prompt, err
-	}
-	return string(bts) + "\n\n" + prompt, nil
-}
-
 // resolveWorkspaceSessionID resolves a session ID that may be a full
 // UUID, full hash, or hash prefix. Works against the Workspace interface
 // so both the local and ACP paths get hash prefix support.
@@ -664,46 +484,3 @@ func ResolveCwd(cmd *cobra.Command) (string, error) {
 	}
 	return cwd, nil
 }
-
-// resolveFlagPaths makes the relative prompt paths absolute against the
-// directory crush was started in, which is what they mean on the command
-// line. It runs before anything changes into --cwd.
-func resolveFlagPaths(cmd *cobra.Command) error {
-	prompts, err := promptOverrides(cmd)
-	if err != nil || len(prompts) == 0 {
-		return err
-	}
-	values := make([]string, 0, len(prompts))
-	for name, path := range prompts {
-		values = append(values, name+"="+path)
-	}
-	slices.Sort(values)
-	if f, ok := cmd.Flags().Lookup("prompt").Value.(pflag.SliceValue); ok {
-		return f.Replace(values)
-	}
-	return nil
-}
-
-func createDotCrushDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("failed to create data directory: %q %w", dir, err)
-	}
-
-	gitIgnorePath := filepath.Join(dir, ".gitignore")
-	content, err := os.ReadFile(gitIgnorePath)
-
-	// create or update if old version
-	if os.IsNotExist(err) || string(content) == oldGitIgnore {
-		if err := os.WriteFile(gitIgnorePath, []byte(defaultGitIgnore), 0o644); err != nil {
-			return fmt.Errorf("failed to create .gitignore file: %q %w", gitIgnorePath, err)
-		}
-	}
-
-	return nil
-}
-
-//go:embed gitignore/old
-var oldGitIgnore string
-
-//go:embed gitignore/default
-var defaultGitIgnore string
