@@ -30,6 +30,11 @@ var models = []struct{ id, name string }{
 	{"zcode/GLM-5.3", "GLM 5.3"},
 }
 
+// metaEcho prefixes replies with the protocol facts the agent received
+// (system prompt, MCP count, model, mode). Tests set ACP_MOCK_META=1; ordinary
+// runs get plain answers so the frontend shows real conversation text.
+var metaEcho = envOr("ACP_MOCK_META", "") == "1"
+
 // chunkDelay paces the streamed reply so clients can be cancelled mid-turn.
 var chunkDelay = time.Duration(envInt("ACP_MOCK_CHUNK_DELAY_MS", 20)) * time.Millisecond
 
@@ -327,15 +332,19 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		reply, err := chat(turnCtx, model, prompt)
 		if err != nil {
 			answer = "gateway error: " + err.Error()
-		} else {
+		} else if metaEcho {
 			answer = "[model=" + model + "] [mode=" + mode + "] " + reply
+		} else {
+			answer = reply
 		}
 	}
 	// Echo the system prompt so a test can assert that session/new carried
 	// it. A gateway failure still gets the probe, so the assertion does not
 	// depend on the model being reachable.
-	answer = "[mcp=" + fmt.Sprintf("%d", mcpCount) + "] " + answer
-	answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
+	if metaEcho {
+		answer = "[mcp=" + fmt.Sprintf("%d", mcpCount) + "] " + answer
+		answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
+	}
 
 	// Keep the transcript that session/load replays.
 	a.mu.Lock()
