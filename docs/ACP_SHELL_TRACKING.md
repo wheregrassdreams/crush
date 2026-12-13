@@ -15,7 +15,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
 | V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
-| V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot, delete `AppWorkspace` usage | **planned** | must precede V6b |
+| V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot | **done** (`3c84626`) | UI no longer depends on `agent`/`app` |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
 | V7a | session UI + history | switcher/titles, local prompt history, derived modified files | **done** (`3bcbbdb`) | `internal/db`/`history`/`filetracker` still present for V7b |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
@@ -295,6 +295,24 @@ run in parallel worktrees, then merge one at a time.
   though `RoutesChannelEvents`/`AgentRunChannel` remain on the interface for
   V6. Runtime deletion (`internal/agent/tools/mcp`, OAuth, DB overrides) is
   V3b.
+
+### V6a-2 — ACP-only boot (`3c84626`, merged)
+
+- New `internal/toolmeta`: tool-name constants and the `*Params`/`*PermissionsParams`/
+  `*ResponseMetadata` structs the TUI renders, moved mechanically out of
+  `internal/agent/tools` (which keeps thin aliases for V6b).
+- Split `internal/acp` client → `internal/acpclient`, `AppWorkspace` →
+  `internal/appworkspace`, `notify` → `internal/notify`, so the TUI's
+  dependency graph no longer reaches `agent`/`app`/the ACP server.
+- `crush` (TUI) boots only `workspace.NewACPWorkspace`. Agent precedence:
+  `--acp-agent` → `CRUSH_ACP_AGENT` → `options.acp.agent`; args similarly from
+  the flag, `CRUSH_ACP_AGENT_ARGS`, or config. No agent configured exits with
+  an actionable message. `resumeCommand` re-emits the resolved agent.
+- Proof: `grep -rn 'internal/agent' internal/ui` empty,
+  `go list -deps ./internal/ui/... | grep 'internal/(agent|app)$'` empty.
+- `crush run|session|stats` and the `crush acp` server keep the local path
+  until V6b; inert notify handlers and subagent rendering are dead surfaces to
+  delete there.
 
 ### V7a — sessions, prompt history, modified files (`3bcbbdb`)
 
