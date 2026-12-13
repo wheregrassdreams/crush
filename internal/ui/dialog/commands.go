@@ -479,6 +479,13 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, NewCommandItem(c.com.Styles, "authenticate", "Authenticate", "", ActionOpenDialog{DialogID: AuthID}))
 	}
 
+	// The identity entry only appears when the workspace captured an
+	// initialize handshake to report. It is a local note: nothing is sent
+	// to the agent.
+	if _, ok := c.com.Workspace.(workspace.AgentProfileHost); ok {
+		commands = append(commands, NewCommandItem(c.com.Styles, "agent_identity", "Agent", "", ActionShowAgentIdentity{}))
+	}
+
 	cfg := c.com.Config()
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
 	if c.windowWidth >= sidebarCompactModeBreakpoint && c.hasSession {

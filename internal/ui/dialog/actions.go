@@ -129,6 +129,9 @@ type (
 	ActionRenameSession struct {
 		Title string
 	}
+	// ActionShowAgentIdentity asks the frontend to show the connected
+	// agent's negotiated identity as a local, non-destructive note.
+	ActionShowAgentIdentity struct{}
 )
 
 // MCP session-config editor actions. They only touch the config store: the

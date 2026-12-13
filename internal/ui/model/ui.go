@@ -2467,6 +2467,12 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.syncBangModeFromTextarea()
 		m.focus = uiFocusEditor
 		cmds = append(cmds, m.textarea.Focus(), m.handleTextareaHeightChange(prevHeight))
+	case dialog.ActionShowAgentIdentity:
+		// The report is a local note; the agent is not involved.
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.showAgentIdentity(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionRunCustomCommand:
 		if len(msg.Arguments) > 0 && msg.Args == nil {
 			m.dialog.CloseFrontDialog()
@@ -2814,6 +2820,18 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.randomizePlaceholders()
 					m.historyReset()
 					return tea.Batch(m.runShellCommand(value))
+				}
+
+				// A typed /agent is a local report, not a prompt. It is
+				// intercepted before the send path so the agent never sees
+				// it; other slash commands keep their normal route.
+				if cmd, ok := m.handleAgentCommand(value); ok {
+					m.randomizePlaceholders()
+					m.historyReset()
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					return tea.Batch(cmds...)
 				}
 
 				attachments := m.attachments.List()
