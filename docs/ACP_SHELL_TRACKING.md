@@ -196,6 +196,24 @@ serialization point. Only one UI slice may run at a time. Slices that touch
 disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
+### V6b — runtime deletion (`195cd00`..`43d837d`, merged)
+
+496 files changed, **87,969 deletions** (39,332 non-test LOC across 333 Go
+files). Deleted: the ACP server, `internal/agent/**` (tools, prompts,
+templates, mcp), `app`, `appworkspace`, `hooks`, `notify`, `pinentry`,
+`shell`, `shellconfig` (crushrc is gone; JSON only), `skills`, `sshaskpass`,
+`update`, `test/acp`. `charm.land/fantasy` left `go.mod`. The deleted ACP
+server is recoverable from the local tag `acp-server-final`.
+
+One deliberate replacement: `notify.RunComplete` became
+`workspace.RunComplete`, emitted when `session/prompt` returns, so the TUI can
+retire its spinner.
+
+Still present, now dead weight: `internal/db`, `projects`, `history`,
+`filetracker`, `event` (posthog), `discover`, `oauth*`, provider config and
+`catwalk`; `internal/acpclient`, `commands`, `toolmeta` (minus subagent
+names), `mvdan.cc/sh` (for `envexpand`).
+
 ## Completed slices
 
 ### V4 — skills become agent commands (`edfcb6a`)
