@@ -113,6 +113,9 @@ type ToolRenderOpts struct {
 	// LiveOutput is output streamed while the tool runs, shown instead of
 	// the result until the tool finishes.
 	LiveOutput string
+	// Hovered reports whether the card is under the mouse pointer, so the
+	// renderer can accent its title.
+	Hovered bool
 }
 
 // IsStreamingInput reports whether the model is still writing the call's
@@ -175,6 +178,9 @@ type baseToolMessageItem struct {
 	sty             *styles.Styles
 	anim            *anim.Anim
 	expandedContent bool
+	// hovered marks the card under the pointer. It changes only the
+	// prefixed render, never the layout.
+	hovered bool
 }
 
 // LiveOutputItem is implemented by tool items that can show output while
@@ -197,6 +203,7 @@ func (t *baseToolMessageItem) SetLiveOutput(output string) bool {
 }
 
 var _ Expandable = (*baseToolMessageItem)(nil)
+var _ Hoverable = (*baseToolMessageItem)(nil)
 
 // newBaseToolMessageItem is the internal constructor for base tool message items.
 func newBaseToolMessageItem(
@@ -386,6 +393,7 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		Status:          t.computeStatus(),
 		Elapsed:         t.elapsed(),
 		LiveOutput:      t.liveOutput,
+		Hovered:         t.hovered,
 	})
 }
 
@@ -401,6 +409,8 @@ func (t *baseToolMessageItem) Render(width int) string {
 		key = 2
 	case t.focused:
 		key = 1
+	case t.hovered:
+		key = 3
 	default:
 		key = 0
 	}
@@ -410,11 +420,14 @@ func (t *baseToolMessageItem) Render(width int) string {
 		}
 	}
 	var prefix string
-	if t.isCompact {
+	switch {
+	case t.isCompact:
 		prefix = t.sty.Messages.ToolCallCompact.Render()
-	} else if t.focused {
+	case t.focused:
 		prefix = t.sty.Messages.ToolCallFocused.Render()
-	} else {
+	case t.hovered:
+		prefix = t.sty.Messages.ToolCallHovered.Render()
+	default:
 		prefix = t.sty.Messages.ToolCallBlurred.Render()
 	}
 	lines := strings.Split(t.RawRender(width), "\n")
@@ -422,6 +435,9 @@ func (t *baseToolMessageItem) Render(width int) string {
 		lines[i] = prefix + ln
 	}
 	out := strings.Join(lines, "\n")
+	if t.hovered && !t.isCompact {
+		out = addHoverHint(t.sty, out, width)
+	}
 	if useCache {
 		t.setCachedPrefixedRender(out, width, key)
 	}
@@ -558,6 +574,42 @@ func (t *baseToolMessageItem) ToggleExpanded() bool {
 // HandleMouseClick implements MouseClickable.
 func (t *baseToolMessageItem) HandleMouseClick(btn ansi.MouseButton, x, y int) bool {
 	return btn == ansi.MouseLeft
+}
+
+// SetHovered implements [Hoverable]. Hover changes only the card's accent
+// and footer hint, so the layout (and the card's width) stays put.
+func (t *baseToolMessageItem) SetHovered(hovered bool) bool {
+	if t.hovered == hovered {
+		return false
+	}
+	t.hovered = hovered
+	// The prefixed render cache is keyed by hover state, but the footer
+	// hint is appended after prefixing, so drop both caches to be safe.
+	t.clearCache()
+	t.Bump()
+	return true
+}
+
+// hoverHint is appended to the last line of a hovered card's output. Keeping
+// it on the existing footer line means hovering never changes the card's
+// height, so the transcript below does not jump.
+const hoverHint = " · click to expand"
+
+// addHoverHint appends the hover affordance to the last line of a rendered
+// card, truncating that line if it is too wide. Lines are ANSI-aware.
+func addHoverHint(sty *styles.Styles, rendered string, width int) string {
+	hint := sty.Tool.HoverHint.Render(hoverHint)
+	hintWidth := lipgloss.Width(hint)
+	if hintWidth >= width || width <= 0 {
+		return rendered
+	}
+	lines := strings.Split(rendered, "\n")
+	last := lines[len(lines)-1]
+	if lipgloss.Width(last)+hintWidth > width {
+		last = ansi.Truncate(last, max(width-hintWidth, 0), "…")
+	}
+	lines[len(lines)-1] = last + hint
+	return strings.Join(lines, "\n")
 }
 
 // HandleKeyEvent implements KeyEventHandler.
@@ -837,8 +889,11 @@ func toolHeader(sty *styles.Styles, status ToolStatus, name string, width int, o
 // toolHeaderPrefix returns the styled "● ToolName " that leads a tool header.
 func toolHeaderPrefix(sty *styles.Styles, status ToolStatus, name string, opts *ToolRenderOpts) string {
 	nameStyle := sty.Tool.NameNormal
-	if opts != nil && opts.Compact {
+	switch {
+	case opts != nil && opts.Compact:
 		nameStyle = sty.Tool.NameNested
+	case opts != nil && opts.Hovered:
+		nameStyle = sty.Tool.NameHovered
 	}
 	return fmt.Sprintf("%s %s ", toolIcon(sty, status), nameStyle.Render(name))
 }

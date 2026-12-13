@@ -342,6 +342,7 @@ type Styles struct {
 		ErrorTitle       lipgloss.Style
 		ErrorDetails     lipgloss.Style
 		ToolCallFocused  lipgloss.Style
+		ToolCallHovered  lipgloss.Style
 		ToolCallCompact  lipgloss.Style
 		ToolCallBlurred  lipgloss.Style
 
@@ -382,8 +383,9 @@ type Styles struct {
 		IconCancelled lipgloss.Style
 
 		// Tool name styles
-		NameNormal lipgloss.Style // Top-level tool name
-		NameNested lipgloss.Style // Nested child tool name (inside Agent/Agentic Fetch)
+		NameNormal  lipgloss.Style // Top-level tool name
+		NameNested  lipgloss.Style // Nested child tool name (inside Agent/Agentic Fetch)
+		NameHovered lipgloss.Style // Top-level tool name under the pointer
 
 		// Parameter list styles
 		ParamMain   lipgloss.Style
@@ -483,6 +485,9 @@ type Styles struct {
 		ResultTruncation lipgloss.Style // "… and N more" truncation line
 		ResultItemName   lipgloss.Style // Item name (left column in result lists)
 		ResultItemDesc   lipgloss.Style // Item description (right column)
+
+		// Hover affordances.
+		HoverHint lipgloss.Style // "click to expand" suffix on a hovered card
 	}
 
 	// Dialog styles

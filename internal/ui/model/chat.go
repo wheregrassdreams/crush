@@ -107,6 +107,15 @@ type Chat struct {
 	lastClickY    int
 	clickCount    int
 
+	// Hover state: the item under the pointer and the pointer cell within
+	// the chat viewport (used to place the tooltip). hoverItem is -1 when
+	// nothing is hovered. hoverID guards against the item being removed
+	// while the pointer rests on it.
+	hoverItem int
+	hoverID   string
+	hoverX    int
+	hoverY    int
+
 	// Pending single click action (delayed to detect double-click)
 	pendingClickID int // Incremented on each click to invalidate old pending clicks
 
@@ -177,6 +186,7 @@ func NewChat(com *common.Common, scrollbarMode string) *Chat {
 	c.list = l
 	c.mouseDownItem = -1
 	c.mouseDragItem = -1
+	c.hoverItem = -1
 	return c
 }
 
@@ -412,6 +422,7 @@ func (m *Chat) Restyle() {
 func (m *Chat) SetMessages(msgs ...chat.MessageItem) tea.Cmd {
 	m.idInxMap = make(map[string]int)
 	m.resetScrollbar() // Reset scrollbar visibility on new session load
+	m.ClearHover()
 
 	items := make([]list.Item, len(msgs))
 	for i, msg := range msgs {
@@ -804,6 +815,7 @@ func (m *Chat) ClearMessages() {
 	m.idInxMap = make(map[string]int)
 	m.resetScrollbar()
 	m.list.SetItems()
+	m.ClearHover()
 	m.ClearMouse()
 }
 
@@ -1056,6 +1068,124 @@ func (m *Chat) HandleMouseDrag(x, y int) bool {
 	m.mouseDragY = itemY
 
 	return true
+}
+
+// IsDragging reports whether a mouse button is down inside the chat, and so
+// whether motion events belong to a selection drag rather than hover.
+func (m *Chat) IsDragging() bool {
+	return m.mouseDown
+}
+
+// HasContent reports whether the chat viewport holds any messages. It is
+// used to decide whether mouse motion tracking is worth enabling.
+func (m *Chat) HasContent() bool {
+	return m.list.Len() > 0
+}
+
+// SetHover updates the chat item under the pointer. It returns whether the
+// hovered target changed, so the caller can skip a repaint when the pointer
+// only moved within the same item. Hovering is disabled while a selection
+// drag is in progress.
+func (m *Chat) SetHover(x, y int) bool {
+	if m.mouseDown || m.list.Len() == 0 {
+		return m.ClearHover()
+	}
+
+	itemIdx, _ := m.list.ItemIndexAtPosition(x, y)
+	var (
+		target   chat.Hoverable
+		targetID string
+	)
+	if itemIdx >= 0 {
+		if item, ok := m.list.ItemAt(itemIdx).(chat.Hoverable); ok {
+			target = item
+			if id, ok := item.(chat.Identifiable); ok {
+				targetID = id.ID()
+			}
+		}
+	}
+
+	// Same target: only the pointer cell moved. Tooltip placement reads it
+	// from RenderState, so the caller can decide to repaint on its own.
+	if target != nil && itemIdx == m.hoverItem && targetID == m.hoverID {
+		m.hoverX, m.hoverY = x, y
+		return false
+	}
+
+	changed := m.clearHoverItem()
+	m.hoverX, m.hoverY = x, y
+	if target != nil {
+		m.hoverItem = itemIdx
+		m.hoverID = targetID
+		if target.SetHovered(true) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ClearHover removes the hover highlight and hides any tooltip. It reports
+// whether anything was hovered.
+func (m *Chat) ClearHover() bool {
+	changed := m.clearHoverItem()
+	m.hoverX, m.hoverY = -1, -1
+	return changed
+}
+
+// clearHoverItem clears the stored item's highlight, guarding against the
+// item having been removed or reordered since it was hovered.
+func (m *Chat) clearHoverItem() bool {
+	if m.hoverItem < 0 {
+		return false
+	}
+	changed := false
+	if item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable); ok {
+		if id, ok := item.(chat.Identifiable); !ok || id.ID() == m.hoverID {
+			changed = item.SetHovered(false)
+		}
+	}
+	m.hoverItem = -1
+	m.hoverID = ""
+	return changed
+}
+
+// HoverTargetAt returns the ID of the hoverable item at the given cell, or
+// "" when the cell is not over one. It lets the UI decide whether a motion
+// event crossed into a different target before the motion throttle would
+// drop it.
+func (m *Chat) HoverTargetAt(x, y int) string {
+	if m.list.Len() == 0 {
+		return ""
+	}
+	itemIdx, _ := m.list.ItemIndexAtPosition(x, y)
+	if itemIdx < 0 {
+		return ""
+	}
+	item, ok := m.list.ItemAt(itemIdx).(chat.Hoverable)
+	if !ok {
+		return ""
+	}
+	if id, ok := item.(chat.Identifiable); ok {
+		return id.ID()
+	}
+	return ""
+}
+
+// HoverTargetID returns the ID of the hovered item when it implements
+// [chat.Hoverable], or "" otherwise. It keys the frame cache so a tooltip is
+// never served for the wrong item.
+func (m *Chat) HoverTargetID() string {
+	if m.hoverItem < 0 {
+		return ""
+	}
+	item, ok := m.list.ItemAt(m.hoverItem).(chat.Hoverable)
+	if !ok {
+		return ""
+	}
+	if id, ok := item.(chat.Identifiable); !ok || id.ID() != m.hoverID {
+		return ""
+	}
+	return m.hoverID
 }
 
 // HasHighlight returns whether there is currently highlighted content.

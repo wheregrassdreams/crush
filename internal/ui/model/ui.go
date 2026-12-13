@@ -231,6 +231,13 @@ type UI struct {
 	// When false, the terminal emulator (or tmux) handles text selection,
 	// copy/paste, right-click, and scrolling instead of Crush.
 	mouseEnabled bool
+	// mouseHover controls whether chat items react to pointer motion. It
+	// requires mouse reporting to be on as well.
+	mouseHover bool
+	// lastHover is when a chat hover update was last applied. Motion events
+	// inside hoverThrottle are dropped so a fast pointer does not flood the
+	// update loop or a remote SSH/tmux link.
+	lastHover time.Time
 
 	focus uiFocusState
 	state uiState
@@ -585,6 +592,8 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	ui.isTransparent = opts.TUI.IsTransparent()
 	// enable mouse support (default on)
 	ui.mouseEnabled = opts.TUI.Mouse == nil || *opts.TUI.Mouse
+	// enable pointer hover tracking (default on)
+	ui.mouseHover = opts.TUI.IsMouseHoverEnabled()
 
 	return ui
 }
@@ -800,6 +809,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.notifyWindowFocused = true
 	case tea.BlurMsg:
 		m.notifyWindowFocused = false
+		m.clearChatHover()
 	case chat.ImageTransmittedMsg:
 		if item := m.chat.MessageItem(msg.ItemID); item != nil {
 			if assistant, ok := item.(*chat.AssistantMessageItem); ok {
@@ -1069,6 +1079,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		// The pointer coordinates and layout are stale after a resize.
+		m.clearChatHover()
 		// Suppress the chat's full-height scan during the resize so a drag
 		// only reflows visible items; it settles (and recomputes) shortly
 		// after the last resize event.
@@ -1098,6 +1110,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Batch(cmds...)
 		}
+
+		// A click starts a selection/focus interaction; it is not hover.
+		m.clearChatHover()
 
 		// Route clicks to inline editors that support mouse interaction.
 		if m.activeInline != nil {
@@ -1163,8 +1178,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMotionMsg:
-		// Pass mouse events to dialogs first if any are open.
+		// Pass mouse events to dialogs first if any are open. Anything
+		// sitting under a dialog is no longer hoverable.
 		if m.dialog.HasDialogs() {
+			m.clearChatHover()
 			m.dialog.Update(msg)
 			return m, tea.Batch(cmds...)
 		}
@@ -1195,30 +1212,40 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch m.state {
 		case uiChat:
-			// Skip chat edge-scrolling when an inline editor is
-			// active to prevent accidental scrolling while hovering
-			// over question forms or other inline components.
-			if m.activeInline == nil || m.focus != uiFocusEditor {
-				if msg.Y <= 0 {
-					m.chat.ScrollBy(-1)
-					if !m.chat.SelectedItemInView() {
-						m.chat.SelectPrev()
-						m.chat.ScrollToSelected()
-					}
-				} else if msg.Y >= m.chat.Height()-1 {
-					m.chat.ScrollBy(1)
-					if !m.chat.SelectedItemInView() {
-						m.chat.SelectNext()
-						m.chat.ScrollToSelected()
+			// A pressed button means this motion belongs to a selection
+			// drag, not to hover. Keep the pre-existing edge-scroll and
+			// drag bookkeeping and leave the hover state alone.
+			if m.chat.IsDragging() {
+				// Skip chat edge-scrolling when an inline editor is
+				// active to prevent accidental scrolling while hovering
+				// over question forms or other inline components.
+				if m.activeInline == nil || m.focus != uiFocusEditor {
+					if msg.Y <= 0 {
+						m.chat.ScrollBy(-1)
+						if !m.chat.SelectedItemInView() {
+							m.chat.SelectPrev()
+							m.chat.ScrollToSelected()
+						}
+					} else if msg.Y >= m.chat.Height()-1 {
+						m.chat.ScrollBy(1)
+						if !m.chat.SelectedItemInView() {
+							m.chat.SelectNext()
+							m.chat.ScrollToSelected()
+						}
 					}
 				}
+
+				x, y := msg.X, msg.Y
+				// Adjust for chat area position
+				x -= m.layout.main.Min.X
+				y -= m.layout.main.Min.Y
+				m.chat.HandleMouseDrag(x, y)
+				return m, tea.Batch(cmds...)
 			}
 
-			x, y := msg.X, msg.Y
-			// Adjust for chat area position
-			x -= m.layout.main.Min.X
-			y -= m.layout.main.Min.Y
-			m.chat.HandleMouseDrag(x, y)
+			// No button held: this is pointer hover (only delivered in
+			// AllMotion mode).
+			m.handleChatHover(msg)
 		}
 
 	case tea.MouseReleaseMsg:
@@ -1264,6 +1291,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case common.CoalescedWheelMsg:
+		// Scrolling moves the content out from under the pointer, so any
+		// hover highlight and tooltip no longer describe what is visible.
+		m.clearChatHover()
+
 		// Route wheel events to active inline editor only when the
 		// mouse is over the editor area, so scrolling over the chat
 		// still scrolls the chat.
@@ -1349,6 +1380,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.KeyPressMsg:
+		// Any keypress dismisses the hover tooltip, matching the usual
+		// tooltip convention.
+		m.clearChatHover()
 		if cmd := m.handleKeyPressMsg(msg); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -3073,18 +3107,79 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 // mouseMode determines the Bubble Tea mouse reporting mode to request for
 // the current frame. When mouse support is disabled via configuration, no
 // mouse mode is requested so the terminal emulator (or tmux) can handle
-// text selection, copy/paste, and scrolling natively. Inline editors and
-// hoverable dialogs need motion events even without a button pressed (e.g.
-// for hover/drag), so they use MouseModeAllMotion; everything else only
-// needs click/drag tracking via MouseModeCellMotion.
-func mouseMode(enabled, wantsMotion bool) tea.MouseMode {
+// text selection, copy/paste, and scrolling natively. Inline editors,
+// hoverable dialogs, and chat hover need motion events even without a
+// button pressed (e.g. for hover/drag), so they use MouseModeAllMotion;
+// everything else only needs click/drag tracking via MouseModeCellMotion.
+//
+// AllMotion is what makes hover possible, but it also means the terminal
+// forwards drags instead of selecting text: native selection then needs
+// Shift (or the mouse support toggle).
+func mouseMode(enabled, wantsMotion, wantsHover bool) tea.MouseMode {
 	switch {
 	case !enabled:
 		return tea.MouseModeNone
-	case wantsMotion:
+	case wantsMotion || wantsHover:
 		return tea.MouseModeAllMotion
 	default:
 		return tea.MouseModeCellMotion
+	}
+}
+
+// hoverThrottle bounds how often pointer motion updates chat hover. Roughly
+// 33 updates per second keeps the highlight and tooltip responsive while
+// sparing a fast pointer (and a remote SSH/tmux link) a message and redraw
+// per cell.
+const hoverThrottle = 30 * time.Millisecond
+
+// wantsChatHover reports whether the current frame should request motion
+// events for chat hover.
+func (m *UI) wantsChatHover() bool {
+	return m.mouseHover && m.state == uiChat && m.chat != nil && m.chat.HasContent() && !m.dialog.HasDialogs()
+}
+
+// handleChatHover maps a motion event to a chat item and updates the hover
+// state. Only the target change forces a repaint; cell changes inside the
+// same card are carried by the chat's render state, and dropped events keep
+// the previous frame. Motion that leaves the chat clears the hover.
+func (m *UI) handleChatHover(msg tea.MouseMotionMsg) {
+	if !m.mouseHover || m.chat == nil {
+		return
+	}
+
+	pt := image.Pt(msg.X, msg.Y)
+	inChat := pt.In(m.layout.main) && !pt.In(m.layout.sidebar)
+	if !inChat {
+		m.clearChatHover()
+		return
+	}
+
+	now := time.Now()
+	x := pt.X - m.layout.main.Min.X
+	y := pt.Y - m.layout.main.Min.Y
+	// Drop intermediate motion while the pointer stays over the same item.
+	// Crossing into another item (or into a gap) is applied immediately so
+	// a fast flick that stops does not leave a stale highlight behind.
+	if !m.lastHover.IsZero() && now.Sub(m.lastHover) < hoverThrottle &&
+		m.chat.HoverTargetAt(x, y) == m.chat.HoverTargetID() {
+		m.markScrollOnly()
+		return
+	}
+	m.lastHover = now
+
+	if m.chat.SetHover(x, y) {
+		m.invalidateFrames()
+	}
+	// Hover is the only thing this update changed; the chat's render state
+	// (including the tooltip cell) keys the cached frames.
+	m.markScrollOnly()
+}
+
+// clearChatHover drops the hover highlight and tooltip, if any.
+func (m *UI) clearChatHover() {
+	m.lastHover = time.Time{}
+	if m.chat != nil && m.chat.ClearHover() {
+		m.invalidateFrames()
 	}
 }
 
@@ -3095,7 +3190,7 @@ func (m *UI) View() tea.View {
 	if !m.isTransparent {
 		v.BackgroundColor = m.com.Styles.Background
 	}
-	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover())
+	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover(), m.wantsChatHover())
 	v.ReportFocus = m.caps.ReportFocusEvents
 	v.WindowTitle = "crush " + home.Short(m.com.Workspace.WorkingDir())
 

@@ -824,6 +824,7 @@ func quickStyle(o quickStyleOpts) Styles {
 
 	s.Tool.NameNormal = base.Foreground(o.info)
 	s.Tool.NameNested = base.Foreground(o.info)
+	s.Tool.NameHovered = base.Foreground(o.primary).Bold(true)
 
 	s.Tool.ParamMain = subtle
 	s.Tool.ParamKey = subtle
@@ -915,6 +916,10 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Tool.ResultTruncation = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
 	s.Tool.ResultItemName = lipgloss.NewStyle().Foreground(o.fgBase)
 	s.Tool.ResultItemDesc = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
+
+	// Hover affordances. The hint shares the footer line, so it needs only
+	// a subtle foreground.
+	s.Tool.HoverHint = lipgloss.NewStyle().Foreground(o.fgMoreSubtle).Italic(true)
 
 	// Buttons
 	s.Button.Focused = lipgloss.NewStyle().Foreground(o.onPrimary).Background(o.button)
@@ -1090,6 +1095,10 @@ func quickStyle(o quickStyleOpts) Styles {
 		BorderStyle(messageFocussedBorder).
 		BorderLeft(true).
 		BorderForeground(o.successMostSubtle)
+	s.Messages.ToolCallHovered = muted.PaddingLeft(1).
+		BorderStyle(messageFocussedBorder).
+		BorderLeft(true).
+		BorderForeground(o.primary)
 	s.Messages.ToolCallBlurred = muted.PaddingLeft(2)
 	// No padding or border for compact tool calls within messages
 	s.Messages.ToolCallCompact = muted

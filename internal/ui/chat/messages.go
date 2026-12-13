@@ -52,6 +52,15 @@ type KeyEventHandler interface {
 	HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd)
 }
 
+// Hoverable is an interface for items that react to the mouse pointer
+// resting over them. It is opt-in: items that do not implement it never
+// become hover targets.
+type Hoverable interface {
+	// SetHovered sets the hovered state and reports whether the item's
+	// rendered output changed.
+	SetHovered(hovered bool) bool
+}
+
 // MessageItem represents a [message.Message] item that can be displayed in the
 // UI and be part of a [list.List] identifiable by a unique ID.
 type MessageItem interface {

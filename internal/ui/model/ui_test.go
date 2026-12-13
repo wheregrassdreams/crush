@@ -32,20 +32,64 @@ func TestMouseMode(t *testing.T) {
 	t.Run("returns no mouse mode when disabled", func(t *testing.T) {
 		t.Parallel()
 
-		require.Equal(t, tea.MouseModeNone, mouseMode(false, false))
-		require.Equal(t, tea.MouseModeNone, mouseMode(false, true))
+		require.Equal(t, tea.MouseModeNone, mouseMode(false, false, false))
+		require.Equal(t, tea.MouseModeNone, mouseMode(false, true, false))
+		require.Equal(t, tea.MouseModeNone, mouseMode(false, false, true))
 	})
 
 	t.Run("returns cell motion when enabled and no inline editor is active", func(t *testing.T) {
 		t.Parallel()
 
-		require.Equal(t, tea.MouseModeCellMotion, mouseMode(true, false))
+		require.Equal(t, tea.MouseModeCellMotion, mouseMode(true, false, false))
 	})
 
 	t.Run("returns all motion when enabled and an inline editor is active", func(t *testing.T) {
 		t.Parallel()
 
-		require.Equal(t, tea.MouseModeAllMotion, mouseMode(true, true))
+		require.Equal(t, tea.MouseModeAllMotion, mouseMode(true, true, false))
+	})
+}
+
+// TestMouseModeHover covers the chat-hover reason for AllMotion: motion
+// tracking is required for the pointer to reach the chat at all, and it is
+// only requested when hover is enabled and there is chat content.
+func TestMouseModeHover(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hover requests all motion", func(t *testing.T) {
+		t.Parallel()
+
+		require.Equal(t, tea.MouseModeAllMotion, mouseMode(true, false, true))
+		require.Equal(t, tea.MouseModeAllMotion, mouseMode(true, true, true))
+	})
+
+	t.Run("disabled mouse wins over hover", func(t *testing.T) {
+		t.Parallel()
+
+		require.Equal(t, tea.MouseModeNone, mouseMode(false, false, true))
+	})
+
+	t.Run("hover needs chat content", func(t *testing.T) {
+		t.Parallel()
+
+		u := newTestUI()
+		u.dialog = dialog.NewOverlay()
+		u.mouseHover = true
+		u.chat.ClearMessages()
+		require.False(t, u.wantsChatHover(), "an empty chat needs no motion events")
+
+		u.chat.SetMessages(testMessageItem{id: "m", text: "hello"})
+		require.True(t, u.wantsChatHover())
+	})
+
+	t.Run("hover disabled by config", func(t *testing.T) {
+		t.Parallel()
+
+		u := newTestUI()
+		u.dialog = dialog.NewOverlay()
+		u.mouseHover = false
+		u.chat.SetMessages(testMessageItem{id: "m", text: "hello"})
+		require.False(t, u.wantsChatHover())
 	})
 }
 
