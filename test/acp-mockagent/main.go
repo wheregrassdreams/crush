@@ -35,6 +35,20 @@ var models = []struct{ id, name string }{
 // runs get plain answers so the frontend shows real conversation text.
 var metaEcho = envOr("ACP_MOCK_META", "") == "1"
 
+// agentName is the implementation name reported in initialize.
+// ACP_MOCK_AGENT_NAME changes it so a client can exercise profile detection.
+var agentName = envOr("ACP_MOCK_AGENT_NAME", "mockagent")
+
+// initializeMeta is the response _meta. ACP_MOCK_META=1 plus
+// ACP_MOCK_NATIVE_QUEUE=1 makes the agent echo the queue extension, which is
+// the only way a client may enable native queueing.
+var initializeMeta = func() acp.Meta {
+	if os.Getenv("ACP_MOCK_META") != "1" || os.Getenv("ACP_MOCK_NATIVE_QUEUE") != "1" {
+		return nil
+	}
+	return acp.Meta{"crush": []byte(`{"extensions":["queue"]}`)}
+}()
+
 // chunkDelay paces the streamed reply so clients can be cancelled mid-turn.
 var chunkDelay = time.Duration(envInt("ACP_MOCK_CHUNK_DELAY_MS", 20)) * time.Millisecond
 
@@ -103,7 +117,8 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 	}
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
-		AgentInfo:       &acp.Implementation{Name: "mockagent", Version: "0.1.0"},
+		Meta:            initializeMeta,
+		AgentInfo:       &acp.Implementation{Name: agentName, Version: "0.1.0"},
 		AgentCapabilities: acp.AgentCapabilities{
 			LoadSession:         true,
 			SessionCapabilities: caps,

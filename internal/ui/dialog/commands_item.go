@@ -17,14 +17,19 @@ type CommandItem struct {
 	title       string
 	shortcut    string
 	description string
-	action      Action
-	aliases     []string
-	t           *styles.Styles
-	m           fuzzy.Match
-	cache       map[int]string
-	focused     bool
-	hovered     bool
-	hideInfo    bool
+	// badge labels the item's group in the info column, e.g. "skill".
+	badge string
+	// group is an optional heading rendered above this item. It is set on
+	// the first item of each agent-command group only.
+	group    string
+	action   Action
+	aliases  []string
+	t        *styles.Styles
+	m        fuzzy.Match
+	cache    map[int]string
+	focused  bool
+	hovered  bool
+	hideInfo bool
 }
 
 var _ ListItem = &CommandItem{Versioned: list.NewVersioned()}
@@ -54,11 +59,28 @@ func (c *CommandItem) WithDescription(desc string) *CommandItem {
 	return c
 }
 
+// WithBadge sets the short label shown in the item's info column, such as
+// "skill". It stays visible when the shortcut column is hidden for width.
+func (c *CommandItem) WithBadge(badge string) *CommandItem {
+	c.badge = badge
+	return c
+}
+
+// WithGroup sets a heading rendered above this item, grouping it with the
+// rows that follow under the same label.
+func (c *CommandItem) WithGroup(label string) *CommandItem {
+	c.group = label
+	return c
+}
+
 // Filter implements ListItem.
 func (c *CommandItem) Filter() string {
 	base := c.title
 	if len(c.aliases) > 0 {
 		base = c.title + " " + strings.Join(c.aliases, " ")
+	}
+	if c.badge != "" {
+		base += " " + c.badge
 	}
 	if c.description != "" {
 		base = base + " " + c.description
@@ -117,8 +139,15 @@ func (c *CommandItem) Shortcut() string {
 	return c.shortcut
 }
 
-// InfoText implements infoColumnItem; the command shortcut is its info.
+// InfoText implements infoColumnItem; the command shortcut is its info,
+// with a badge (e.g. "skill") taking precedence when both exist.
 func (c *CommandItem) InfoText() string {
+	if c.badge != "" && c.shortcut != "" {
+		return c.badge + " " + c.shortcut
+	}
+	if c.badge != "" {
+		return c.badge
+	}
 	return c.shortcut
 }
 
@@ -145,9 +174,12 @@ func (c *CommandItem) Render(width int) string {
 		InfoTextBlurred: c.t.Dialog.ListItem.InfoBlurred,
 		InfoTextFocused: c.t.Dialog.ListItem.InfoFocused,
 	}
-	shortcut := c.shortcut
+	shortcut := c.InfoText()
 	if c.hideInfo {
-		shortcut = ""
+		// The badge is still the one thing worth keeping: it tells the
+		// reader this row is a skill even when the info column is too
+		// narrow for shortcut hints.
+		shortcut = c.badge
 	}
 	rendered := renderItem(styles, c.title, shortcut, c.focused, hovered, width, c.cache, &c.m)
 	if c.description != "" {
@@ -165,6 +197,10 @@ func (c *CommandItem) Render(width int) string {
 			description = " "
 		}
 		rendered = lipgloss.JoinVertical(lipgloss.Left, rendered, descStyle.Render(description+gap))
+	}
+	if c.group != "" {
+		heading := c.t.Dialog.SecondaryText.Bold(true).Render(c.group)
+		rendered = lipgloss.JoinVertical(lipgloss.Left, heading, rendered)
 	}
 	return rendered
 }

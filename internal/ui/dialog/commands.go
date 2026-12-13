@@ -75,6 +75,10 @@ type Commands struct {
 	// agentCommands are the slash commands the connected agent advertises
 	// for the session shown here.
 	agentCommands []workspace.AgentCommand
+	// skillPrefix is the profile's command prefix for skills, empty when
+	// the profile has none. It only changes display; insertion always
+	// uses the advertised name.
+	skillPrefix string
 }
 
 var _ Dialog = (*Commands)(nil)
@@ -83,8 +87,12 @@ var _ Dialog = (*Commands)(nil)
 // background color is currently off on screen.
 func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, transparent bool, customCommands []commands.CustomCommand) (*Commands, error) {
 	var agentCommands []workspace.AgentCommand
+	var skillPrefix string
 	if host, ok := com.Workspace.(workspace.CommandHost); ok {
 		agentCommands = host.Commands(sessionID)
+	}
+	if profile, ok := com.Workspace.(workspace.AgentProfileHost); ok {
+		skillPrefix = profile.AgentSkillPrefix()
 	}
 
 	c := &Commands{
@@ -97,6 +105,7 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 		transparent:    transparent,
 		customCommands: customCommands,
 		agentCommands:  agentCommands,
+		skillPrefix:    skillPrefix,
 	}
 
 	help := help.New()
@@ -431,32 +440,7 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, NewCommandHintItem(c.com.Styles, "agent_hint",
 			"Agent commands appear after the first message.", "agent", "/"))
 	}
-	// Selecting an agent command only fills the composer: execution stays
-	// with the agent, which may prompt for input the frontend cannot know
-	// about.
-	for _, cmd := range c.agentCommands {
-		if cmd.Name == "" {
-			continue
-		}
-		item := NewCommandItem(c.com.Styles, "agent_"+cmd.Name, "/"+cmd.Name, "", ActionInsertCommand{
-			Text: "/" + cmd.Name + " ",
-		})
-		// The agent's argument hint is the only guidance the frontend has
-		// for what belongs after the command, so show it next to the
-		// description rather than hiding it in the protocol.
-		desc := cmd.Description
-		if cmd.Hint != "" {
-			if desc != "" {
-				desc += " · " + cmd.Hint
-			} else {
-				desc = cmd.Hint
-			}
-		}
-		if desc != "" {
-			item = item.WithDescription(desc)
-		}
-		commands = append(commands, item)
-	}
+	commands = append(commands, c.agentCommandItems()...)
 
 	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
 	commands = append(commands,
@@ -483,7 +467,7 @@ func (c *Commands) defaultCommands() []ListItem {
 	// initialize handshake to report. It is a local note: nothing is sent
 	// to the agent.
 	if _, ok := c.com.Workspace.(workspace.AgentProfileHost); ok {
-		commands = append(commands, NewCommandItem(c.com.Styles, "agent_identity", "Agent", "", ActionShowAgentIdentity{}))
+		commands = append(commands, NewCommandItem(c.com.Styles, "show_agent_identity", "Agent", "", ActionShowAgentIdentity{}))
 	}
 
 	cfg := c.com.Config()
@@ -548,6 +532,60 @@ func (c *Commands) defaultCommands() []ListItem {
 	)
 
 	return commands
+}
+
+// agentCommandItems builds the palette rows for the agent-advertised
+// commands. They are grouped by kind: skills (a profile-declared prefix) and
+// plain agent commands. Only the display name loses the prefix; the inserted
+// text keeps the exact advertised name, because the agent executes it.
+func (c *Commands) agentCommandItems() []*CommandItem {
+	items := make([]*CommandItem, 0, len(c.agentCommands))
+	group := ""
+	for _, cmd := range c.agentCommands {
+		if cmd.Name == "" {
+			continue
+		}
+		display := cmd.Name
+		label := "Agent commands"
+		badge := ""
+		if prefix := c.skillPrefix; prefix != "" && strings.HasPrefix(cmd.Name, prefix) {
+			if stripped := strings.TrimPrefix(cmd.Name, prefix); stripped != "" {
+				display = stripped
+				label = "Skills"
+				badge = "skill"
+			}
+		}
+
+		item := NewCommandItem(c.com.Styles, "agent_"+cmd.Name, "/"+display, "", ActionInsertCommand{
+			// The agent must receive exactly what it advertised.
+			Text: "/" + cmd.Name + " ",
+		})
+		if badge != "" {
+			item = item.WithBadge(badge)
+		}
+		// The agent's argument hint is the only guidance the frontend has
+		// for what belongs after the command, so show it next to the
+		// description rather than hiding it in the protocol.
+		desc := cmd.Description
+		if cmd.Hint != "" {
+			if desc != "" {
+				desc += " · " + cmd.Hint
+			} else {
+				desc = cmd.Hint
+			}
+		}
+		if desc != "" {
+			item = item.WithDescription(desc)
+		}
+		// A heading opens each contiguous group, keeping the list flat
+		// while still separating skills from ordinary commands.
+		if label != group {
+			item = item.WithGroup(label)
+			group = label
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 // SetCustomCommands sets the custom commands and refreshes the view if user commands are currently displayed.

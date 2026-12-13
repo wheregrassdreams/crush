@@ -50,6 +50,19 @@ a state-only patch 1.5 seconds later that turns the first child into
 "needs action". A client that merges patches keeps the title; one that resets
 on every update loses it. This exercises the sidebar's Agents section.
 
+||||||| parent of b82282f (feat(ui): group agent commands and badge skills)
+
+## Identity and extension knobs
+
+- `ACP_MOCK_AGENT_NAME` changes the `agentInfo.name` reported in
+  `initialize` (default `mockagent`). Use it to exercise profile detection,
+  e.g. `dsh`.
+- `ACP_MOCK_META=1` turns on the protocol echo used by the tests.
+- `ACP_MOCK_NATIVE_QUEUE=1`, together with `ACP_MOCK_META=1`, adds
+  `_meta: {"crush": {"extensions": ["queue"]}}` to the initialize response.
+  That echo is the only way a client may enable native queueing; the name
+  alone never does.
+
 ## Build and run
 
 ```sh
