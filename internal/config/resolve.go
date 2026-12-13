@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/env"
-	"github.com/charmbracelet/crush/internal/shell"
+	"github.com/charmbracelet/crush/internal/envexpand"
 )
 
 // resolveTimeout bounds how long a single ResolveValue call may spend
@@ -33,7 +33,7 @@ func IdentityResolver() VariableResolver {
 }
 
 // Expander is the single-value shell expansion seam used by
-// shellVariableResolver. Production wires it to shell.ExpandValueInDir;
+// shellVariableResolver. Production wires it to envexpand.ExpandValueInDir;
 // tests can inject a fake via WithExpander.
 type Expander func(ctx context.Context, value string, env []string) (string, error)
 
@@ -70,17 +70,16 @@ type shellVariableResolver struct {
 }
 
 // NewShellVariableResolver returns a VariableResolver that delegates to
-// the embedded shell (the same interpreter used by the bash tool and
-// hooks). Supported constructs match shell.ExpandValue: $VAR, ${VAR},
-// ${VAR:-default}, $(command), quoting, and escapes. Unset variables
-// expand to the empty string by default, matching bash; use
-// ${VAR:?message} to require a value and fail loudly when it is missing.
-// The stricter "unset is always an error" mode is gated globally by
-// shell.NoUnset.
+// envexpand, a self-contained implementation of $VAR and $(...) expansion
+// that does not need the agent shell interpreter. Supported constructs
+// match envexpand.ExpandValue: $VAR, ${VAR}, ${VAR:-default}, $(command),
+// quoting, and escapes. Unset variables expand to the empty string by
+// default, matching bash; use ${VAR:?message} to require a value and fail
+// loudly when it is missing.
 func NewShellVariableResolver(e env.Env, opts ...ShellResolverOption) VariableResolver {
 	r := &shellVariableResolver{env: e}
 	r.expand = func(ctx context.Context, value string, env []string) (string, error) {
-		return shell.ExpandValueInDir(ctx, value, r.dir, env)
+		return envexpand.ExpandValueInDir(ctx, value, r.dir, env)
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -97,9 +96,7 @@ func NewShellVariableResolver(e env.Env, opts ...ShellResolverOption) VariableRe
 // Unset variables expand to the empty string by default, matching bash.
 // Command-substitution failures are always a hard error. Required
 // credentials should use ${VAR:?message} so a missing variable fails
-// loudly at load time instead of quietly resolving to empty. Global
-// strict mode is available via shell.NoUnset for callers that want the
-// old nounset-on behaviour back.
+// loudly at load time instead of quietly resolving to empty.
 func (r *shellVariableResolver) ResolveValue(value string) (string, error) {
 	// Preserve the historical backward-compat contract: a lone "$" is a
 	// malformed config value, not a legal literal. The underlying shell
@@ -120,7 +117,7 @@ func (r *shellVariableResolver) ResolveValue(value string) (string, error) {
 }
 
 // maxResolveErrBytes bounds the size of the inner error message surfaced
-// from a resolution failure. Defense-in-depth on top of shell.ExpandValue's
+// from a resolution failure. Defense-in-depth on top of envexpand.ExpandValue's
 // own stderr budget: a custom Expander injected via WithExpander, or any
 // future non-shell error path, must still produce a user-safe message.
 const maxResolveErrBytes = 512
@@ -169,7 +166,7 @@ func (e *resolveError) Unwrap() error { return e.inner }
 
 // scrubErrorMessage bounds the message to maxResolveErrBytes bytes and
 // replaces non-printable bytes (anything outside ASCII printable, tab, or
-// newline) with '?'. Mirrors shell.sanitizeStderr but operates on a
+// newline) with '?'. Mirrors envexpand.sanitizeStderr but operates on a
 // string rather than raw command stderr and runs at the config layer,
 // so arbitrary Expander error text is also sanitized.
 func scrubErrorMessage(s string) string {
