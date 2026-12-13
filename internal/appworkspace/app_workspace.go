@@ -1,4 +1,4 @@
-package workspace
+package appworkspace
 
 import (
 	"context"
@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
+	"github.com/charmbracelet/crush/internal/workspace"
 )
 
 // AppWorkspace implements the Workspace interface by delegating
@@ -120,7 +121,7 @@ func (w *AppWorkspace) AgentRunChannel(ctx context.Context, channel, sessionID, 
 	return err
 }
 
-func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string)) (ShellCommandResponse, error) {
+func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string)) (workspace.ShellCommandResponse, error) {
 	var persist shell.PersistFunc
 	if sessionID != "" {
 		persist = func(cmd, output string, exitCode int) error {
@@ -145,7 +146,7 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 	}
 
 	if err != nil && onProgress == nil {
-		return ShellCommandResponse{}, err
+		return workspace.ShellCommandResponse{}, err
 	}
 
 	// Persist if we used the streaming path (persist wasn't called by RunAndPersist).
@@ -155,7 +156,7 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 		}
 	}
 
-	return ShellCommandResponse{
+	return workspace.ShellCommandResponse{
 		Output:   result.Output,
 		ExitCode: result.ExitCode,
 	}, nil
@@ -181,12 +182,12 @@ func (w *AppWorkspace) AgentIsSessionBusy(sessionID string) bool {
 	return w.app.Agent().IsSessionBusy(sessionID)
 }
 
-func (w *AppWorkspace) AgentModel() AgentModel {
+func (w *AppWorkspace) AgentModel() workspace.AgentModel {
 	if w.app.Agent() == nil {
-		return AgentModel{}
+		return workspace.AgentModel{}
 	}
 	m := w.app.Agent().Model()
-	return AgentModel{
+	return workspace.AgentModel{
 		Agent:      w.app.Agent().MainAgent(),
 		CatwalkCfg: m.CatwalkCfg,
 		ModelCfg:   m.ModelCfg,
@@ -199,7 +200,7 @@ func (w *AppWorkspace) AgentIsReady() bool {
 
 func (w *AppWorkspace) AgentReadyErr() error {
 	if w.app.Agent() == nil {
-		return ErrAgentNotInitialized
+		return workspace.ErrAgentNotInitialized
 	}
 	return nil
 }
@@ -395,8 +396,8 @@ func (w *AppWorkspace) MCPSetServerConfigDisabled(ctx context.Context, name stri
 
 // MCPTransportSupport reports that the local runtime supports every
 // transport.
-func (w *AppWorkspace) MCPTransportSupport() MCPTransportSupport {
-	return MCPTransportSupport{Stdio: true, HTTP: true, SSE: true}
+func (w *AppWorkspace) MCPTransportSupport() workspace.MCPTransportSupport {
+	return workspace.MCPTransportSupport{Stdio: true, HTTP: true, SSE: true}
 }
 
 // -- Lifecycle --
@@ -420,4 +421,4 @@ func (w *AppWorkspace) Store() *config.ConfigStore {
 }
 
 // Compile-time check that AppWorkspace implements Workspace.
-var _ Workspace = (*AppWorkspace)(nil)
+var _ workspace.Workspace = (*AppWorkspace)(nil)

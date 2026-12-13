@@ -10,27 +10,19 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/shell"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 const (
-	JobOutputToolName = "job_output"
+	JobOutputToolName = toolmeta.JobOutputToolName
 )
 
 //go:embed job_output.md
 var jobOutputDescription string
 
-type JobOutputParams struct {
-	ShellID string `json:"shell_id" description:"The ID of the background shell to retrieve output from"`
-	Wait    bool   `json:"wait" description:"If true, block until the background shell completes before returning output"`
-}
+type JobOutputParams = toolmeta.JobOutputParams
 
-type JobOutputResponseMetadata struct {
-	ShellID          string `json:"shell_id"`
-	Command          string `json:"command"`
-	Description      string `json:"description"`
-	Done             bool   `json:"done"`
-	WorkingDirectory string `json:"working_directory"`
-}
+type JobOutputResponseMetadata = toolmeta.JobOutputResponseMetadata
 
 func NewJobOutputTool(spillDir string, progress pubsub.Publisher[ToolProgress]) fantasy.AgentTool {
 	return fantasy.NewAgentTool(

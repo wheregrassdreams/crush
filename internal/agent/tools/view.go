@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/crush/internal/filetracker"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/skills"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed view.md.tpl
@@ -42,35 +43,21 @@ func viewDescription() string {
 	})
 }
 
-type ViewParams struct {
-	FilePath string `json:"file_path" description:"The path to the file to read"`
-	Offset   int    `json:"offset,omitempty" description:"The line number to start reading from (0-based)"`
-	Limit    int    `json:"limit,omitempty" description:"The number of lines to read (defaults to 200)"`
-}
+type ViewParams = toolmeta.ViewParams
 
-type ViewPermissionsParams struct {
-	FilePath string `json:"file_path"`
-	Offset   int    `json:"offset"`
-	Limit    int    `json:"limit"`
-}
+type ViewPermissionsParams = toolmeta.ViewPermissionsParams
 
-type ViewResourceType string
+type ViewResourceType = toolmeta.ViewResourceType
 
 const (
-	ViewResourceUnset ViewResourceType = ""
-	ViewResourceSkill ViewResourceType = "skill"
+	ViewResourceUnset = toolmeta.ViewResourceUnset
+	ViewResourceSkill = toolmeta.ViewResourceSkill
 )
 
-type ViewResponseMetadata struct {
-	FilePath            string           `json:"file_path"`
-	Content             string           `json:"content"`
-	ResourceType        ViewResourceType `json:"resource_type,omitempty"`
-	ResourceName        string           `json:"resource_name,omitempty"`
-	ResourceDescription string           `json:"resource_description,omitempty"`
-}
+type ViewResponseMetadata = toolmeta.ViewResponseMetadata
 
 const (
-	ViewToolName     = "view"
+	ViewToolName     = toolmeta.ViewToolName
 	MaxViewSize      = 200 * 1024 // 200KB
 	DefaultReadLimit = 200
 	MaxLineLength    = 2000

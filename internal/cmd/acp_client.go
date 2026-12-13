@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/charmbracelet/crush/internal/acp"
+	acp "github.com/charmbracelet/crush/internal/acpclient"
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/spf13/cobra"
 )

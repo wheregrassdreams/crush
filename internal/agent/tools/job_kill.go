@@ -7,24 +7,19 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/shell"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 const (
-	JobKillToolName = "job_kill"
+	JobKillToolName = toolmeta.JobKillToolName
 )
 
 //go:embed job_kill.md
 var jobKillDescription string
 
-type JobKillParams struct {
-	ShellID string `json:"shell_id" description:"The ID of the background shell to terminate"`
-}
+type JobKillParams = toolmeta.JobKillParams
 
-type JobKillResponseMetadata struct {
-	ShellID     string `json:"shell_id"`
-	Command     string `json:"command"`
-	Description string `json:"description"`
-}
+type JobKillResponseMetadata = toolmeta.JobKillResponseMetadata
 
 func NewJobKillTool() fantasy.AgentTool {
 	return fantasy.NewAgentTool(

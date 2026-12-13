@@ -18,6 +18,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed templates/agent_dispatch_tool.md
@@ -30,9 +31,9 @@ var agentSendToolDescription string
 var agentStopToolDescription string
 
 const (
-	AgentDispatchToolName = "agent_dispatch"
-	AgentSendToolName     = "agent_send"
-	AgentStopToolName     = "agent_stop"
+	AgentDispatchToolName = toolmeta.AgentDispatchToolName
+	AgentSendToolName     = toolmeta.AgentSendToolName
+	AgentStopToolName     = toolmeta.AgentStopToolName
 )
 
 // stopForShutdown is the stop reason used when Crush itself is quitting.
@@ -41,63 +42,15 @@ const (
 // interrupted instead.
 const stopForShutdown = "Crush is shutting down"
 
-type AgentDispatchParams struct {
-	Prompt string `json:"prompt" description:"The task for the subagent to perform"`
-	Label  string `json:"label" description:"A short label for this subagent's scope; the result returns the name to address it by"`
-	Access string `json:"access,omitempty" description:"\"read\" (default) for a subagent that can only inspect the codebase, or \"write\" for one that can also edit files"`
+type AgentDispatchParams = toolmeta.AgentDispatchParams
 
-	// Model override. When none of these is given the subagent runs on the
-	// session's subagent model with its configured settings.
-	Model     string `json:"model,omitempty" description:"The model ID for this subagent, as used by the provider API. Omit provider to use the parent agent's provider. Other settings default to the model's own"`
-	Provider  string `json:"provider,omitempty" description:"The provider ID for the overridden model; requires model. Defaults to the parent agent's provider when only model is given"`
-	Reasoning string `json:"reasoning,omitempty" description:"How hard the subagent reasons: one of the values listed in brackets after its model. Defaults to the model's own"`
-}
+type AgentSendResponseMetadata = toolmeta.AgentSendResponseMetadata
 
-// AgentSendResponseMetadata tells the UI which subagent a message went to,
-// and whether it restarted a finished one, so the transcript can show that
-// subagent as working again.
-type AgentSendResponseMetadata struct {
-	Label    string `json:"label"`
-	Reopened bool   `json:"reopened,omitempty"`
-	// Set when the message moved the subagent to another model, so a
-	// restart resumes it there.
-	Model     string `json:"model,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	Reasoning string `json:"reasoning,omitempty"`
-	RunModel  string `json:"run_model,omitempty"`
-}
+type AgentDispatchResponseMetadata = toolmeta.AgentDispatchResponseMetadata
 
-// AgentDispatchResponseMetadata records a started dispatch's override as the
-// call asked for it, with the provider resolved, so a resume after restart
-// runs on the same provider whatever the session's model is by then.
-type AgentDispatchResponseMetadata struct {
-	Label     string `json:"label"`
-	Model     string `json:"model,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	Reasoning string `json:"reasoning,omitempty"`
-	// RunModel is provider/model for display; rehydration ignores it.
-	RunModel string `json:"run_model,omitempty"`
-}
+type AgentSendParams = toolmeta.AgentSendParams
 
-type AgentSendParams struct {
-	Label   string `json:"label" description:"The name of the subagent to send to, as returned when it was created"`
-	Message string `json:"message" description:"The message to deliver to that subagent"`
-
-	// Model switch, for a subagent that is not running. Same meaning as on
-	// agent_dispatch; the subagent keeps its session.
-	Model     string `json:"model,omitempty" description:"Move the subagent to this model before delivering, keeping its session. Only for a subagent that is not running. Same IDs as agent_dispatch's model list"`
-	Provider  string `json:"provider,omitempty" description:"The provider ID for model; requires model. Defaults to the parent agent's provider"`
-	Reasoning string `json:"reasoning,omitempty" description:"How hard the subagent reasons on its new model: one of the values in agent_dispatch's model list"`
-}
-
-func (p AgentSendParams) switchesModel() bool {
-	return strings.TrimSpace(p.Model) != "" || strings.TrimSpace(p.Provider) != "" || strings.TrimSpace(p.Reasoning) != ""
-}
-
-type AgentStopParams struct {
-	Label  string `json:"label" description:"The name of the subagent to stop, as returned when it was created"`
-	Reason string `json:"reason,omitempty" description:"Why it is being stopped; recorded in its report"`
-}
+type AgentStopParams = toolmeta.AgentStopParams
 
 // dispatchState is where a dispatched subagent is in its life.
 type dispatchState int
@@ -117,16 +70,15 @@ const reportArrivesOnItsOwn = " The report arrives on its own and wakes you, so 
 	" anything that does not need it, then end your turn. Do not sleep or" +
 	" check agent_status to wait for it."
 
-// SubagentState is a subagent's state as agent_status reports it.
-type SubagentState string
+type SubagentState = toolmeta.SubagentState
 
 const (
-	SubagentRunning     SubagentState = "running"
-	SubagentStopping    SubagentState = "stopping"
-	SubagentFinished    SubagentState = "finished"
-	SubagentFailed      SubagentState = "failed"
-	SubagentStopped     SubagentState = "stopped"
-	SubagentInterrupted SubagentState = "interrupted"
+	SubagentRunning     = toolmeta.SubagentRunning
+	SubagentStopping    = toolmeta.SubagentStopping
+	SubagentFinished    = toolmeta.SubagentFinished
+	SubagentFailed      = toolmeta.SubagentFailed
+	SubagentStopped     = toolmeta.SubagentStopped
+	SubagentInterrupted = toolmeta.SubagentInterrupted
 )
 
 func (s dispatchState) reported() SubagentState {
@@ -710,7 +662,7 @@ func (c *coordinator) agentSendTool(parentModel func() Model) fantasy.AgentTool 
 				entry = rebuilt
 			}
 
-			if params.switchesModel() {
+			if params.SwitchesModel() {
 				return c.sendOnNewModel(ctx, entry, params, parentModel()), nil
 			}
 

@@ -475,6 +475,7 @@ type Options struct {
 	PinentryCacheTimeout *int                 `json:"pinentry_cache_timeout,omitempty" jsonschema:"description=Seconds Crush keeps an entered GPG passphrase in memory so repeated signing operations do not re-prompt. 0 (the default) disables it; gpg-agent's own cache applies regardless.,default=0,example=300"`
 	Prompts              PromptPaths          `json:"prompts,omitempty" jsonschema:"description=Files that replace Crush's built-in prompts\\, keyed by prompt name. A replacement is used verbatim\\, so anything the built-in template injected (skills\\, context files\\, MCP status) is lost unless the replacement asks for it too."`
 	Experimental         *ExperimentalOptions `json:"experimental,omitempty" jsonschema:"description=Experimental features. They are unfinished and may change or be removed in any release."`
+	ACP                  *ACPOptions          `json:"acp,omitempty" jsonschema:"description=ACP agent configuration. The TUI runs against an external Agent Client Protocol agent."`
 	Coreutils            CoreutilsMode        `json:"coreutils,omitempty" jsonschema:"description=How core utilities run in Crush shells.,enum=turtle,enum=system,enum=auto,enum=off,default=auto"`
 }
 
@@ -501,6 +502,13 @@ func (o *Options) GetCoreutils() CoreutilsMode {
 		return DefaultCoreutils
 	}
 	return o.Coreutils
+}
+
+// ACPOptions names the external Agent Client Protocol agent the TUI talks
+// to. The command-line flag and CRUSH_ACP_AGENT override these values.
+type ACPOptions struct {
+	Agent string   `json:"agent,omitempty" jsonschema:"description=Path to the ACP agent binary the TUI runs against,example=crush-acp,example=/usr/local/bin/claude-code-acp"`
+	Args  []string `json:"args,omitempty" jsonschema:"description=Arguments passed to the ACP agent binary,example=--verbose"`
 }
 
 // ExperimentalOptions holds unfinished features. Each mirrors an environment

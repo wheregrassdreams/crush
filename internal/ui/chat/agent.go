@@ -8,8 +8,8 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/tree"
-	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -76,10 +76,10 @@ func NewAgentToolMessageItem(
 // call. The tool call arrives with its input still streaming, so the label is
 // re-read on every update until it parses rather than once at construction.
 func (a *AgentToolMessageItem) parseDispatchLabel(toolCall message.ToolCall) {
-	if toolCall.Name != agent.AgentDispatchToolName || a.dispatchLabel != "" {
+	if toolCall.Name != toolmeta.AgentDispatchToolName || a.dispatchLabel != "" {
 		return
 	}
-	var params agent.AgentDispatchParams
+	var params toolmeta.AgentDispatchParams
 	if json.Unmarshal([]byte(toolCall.Input), &params) == nil && strings.TrimSpace(params.Label) != "" {
 		a.dispatchLabel = strings.TrimSpace(params.Label)
 		a.dispatchStarted = time.Now()
@@ -280,7 +280,7 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 		return pendingTool(sty, prettifyToolName(opts.ToolCall.Name), opts.Anim, opts.Compact)
 	}
 
-	var params agent.AgentParams
+	var params toolmeta.AgentParams
 	_ = json.Unmarshal([]byte(opts.ToolCall.Input), &params)
 
 	prompt := params.Prompt
@@ -566,7 +566,7 @@ func subagentTarget(sty *styles.Styles, label string) string {
 
 // RenderSubagentName renders the accented first name apart from the label.
 func RenderSubagentName(sty *styles.Styles, label string) string {
-	first, rest := agent.SubagentDisplayName(label)
+	first, rest := toolmeta.SubagentDisplayName(label)
 	if first == "" {
 		return sty.Tool.AgentLabel.Render(rest)
 	}
@@ -578,7 +578,7 @@ func backgroundedName(opts *ToolRenderOpts) string {
 	if !opts.HasResult() || opts.Result.Metadata == "" {
 		return ""
 	}
-	var meta agent.AgentBackgroundMetadata
+	var meta toolmeta.AgentBackgroundMetadata
 	if json.Unmarshal([]byte(opts.Result.Metadata), &meta) != nil || !meta.Backgrounded {
 		return ""
 	}
@@ -587,7 +587,7 @@ func backgroundedName(opts *ToolRenderOpts) string {
 
 // dispatchRunModel reads the model a dispatch recorded once its subagent started.
 func dispatchRunModel(opts *ToolRenderOpts) string {
-	var meta agent.AgentDispatchResponseMetadata
+	var meta toolmeta.AgentDispatchResponseMetadata
 	if opts.HasResult() {
 		_ = json.Unmarshal([]byte(opts.Result.Metadata), &meta)
 	}

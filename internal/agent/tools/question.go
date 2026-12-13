@@ -10,81 +10,21 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/question"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-const QuestionToolName = "question"
+const QuestionToolName = toolmeta.QuestionToolName
 
 //go:embed question.md
 var questionDescription string
 
-// QuestionParams defines the parameters for the question tool.
-type QuestionParams struct {
-	Questions          []QuestionItem `json:"questions" description:"List of questions to present. Single item = no tabs, multiple = tabbed form."`
-	ConfirmTitle       string         `json:"confirm_title,omitempty" description:"Title for the confirmation tab. Required for multi-question batches."`
-	ConfirmDescription string         `json:"confirm_description,omitempty" description:"Description for the confirmation tab. Required for multi-question batches."`
-}
+type QuestionParams = toolmeta.QuestionParams
 
-// UnmarshalJSON handles models that double-serialize the questions field as a
-// JSON string instead of a native array.
-func (p *QuestionParams) UnmarshalJSON(data []byte) error {
-	type Alias QuestionParams
-	aux := &struct {
-		Questions json.RawMessage `json:"questions"`
-		*Alias
-	}{
-		Alias: (*Alias)(p),
-	}
-	if err := json.Unmarshal(data, aux); err != nil {
-		return err
-	}
-	if len(aux.Questions) == 0 {
-		return nil
-	}
-	// Try array first.
-	if err := json.Unmarshal(aux.Questions, &p.Questions); err != nil {
-		// Fall back to string-encoded JSON array.
-		var s string
-		if err2 := json.Unmarshal(aux.Questions, &s); err2 != nil {
-			return err
-		}
-		if err2 := json.Unmarshal([]byte(strings.TrimSpace(s)), &p.Questions); err2 != nil {
-			return fmt.Errorf("questions must be an array: %w", err2)
-		}
-	}
-	return nil
-}
+type QuestionItem = toolmeta.QuestionItem
 
-// QuestionItem is a single question from the tool input.
-type QuestionItem struct {
-	Label       string           `json:"label,omitempty" description:"Short tab header label (3 words max)."`
-	Type        string           `json:"type" description:"The type of question: yes_no, single_choice, multi_choice, or free_text"`
-	Question    string           `json:"question" description:"The question text"`
-	Description string           `json:"description" description:"Required markdown description shown below the question"`
-	Choices     []QuestionChoice `json:"choices,omitempty" description:"List of choices"`
-	Options     []QuestionChoice `json:"options,omitempty"` // alias for Choices
-}
+type QuestionChoice = toolmeta.QuestionChoice
 
-// GetChoices returns choices, preferring the Choices field over Options.
-func (q QuestionItem) GetChoices() []QuestionChoice {
-	if len(q.Choices) > 0 {
-		return q.Choices
-	}
-	return q.Options
-}
-
-// QuestionChoice represents a selectable option.
-type QuestionChoice struct {
-	ID          string `json:"id" description:"Unique identifier for this choice"`
-	Label       string `json:"label" description:"Display text for this choice"`
-	Description string `json:"description,omitempty" description:"Optional description for this choice"`
-}
-
-// QuestionResponseMetadata carries the structured questions and answers so
-// the UI can render them without parsing the LLM-facing text.
-type QuestionResponseMetadata struct {
-	Questions []question.Question `json:"questions"`
-	Answers   []question.Answer   `json:"answers"`
-}
+type QuestionResponseMetadata = toolmeta.QuestionResponseMetadata
 
 // NewQuestionTool creates a new question tool.
 func NewQuestionTool(svc question.Service) fantasy.AgentTool {

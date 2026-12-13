@@ -1,7 +1,7 @@
 package acp
 
 import (
-	"github.com/charmbracelet/crush/internal/agent/tools"
+	tools "github.com/charmbracelet/crush/internal/toolmeta"
 	acp "github.com/coder/acp-go-sdk"
 )
 

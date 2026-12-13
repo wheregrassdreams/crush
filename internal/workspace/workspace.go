@@ -1,7 +1,8 @@
 // Package workspace defines the Workspace interface used by all
-// frontends (TUI, CLI) to interact with a running workspace. Two
-// implementations exist: one wrapping a local app.App instance and one
-// driving an external ACP agent.
+// frontends (TUI, CLI) to interact with a running workspace. The TUI's
+// implementation drives an external ACP agent; the legacy in-process
+// implementation lives in internal/appworkspace and is used only by the
+// non-interactive commands until V6b deletes the runtime.
 package workspace
 
 import (

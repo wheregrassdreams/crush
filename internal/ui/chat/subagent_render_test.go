@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -38,7 +38,7 @@ func TestAgentSendShowsTheMessage(t *testing.T) {
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "msg-1", message.ToolCall{
 		ID:       "call-1",
-		Name:     agent.AgentSendToolName,
+		Name:     toolmeta.AgentSendToolName,
 		Input:    `{"label":"betty-date-impl","message":"Please fix the lint."}`,
 		Finished: true,
 	}, &message.ToolResult{
@@ -60,7 +60,7 @@ func TestDispatchHeaderShowsRunModel(t *testing.T) {
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "msg-1", message.ToolCall{
 		ID:       "call-1",
-		Name:     agent.AgentDispatchToolName,
+		Name:     toolmeta.AgentDispatchToolName,
 		Input:    `{"prompt":"look","label":"audit"}`,
 		Finished: true,
 	}, &message.ToolResult{
@@ -87,7 +87,7 @@ func TestAgentStatusRendersRows(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "msg-1", message.ToolCall{
-		ID: "call-1", Name: agent.AgentStatusToolName, Input: `{}`, Finished: true,
+		ID: "call-1", Name: toolmeta.AgentStatusToolName, Input: `{}`, Finished: true,
 	}, &message.ToolResult{
 		ToolCallID: "call-1",
 		Content:    "- a: finished",
@@ -128,7 +128,7 @@ func TestDispatchAdoptsTheNameItWasGiven(t *testing.T) {
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "msg-1", message.ToolCall{
 		ID:       "call-1",
-		Name:     agent.AgentDispatchToolName,
+		Name:     toolmeta.AgentDispatchToolName,
 		Input:    `{"prompt":"look","label":"audit"}`,
 		Finished: true,
 	}, nil, false, "/tmp")
@@ -150,7 +150,7 @@ func TestDispatchCollapsesOlderToolCalls(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
 	item := NewToolMessageItem(&sty, "m", message.ToolCall{
-		ID: "c", Name: agent.AgentDispatchToolName, Input: `{"prompt":"look","label":"r"}`, Finished: true,
+		ID: "c", Name: toolmeta.AgentDispatchToolName, Input: `{"prompt":"look","label":"r"}`, Finished: true,
 	}, &message.ToolResult{ToolCallID: "c", Metadata: `{"label":"betty-r"}`}, false, "/tmp").(*AgentToolMessageItem)
 	for i := range collapsedNestedTools + 5 {
 		id := fmt.Sprintf("n%02d", i)

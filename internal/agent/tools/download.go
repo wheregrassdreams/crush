@@ -16,21 +16,14 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-type DownloadParams struct {
-	URL      string `json:"url" description:"The URL to download from"`
-	FilePath string `json:"file_path" description:"The local file path where the downloaded content should be saved"`
-	Timeout  int    `json:"timeout,omitempty" description:"Optional timeout in seconds (max 600)"`
-}
+type DownloadParams = toolmeta.DownloadParams
 
-type DownloadPermissionsParams struct {
-	URL      string `json:"url"`
-	FilePath string `json:"file_path"`
-	Timeout  int    `json:"timeout,omitempty"`
-}
+type DownloadPermissionsParams = toolmeta.DownloadPermissionsParams
 
-const DownloadToolName = "download"
+const DownloadToolName = toolmeta.DownloadToolName
 
 //go:embed download.md.tpl
 var downloadDescriptionTmpl []byte

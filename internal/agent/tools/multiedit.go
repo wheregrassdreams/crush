@@ -15,41 +15,20 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-type MultiEditOperation struct {
-	OldString  string `json:"old_string" description:"The text to replace"`
-	NewString  string `json:"new_string" description:"The text to replace it with"`
-	ReplaceAll bool   `json:"replace_all,omitempty" description:"Replace all occurrences of old_string (default false)."`
-}
+type MultiEditOperation = toolmeta.MultiEditOperation
 
-type MultiEditParams struct {
-	FilePath string               `json:"file_path" description:"The absolute path to the file to modify"`
-	Edits    []MultiEditOperation `json:"edits" description:"Array of edit operations to perform sequentially on the file"`
-}
+type MultiEditParams = toolmeta.MultiEditParams
 
-type MultiEditPermissionsParams struct {
-	FilePath   string `json:"file_path"`
-	OldContent string `json:"old_content,omitempty"`
-	NewContent string `json:"new_content,omitempty"`
-}
+type MultiEditPermissionsParams = toolmeta.MultiEditPermissionsParams
 
-type FailedEdit struct {
-	Index int                `json:"index"`
-	Error string             `json:"error"`
-	Edit  MultiEditOperation `json:"edit"`
-}
+type FailedEdit = toolmeta.FailedEdit
 
-type MultiEditResponseMetadata struct {
-	Additions    int          `json:"additions"`
-	Removals     int          `json:"removals"`
-	OldContent   string       `json:"old_content,omitempty"`
-	NewContent   string       `json:"new_content,omitempty"`
-	EditsApplied int          `json:"edits_applied"`
-	EditsFailed  []FailedEdit `json:"edits_failed,omitempty"`
-}
+type MultiEditResponseMetadata = toolmeta.MultiEditResponseMetadata
 
-const MultiEditToolName = "multiedit"
+const MultiEditToolName = toolmeta.MultiEditToolName
 
 //go:embed multiedit.md
 var multieditDescription string

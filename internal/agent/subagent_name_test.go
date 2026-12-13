@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/stretchr/testify/require"
 )
 
@@ -12,11 +13,11 @@ func TestSubagentNamerCyclesThroughShuffle(t *testing.T) {
 	t.Parallel()
 	var n subagentNamer
 	firstName := func() string {
-		first, _, ok := splitSubagentName(n.name("task"))
+		first, _, ok := toolmeta.SplitSubagentName(n.name("task"))
 		require.True(t, ok)
-		return first.key
+		return first.Key
 	}
-	lap := make([]string, len(subagentFirstNames))
+	lap := make([]string, len(toolmeta.SubagentFirstNames))
 	seen := map[string]bool{}
 	for i := range lap {
 		lap[i] = firstName()
@@ -33,20 +34,20 @@ func TestSubagentNamerCyclesThroughShuffle(t *testing.T) {
 func TestSubagentNameAlwaysAddsAFirstName(t *testing.T) {
 	t.Parallel()
 	var n subagentNamer
-	first, label, ok := splitSubagentName(n.name(" jan-report "))
+	first, label, ok := toolmeta.SplitSubagentName(n.name(" jan-report "))
 	require.True(t, ok)
 	require.Equal(t, "jan-report", label)
-	require.NotEmpty(t, first.key)
+	require.NotEmpty(t, first.Key)
 	require.Empty(t, n.name("  "))
 }
 
 func TestSubagentDisplayName(t *testing.T) {
 	t.Parallel()
-	first, label := SubagentDisplayName("bjorn-explore-subagents-code")
+	first, label := toolmeta.SubagentDisplayName("bjorn-explore-subagents-code")
 	require.Equal(t, "Björn", first)
 	require.Equal(t, "explore-subagents-code", label)
 
-	first, label = SubagentDisplayName("audit")
+	first, label = toolmeta.SubagentDisplayName("audit")
 	require.Empty(t, first)
 	require.Equal(t, "audit", label)
 }

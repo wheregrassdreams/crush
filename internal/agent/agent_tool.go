@@ -12,18 +12,16 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/prompt"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed templates/agent_tool.md
 var agentToolDescription string
 
-type AgentParams struct {
-	Prompt string `json:"prompt" description:"The task for the agent to perform"`
-	Access string `json:"access,omitempty" description:"\"read\" (default) for a subagent that can only inspect the codebase, or \"write\" for one that can also edit files"`
-}
+type AgentParams = toolmeta.AgentParams
 
 const (
-	AgentToolName = "agent"
+	AgentToolName = toolmeta.AgentToolName
 
 	accessRead  = "read"
 	accessWrite = "write"

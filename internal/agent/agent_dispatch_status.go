@@ -14,16 +14,15 @@ import (
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed templates/agent_status_tool.md
 var agentStatusToolDescription string
 
-const AgentStatusToolName = "agent_status"
+const AgentStatusToolName = toolmeta.AgentStatusToolName
 
-type AgentStatusParams struct {
-	Label string `json:"label,omitempty" description:"The name of one subagent, to show only its detail: its task, recent tool calls, and latest output. Omit to list every subagent in this session"`
-}
+type AgentStatusParams = toolmeta.AgentStatusParams
 
 // dispatchRecord is what a parent transcript says about one subagent label:
 // the latest dispatch under it, and whether that dispatch is still waiting
@@ -304,21 +303,9 @@ func knownLabels(records dispatchRecords) string {
 	return strings.Join(labels, ", ")
 }
 
-// AgentStatusResponseMetadata lets the UI draw agent_status results as rows.
-type AgentStatusResponseMetadata struct {
-	Agents []AgentStatusSummary `json:"agents"`
-}
+type AgentStatusResponseMetadata = toolmeta.AgentStatusResponseMetadata
 
-// AgentStatusSummary is one subagent's state, as agent_status reports it.
-type AgentStatusSummary struct {
-	Label     string        `json:"label"`
-	State     SubagentState `json:"state"`
-	Detail    string        `json:"detail,omitempty"` // Stop reason.
-	Timing    string        `json:"timing,omitempty"` // "for 2m" or "5m ago".
-	Access    string        `json:"access"`
-	ToolCalls int           `json:"tool_calls"`
-	Cost      float64       `json:"cost,omitempty"`
-}
+type AgentStatusSummary = toolmeta.AgentStatusSummary
 
 // summarizeDispatch reads one subagent's state. The registry is the
 // authority on a subagent this process is running; the transcript covers

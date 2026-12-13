@@ -13,21 +13,15 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-type SourcegraphParams struct {
-	Query         string `json:"query" description:"The Sourcegraph search query"`
-	Count         int    `json:"count,omitempty" description:"Optional number of results to return (default: 10, max: 20)"`
-	ContextWindow int    `json:"context_window,omitempty" description:"The context around the match to return (default: 10 lines)"`
-	Timeout       int    `json:"timeout,omitempty" description:"Optional timeout in seconds (max 120)"`
-}
+type SourcegraphParams = toolmeta.SourcegraphParams
 
-type SourcegraphResponseMetadata struct {
-	NumberOfMatches int  `json:"number_of_matches"`
-	Truncated       bool `json:"truncated"`
-}
+type SourcegraphResponseMetadata = toolmeta.SourcegraphResponseMetadata
 
-const SourcegraphToolName = "sourcegraph"
+const SourcegraphToolName = toolmeta.SourcegraphToolName
 
 //go:embed sourcegraph.md.tpl
 var sourcegraphDescriptionTmpl []byte

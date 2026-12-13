@@ -27,10 +27,6 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/agent"
-	"github.com/charmbracelet/crush/internal/agent/notify"
-	agenttools "github.com/charmbracelet/crush/internal/agent/tools"
-	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/clipboard"
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
@@ -38,6 +34,7 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
 	"github.com/charmbracelet/crush/internal/prompthistory"
@@ -45,6 +42,7 @@ import (
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/sshaskpass"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -1029,20 +1027,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.handleFileChanges(msg))
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
-	case pubsub.Event[agenttools.ToolProgress]:
-		if m.session == nil {
-			break
-		}
-		if msg.Payload.SessionID != "" && msg.Payload.SessionID != m.session.ID {
-			break
-		}
-		if item := m.chat.MessageItem(msg.Payload.ToolCallID); item != nil && item.ID() == msg.Payload.ToolCallID {
-			if live, ok := item.(chat.LiveOutputItem); ok && live.SetLiveOutput(msg.Payload.Output) {
-				if m.chat.Follow() {
-					m.chat.ScrollToBottom()
-				}
-			}
-		}
 	case pubsub.Event[permission.PermissionRequest]:
 		// The server re-sends a pending request whenever a client reports
 		// its session; keep the dialog already showing it, so its scroll,
@@ -1485,16 +1469,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			slog.Error("Error reported", "error", msg.Msg)
 		}
 		cmds = append(cmds, m.status.Show(msg))
-	case app.UpdateAvailableMsg:
-		text := fmt.Sprintf("Crush update available: v%s → v%s.", msg.CurrentVersion, msg.LatestVersion)
-		if msg.IsDevelopment {
-			text = fmt.Sprintf("This is a development version of Crush. The latest version is v%s.", msg.LatestVersion)
-		}
-		cmds = append(cmds, m.status.Show(util.InfoMsg{
-			Type: util.InfoTypeUpdate,
-			Msg:  text,
-			TTL:  10 * time.Second,
-		}))
 	case transparencyToggledMsg:
 		m.isTransparent = msg.transparent
 		status := "disabled"
@@ -1648,9 +1622,6 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	// Load nested tool calls for agent/agentic_fetch tools.
 	m.loadNestedToolCalls(items)
 	m.setMessagePlanFlags(items)
-	replayDispatchReports(items, msgPtrs, func(messageID, toolCallID string) bool {
-		return m.com.Workspace.AgentIsSessionBusy(m.com.Workspace.CreateAgentToolSessionID(messageID, toolCallID))
-	})
 
 	// If the user switches between sessions while the agent is working we
 	// want to make sure the animations are shown. Gate on the agent actually
@@ -1674,35 +1645,6 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	}
 	m.chat.SelectLast()
 	return tea.Sequence(cmds...)
-}
-
-// replayDispatchReports settles dispatch items whose subagent is no longer
-// working.
-//
-// A dispatched subagent outlives its own tool result, so the report landing
-// later is the only sign it finished. On a live run that report arrives as
-// an event, but a session read back from storage has to recover it from the
-// transcript: without this every subagent that finished long ago would look
-// like it is still working, in the transcript, the sidebar, the header count
-// and the warning shown when quitting.
-//
-// Only the latest dispatch under a label can still be working, and only if
-// it has not reported since. Even then it may have been cut off when Crush
-// last exited, so busy asks the backend whether its session is live.
-func replayDispatchReports(items []chat.MessageItem, msgs []*message.Message, busy func(messageID, toolCallID string) bool) {
-	latest := agent.LatestDispatches(msgs)
-	forEachToolItem(items, func(item chat.ToolMessageItem) {
-		dispatch, ok := item.(*chat.AgentToolMessageItem)
-		if !ok || dispatch.DispatchLabel() == "" {
-			return
-		}
-		state, ok := latest[dispatch.DispatchLabel()]
-		callID := dispatch.ToolCall().ID
-		if ok && state.CallID == callID && state.Open && busy(dispatch.MessageID(), callID) {
-			return
-		}
-		dispatch.MarkDispatchReported()
-	})
 }
 
 // forEachToolItem visits every tool item in items, including those nested
@@ -1858,8 +1800,8 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 				toolMsgItem.SetResult(&tr)
 				// Reopening a finished subagent puts it back to work, so
 				// its dispatch item has to start spinning again.
-				if tr.Name == agent.AgentSendToolName && tr.Metadata != "" {
-					var meta agent.AgentSendResponseMetadata
+				if tr.Name == toolmeta.AgentSendToolName && tr.Metadata != "" {
+					var meta toolmeta.AgentSendResponseMetadata
 					if json.Unmarshal([]byte(tr.Metadata), &meta) == nil && meta.Reopened {
 						m.markDispatchRunning(meta.Label)
 					}
@@ -5556,7 +5498,6 @@ func (m *UI) newSession() tea.Cmd {
 	m.invalidatePromptQueue()
 	m.pillsView = ""
 	m.historyReset()
-	agenttools.ResetCache()
 	return tea.Batch(
 		planCmd,
 		m.reportCurrentSession(""),

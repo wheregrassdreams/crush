@@ -7,31 +7,19 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed todos.md
 var todosDescription string
 
-const TodosToolName = "todos"
+const TodosToolName = toolmeta.TodosToolName
 
-type TodosParams struct {
-	Todos []TodoItem `json:"todos" description:"The updated todo list"`
-}
+type TodosParams = toolmeta.TodosParams
 
-type TodoItem struct {
-	Content    string `json:"content" description:"What needs to be done (imperative form)"`
-	Status     string `json:"status" description:"Task status: pending, in_progress, or completed"`
-	ActiveForm string `json:"active_form" description:"Present continuous form (e.g., 'Running tests')"`
-}
+type TodoItem = toolmeta.TodoItem
 
-type TodosResponseMetadata struct {
-	IsNew         bool           `json:"is_new"`
-	Todos         []session.Todo `json:"todos"`
-	JustCompleted []string       `json:"just_completed,omitempty"`
-	JustStarted   string         `json:"just_started,omitempty"`
-	Completed     int            `json:"completed"`
-	Total         int            `json:"total"`
-}
+type TodosResponseMetadata = toolmeta.TodosResponseMetadata
 
 func NewTodosTool(sessions session.Service) fantasy.AgentTool {
 	return fantasy.NewAgentTool(

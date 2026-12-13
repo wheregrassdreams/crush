@@ -26,7 +26,7 @@ import (
 	"charm.land/catwalk/v3/pkg/catwalk"
 	acpsdk "github.com/coder/acp-go-sdk"
 
-	"github.com/charmbracelet/crush/internal/acp"
+	acp "github.com/charmbracelet/crush/internal/acpclient"
 	"github.com/charmbracelet/crush/internal/bang"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/contextfiles"

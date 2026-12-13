@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"charm.land/tone"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/crush/internal/app"
+	"github.com/charmbracelet/crush/internal/appworkspace"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/event"
@@ -254,6 +256,11 @@ func resumeCommand(cmd *cobra.Command) []string {
 		for _, a := range agentArgs {
 			args = append(args, "--acp-agent-arg", a)
 		}
+	} else if activeACPAgent.path != "" {
+		args = append(args, "--acp-agent", activeACPAgent.path)
+		for _, a := range activeACPAgent.args {
+			args = append(args, "--acp-agent-arg", a)
+		}
 	}
 	return args
 }
@@ -358,26 +365,96 @@ func setupWorkspaceWithProgressBar(cmd *cobra.Command) (workspace.Workspace, fun
 	return ws, cleanup, err
 }
 
-// setupWorkspace returns a Workspace and cleanup function: an ACP-backed
-// workspace when --acp-agent names an external agent, and an in-process
-// app.App otherwise.
+// Environment variables that configure the TUI's ACP agent. They exist for
+// tests and CI, where passing flags through a terminal launcher is awkward.
+const (
+	envACPAgent     = "CRUSH_ACP_AGENT"
+	envACPAgentArgs = "CRUSH_ACP_AGENT_ARGS"
+)
+
+// errNoACPAgent is returned by the TUI when nothing names an agent. There is
+// no local fallback: after the cutover the frontend is only a shell around an
+// external ACP agent.
+var errNoACPAgent = errors.New("no ACP agent configured: pass --acp-agent <binary>, set " + envACPAgent + ", or add options.acp.agent to crush.json")
+
+// activeACPAgent is the agent the TUI was booted with. resumeCommand re-emits
+// it so a terminal-initiated resume keeps talking to the same agent even when
+// the binary came from the environment or crush.json rather than a flag.
+var activeACPAgent struct {
+	path string
+	args []string
+}
+
+// setupWorkspace returns the TUI's workspace. The interactive frontend is
+// ACP-only, so this always starts an external agent. The local in-process
+// runtime (AppWorkspace) stays for `crush run`, `crush session`, `crush stats`
+// and the `crush acp` server until V6b deletes it; see setupLocalWorkspace.
 func setupWorkspace(cmd *cobra.Command) (workspace.Workspace, func(), error) {
-	if agent, _ := cmd.Flags().GetString("acp-agent"); agent != "" {
-		return setupACPWorkspace(cmd, agent)
+	store, err := loadLocalConfig(cmd)
+	if err != nil {
+		return nil, nil, err
 	}
-	return setupLocalWorkspace(cmd, nil)
+	agentPath, agentArgs, err := resolveACPAgent(cmd, store)
+	if err != nil {
+		return nil, nil, err
+	}
+	return setupACPWorkspace(cmd, store, agentPath, agentArgs)
+}
+
+// resolveACPAgent picks the agent binary and its arguments. Precedence:
+// --acp-agent, then CRUSH_ACP_AGENT, then options.acp.agent. The matching
+// argument source wins too, with --acp-agent-arg and CRUSH_ACP_AGENT_ARGS
+// able to override the configured arguments.
+func resolveACPAgent(cmd *cobra.Command, store *config.ConfigStore) (string, []string, error) {
+	flagAgent, _ := cmd.Flags().GetString("acp-agent")
+	flagArgs, _ := cmd.Flags().GetStringSlice("acp-agent-arg")
+	envAgent := strings.TrimSpace(os.Getenv(envACPAgent))
+	envArgs := strings.Fields(os.Getenv(envACPAgentArgs))
+
+	var cfgAgent string
+	var cfgArgs []string
+	if store != nil {
+		if cfg := store.Config(); cfg != nil && cfg.Options != nil && cfg.Options.ACP != nil {
+			cfgAgent = strings.TrimSpace(cfg.Options.ACP.Agent)
+			cfgArgs = cfg.Options.ACP.Args
+		}
+	}
+
+	agentPath := cmp.Or(strings.TrimSpace(flagAgent), envAgent, cfgAgent)
+	if agentPath == "" {
+		return "", nil, errNoACPAgent
+	}
+
+	args := cfgArgs
+	switch {
+	case len(flagArgs) > 0:
+		args = flagArgs
+	case len(envArgs) > 0:
+		args = envArgs
+	}
+	return agentPath, args, nil
 }
 
 // setupACPWorkspace runs the TUI against an external ACP agent instead of
 // Crush's own agent runtime. The agent owns the model, the tools and the
 // session store; the TUI only renders what the agent streams back.
-func setupACPWorkspace(cmd *cobra.Command, agentPath string) (workspace.Workspace, func(), error) {
-	store, err := loadLocalConfig(cmd)
-	if err != nil {
-		return nil, nil, err
+func setupACPWorkspace(cmd *cobra.Command, store *config.ConfigStore, agentPath string, agentArgs []string) (workspace.Workspace, func(), error) {
+	debug, _ := cmd.Flags().GetBool("debug")
+	cfg := store.Config()
+	if err := os.MkdirAll(cfg.Options.DataDirectory, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("failed to create data directory: %q %w", cfg.Options.DataDirectory, err)
 	}
-	args, _ := cmd.Flags().GetStringSlice("acp-agent-arg")
-	ws, err := workspace.NewACPWorkspace(cmd.Context(), agentPath, args, store)
+	gitIgnorePath := filepath.Join(cfg.Options.DataDirectory, ".gitignore")
+	if _, err := os.Stat(gitIgnorePath); os.IsNotExist(err) {
+		if err := os.WriteFile(gitIgnorePath, []byte("*\n"), 0o644); err != nil {
+			return nil, nil, fmt.Errorf("failed to create .gitignore file: %q %w", gitIgnorePath, err)
+		}
+	}
+	logFile := filepath.Join(cfg.Options.DataDirectory, "logs", "crush.log")
+	crushlog.Setup(logFile, debug)
+
+	activeACPAgent.path, activeACPAgent.args = agentPath, agentArgs
+	ws, err := workspace.NewACPWorkspace(cmd.Context(), agentPath, agentArgs, store)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -390,6 +467,11 @@ const sysadminModeWarning = "Warning: sysadmin mode is active. Every command is 
 
 // setupLocalWorkspace creates an in-process app.App and wraps it in an
 // AppWorkspace. A nil store is loaded here.
+//
+// The interactive TUI never calls this: after the cutover `crush` is an
+// ACP-only frontend. The in-process runtime stays reachable for `crush run`,
+// `crush session`, `crush stats` and the `crush acp` server until V6b deletes
+// it.
 func setupLocalWorkspace(cmd *cobra.Command, store *config.ConfigStore) (workspace.Workspace, func(), error) {
 	debug, _ := cmd.Flags().GetBool("debug")
 	yoloCount, _ := cmd.Flags().GetCount("yolo")
@@ -465,7 +547,7 @@ func setupLocalWorkspace(cmd *cobra.Command, store *config.ConfigStore) (workspa
 		event.Init()
 	}
 
-	ws := workspace.NewAppWorkspace(appInstance, store)
+	ws := appworkspace.NewAppWorkspace(appInstance, store)
 	cleanup := func() { appInstance.Shutdown() }
 	return ws, cleanup, nil
 }

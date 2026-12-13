@@ -15,7 +15,7 @@ import (
 	"sync"
 	"unicode"
 
-	crushacp "github.com/charmbracelet/crush/internal/acp"
+	crushacp "github.com/charmbracelet/crush/internal/acpclient"
 	"github.com/charmbracelet/x/ansi"
 	acp "github.com/coder/acp-go-sdk"
 )

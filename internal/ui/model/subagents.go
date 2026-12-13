@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/agent"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -89,7 +89,7 @@ func (m *UI) subAgentRow(status chat.DispatchStatus, width int) string {
 	}
 
 	// The label is the description so Status truncates it, not the state.
-	first, label := agent.SubagentDisplayName(status.Label)
+	first, label := toolmeta.SubagentDisplayName(status.Label)
 	title := t.Tool.AgentName.Render(first)
 	if first == "" {
 		title, label = t.Tool.AgentLabel.Render(label), ""

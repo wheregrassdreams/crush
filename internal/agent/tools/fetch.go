@@ -15,10 +15,11 @@ import (
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/PuerkitoBio/goquery"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 const (
-	FetchToolName = "fetch"
+	FetchToolName = toolmeta.FetchToolName
 	MaxFetchSize  = 100 * 1024 // 100KB
 )
 

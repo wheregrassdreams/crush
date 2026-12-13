@@ -1,4 +1,4 @@
-package acp
+package acpclient
 
 import (
 	"context"
@@ -17,6 +17,10 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 )
+
+// acpErrorResourceNotFound is JSON-RPC "Resource not found" (-32002). The SDK
+// exposes no named error for it, so the code is compared directly.
+const acpErrorResourceNotFound = -32002
 
 // ElicitationHandler answers an elicitation/create request from an external
 // Agent. The handler owns all user interaction and validation.

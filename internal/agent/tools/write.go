@@ -18,29 +18,19 @@ import (
 	"github.com/charmbracelet/crush/internal/history"
 
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 //go:embed write.md
 var writeDescription string
 
-type WriteParams struct {
-	FilePath string `json:"file_path" description:"The path to the file to write"`
-	Content  string `json:"content" description:"The content to write to the file"`
-}
+type WriteParams = toolmeta.WriteParams
 
-type WritePermissionsParams struct {
-	FilePath   string `json:"file_path"`
-	OldContent string `json:"old_content,omitempty"`
-	NewContent string `json:"new_content,omitempty"`
-}
+type WritePermissionsParams = toolmeta.WritePermissionsParams
 
-type WriteResponseMetadata struct {
-	Diff      string `json:"diff"`
-	Additions int    `json:"additions"`
-	Removals  int    `json:"removals"`
-}
+type WriteResponseMetadata = toolmeta.WriteResponseMetadata
 
-const WriteToolName = "write"
+const WriteToolName = toolmeta.WriteToolName
 
 func NewWriteTool(
 	permissions permission.Service,

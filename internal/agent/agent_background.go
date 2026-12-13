@@ -9,6 +9,7 @@ import (
 	"charm.land/fantasy"
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 // subAgentBackgroundAfter is how long a blocking subagent tool call runs in
@@ -16,16 +17,7 @@ import (
 // tool's auto-background threshold.
 const subAgentBackgroundAfter = 60 * time.Second
 
-// AgentBackgroundMetadata marks a blocking subagent tool result as handed
-// off to the background. The parent transcript carries it so the subagent
-// can be replayed as a running dispatch: shown by agent_status, reconciled
-// after a restart, and reached by agent_send and agent_stop.
-type AgentBackgroundMetadata struct {
-	Label        string `json:"label"`
-	Backgrounded bool   `json:"backgrounded"`
-	Access       string `json:"access,omitempty"`
-	Task         string `json:"task,omitempty"`
-}
+type AgentBackgroundMetadata = toolmeta.AgentBackgroundMetadata
 
 // backgroundLabel labels an auto-backgrounded subagent after its tool call.
 func backgroundLabel(toolName, callID string) string {

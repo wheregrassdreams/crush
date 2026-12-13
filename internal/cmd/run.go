@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"charm.land/log/v2"
+	"github.com/charmbracelet/crush/internal/appworkspace"
 	"github.com/charmbracelet/crush/internal/event"
-	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/spf13/cobra"
 )
 
@@ -101,7 +101,7 @@ crush run --continue "Follow up on your last response"
 			slog.SetDefault(slog.New(log.New(os.Stderr)))
 		}
 
-		appWs := ws.(*workspace.AppWorkspace)
+		appWs := ws.(*appworkspace.AppWorkspace)
 
 		if sessionID != "" {
 			sess, err := resolveSessionID(ctx, appWs, sessionID)

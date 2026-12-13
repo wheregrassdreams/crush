@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/charmbracelet/crush/internal/agent/tools"
+	tools "github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/stretchr/testify/require"
 )
 

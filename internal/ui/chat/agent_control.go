@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/agent"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/charmbracelet/crush/internal/message"
@@ -65,10 +65,10 @@ func (r *AgentControlToolRenderContext) RenderTool(sty *styles.Styles, width int
 
 // sendRunModel is the model a follow-up moved its subagent to, if it did.
 func sendRunModel(opts *ToolRenderOpts) string {
-	if opts.ToolCall.Name != agent.AgentSendToolName || !opts.HasResult() || opts.Result.Metadata == "" {
+	if opts.ToolCall.Name != toolmeta.AgentSendToolName || !opts.HasResult() || opts.Result.Metadata == "" {
 		return ""
 	}
-	var meta agent.AgentSendResponseMetadata
+	var meta toolmeta.AgentSendResponseMetadata
 	if json.Unmarshal([]byte(opts.Result.Metadata), &meta) != nil {
 		return ""
 	}
@@ -78,16 +78,16 @@ func sendRunModel(opts *ToolRenderOpts) string {
 // agentControlParts returns the addressed label and the prose to show: a message, a stop reason, or none.
 func agentControlParts(tc message.ToolCall) (label, prose string) {
 	switch tc.Name {
-	case agent.AgentSendToolName:
-		var p agent.AgentSendParams
+	case toolmeta.AgentSendToolName:
+		var p toolmeta.AgentSendParams
 		_ = json.Unmarshal([]byte(tc.Input), &p)
 		return p.Label, p.Message
-	case agent.AgentStopToolName:
-		var p agent.AgentStopParams
+	case toolmeta.AgentStopToolName:
+		var p toolmeta.AgentStopParams
 		_ = json.Unmarshal([]byte(tc.Input), &p)
 		return p.Label, p.Reason
 	default:
-		var p agent.AgentStatusParams
+		var p toolmeta.AgentStatusParams
 		_ = json.Unmarshal([]byte(tc.Input), &p)
 		return p.Label, ""
 	}
@@ -111,7 +111,7 @@ func agentMessageContent(sty *styles.Styles, text string, width int, expanded bo
 // agentStatusRows draws an agent_status result as one aligned row per
 // subagent, or returns "" when the result carries no status metadata.
 func agentStatusRows(sty *styles.Styles, result *message.ToolResult, width int) string {
-	var meta agent.AgentStatusResponseMetadata
+	var meta toolmeta.AgentStatusResponseMetadata
 	if result == nil || json.Unmarshal([]byte(result.Metadata), &meta) != nil || len(meta.Agents) == 0 {
 		return ""
 	}
@@ -154,13 +154,13 @@ func toolCallCount(n int) string {
 	return fmt.Sprintf("%d tool calls", n)
 }
 
-func agentStateIcon(sty *styles.Styles, state agent.SubagentState) string {
+func agentStateIcon(sty *styles.Styles, state toolmeta.SubagentState) string {
 	switch state {
-	case agent.SubagentFinished:
+	case toolmeta.SubagentFinished:
 		return toolIcon(sty, ToolStatusSuccess)
-	case agent.SubagentRunning, agent.SubagentStopping:
+	case toolmeta.SubagentRunning, toolmeta.SubagentStopping:
 		return toolIcon(sty, ToolStatusRunning)
-	case agent.SubagentStopped:
+	case toolmeta.SubagentStopped:
 		return toolIcon(sty, ToolStatusCanceled)
 	default:
 		return toolIcon(sty, ToolStatusError)

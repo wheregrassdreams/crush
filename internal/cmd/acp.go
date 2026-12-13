@@ -10,7 +10,7 @@ import (
 	"syscall"
 
 	"github.com/charmbracelet/crush/internal/acp"
-	"github.com/charmbracelet/crush/internal/workspace"
+	"github.com/charmbracelet/crush/internal/appworkspace"
 	"github.com/spf13/cobra"
 )
 
@@ -36,7 +36,7 @@ func runACP(cmd *cobra.Command, _ []string) error {
 	defer cleanup()
 
 	// Extract the underlying app.App for direct service access.
-	appWs, ok := ws.(*workspace.AppWorkspace)
+	appWs, ok := ws.(*appworkspace.AppWorkspace)
 	if !ok {
 		return fmt.Errorf("expected AppWorkspace, got %T", ws)
 	}

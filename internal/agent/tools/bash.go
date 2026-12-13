@@ -22,44 +22,21 @@ import (
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/shell"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-type BashParams struct {
-	Description         string `json:"description" description:"A brief description of what the command does, try to keep it under 30 characters or so"`
-	Command             string `json:"command" description:"The command to execute"`
-	WorkingDir          string `json:"working_dir,omitempty" description:"The working directory to execute the command in (defaults to current directory)"`
-	RunInBackground     bool   `json:"run_in_background,omitempty" description:"Set to true (boolean) to run this command in the background. Use job_output to read the output later."`
-	AutoBackgroundAfter int    `json:"auto_background_after,omitempty" description:"Seconds to wait before automatically moving the command to a background job (default: 60)"`
-}
+type BashParams = toolmeta.BashParams
 
-type BashPermissionsParams struct {
-	Description         string `json:"description"`
-	Command             string `json:"command"`
-	WorkingDir          string `json:"working_dir"`
-	RunInBackground     bool   `json:"run_in_background"`
-	AutoBackgroundAfter int    `json:"auto_background_after"`
-	// SessionProgram is set when "allow for session" would approve every
-	// later call of this program rather than only this exact command, so
-	// the prompt can say so.
-	SessionProgram string `json:"session_program,omitempty"`
-}
+type BashPermissionsParams = toolmeta.BashPermissionsParams
 
-type BashResponseMetadata struct {
-	StartTime        int64  `json:"start_time"`
-	EndTime          int64  `json:"end_time"`
-	Output           string `json:"output"`
-	Description      string `json:"description"`
-	WorkingDirectory string `json:"working_directory"`
-	Background       bool   `json:"background,omitempty"`
-	ShellID          string `json:"shell_id,omitempty"`
-}
+type BashResponseMetadata = toolmeta.BashResponseMetadata
 
 const (
-	BashToolName = "bash"
+	BashToolName = toolmeta.BashToolName
 
 	DefaultAutoBackgroundAfter = 60 // Commands taking longer automatically become background jobs
 	MaxOutputLength            = 30000
-	BashNoOutput               = "no output"
+	BashNoOutput               = toolmeta.BashNoOutput
 )
 
 //go:embed bash.md.tpl

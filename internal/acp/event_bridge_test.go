@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	notify "github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/message"
+	notify "github.com/charmbracelet/crush/internal/notify"
 	"github.com/charmbracelet/crush/internal/session"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/require"

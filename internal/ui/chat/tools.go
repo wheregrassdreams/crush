@@ -12,13 +12,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/tree"
-	"github.com/charmbracelet/crush/internal/agent"
-	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/diff"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/stringext"
+	"github.com/charmbracelet/crush/internal/toolmeta"
+	tools "github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
@@ -287,9 +287,9 @@ func NewToolMessageItem(
 		item = NewFetchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.SourcegraphToolName:
 		item = NewSourcegraphToolMessageItem(sty, toolCall, result, canceled)
-	case agent.AgentToolName, agent.AgentDispatchToolName:
+	case toolmeta.AgentToolName, toolmeta.AgentDispatchToolName:
 		item = NewAgentToolMessageItem(sty, toolCall, result, canceled)
-	case agent.AgentSendToolName, agent.AgentStatusToolName, agent.AgentStopToolName:
+	case toolmeta.AgentSendToolName, toolmeta.AgentStatusToolName, toolmeta.AgentStopToolName:
 		item = NewAgentControlToolMessageItem(sty, toolCall, result, canceled)
 	case tools.AgenticFetchToolName:
 		item = NewAgenticFetchToolMessageItem(sty, toolCall, result, canceled)
@@ -1546,31 +1546,31 @@ func (t *baseToolMessageItem) formatParametersForCopy() string {
 			}
 			return strings.Join(parts, "\n")
 		}
-	case agent.AgentToolName:
-		var params agent.AgentParams
+	case toolmeta.AgentToolName:
+		var params toolmeta.AgentParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
 			return fmt.Sprintf("**Task:**\n%s", params.Prompt)
 		}
-	case agent.AgentDispatchToolName:
-		var params agent.AgentDispatchParams
+	case toolmeta.AgentDispatchToolName:
+		var params toolmeta.AgentDispatchParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
 			return fmt.Sprintf("**Task (%s):**\n%s", params.Label, params.Prompt)
 		}
-	case agent.AgentSendToolName:
-		var params agent.AgentSendParams
+	case toolmeta.AgentSendToolName:
+		var params toolmeta.AgentSendParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
 			return fmt.Sprintf("**To %s:**\n%s", params.Label, params.Message)
 		}
-	case agent.AgentStatusToolName:
-		var params agent.AgentStatusParams
+	case toolmeta.AgentStatusToolName:
+		var params toolmeta.AgentStatusParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
 			if params.Label == "" {
 				return "**Subagents:** all"
 			}
 			return fmt.Sprintf("**Subagent:** %s", params.Label)
 		}
-	case agent.AgentStopToolName:
-		var params agent.AgentStopParams
+	case toolmeta.AgentStopToolName:
+		var params toolmeta.AgentStopParams
 		if json.Unmarshal([]byte(t.toolCall.Input), &params) == nil {
 			if params.Reason == "" {
 				return fmt.Sprintf("**Stop:** %s", params.Label)
@@ -1625,7 +1625,7 @@ func (t *baseToolMessageItem) formatResultForCopy() string {
 		return t.formatAgenticFetchResultForCopy()
 	case tools.WebFetchToolName:
 		return t.formatWebFetchResultForCopy()
-	case agent.AgentToolName, agent.AgentDispatchToolName:
+	case toolmeta.AgentToolName, toolmeta.AgentDispatchToolName:
 		return t.formatAgentResultForCopy()
 	case tools.DownloadToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName, tools.SourcegraphToolName, tools.TodosToolName:
 		return fmt.Sprintf("```\n%s\n```", t.result.Content)
@@ -1943,15 +1943,15 @@ func (t *baseToolMessageItem) formatAgentResultForCopy() string {
 // prettifyToolName returns a human-readable name for tool names.
 func prettifyToolName(name string) string {
 	switch name {
-	case agent.AgentToolName:
+	case toolmeta.AgentToolName:
 		return "Agent"
-	case agent.AgentDispatchToolName:
+	case toolmeta.AgentDispatchToolName:
 		return "Create Subagent"
-	case agent.AgentSendToolName:
+	case toolmeta.AgentSendToolName:
 		return "Message Subagent"
-	case agent.AgentStatusToolName:
+	case toolmeta.AgentStatusToolName:
 		return "Subagent Status"
-	case agent.AgentStopToolName:
+	case toolmeta.AgentStopToolName:
 		return "Stop Subagent"
 	case tools.BashToolName:
 		return "Bash"

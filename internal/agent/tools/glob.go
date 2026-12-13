@@ -18,9 +18,10 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
-const GlobToolName = "glob"
+const GlobToolName = toolmeta.GlobToolName
 
 //go:embed glob.md.tpl
 var globDescriptionTmpl []byte
@@ -40,15 +41,9 @@ func globDescription() string {
 	})
 }
 
-type GlobParams struct {
-	Pattern string `json:"pattern" description:"The glob pattern to match files against"`
-	Path    string `json:"path,omitempty" description:"The directory to search in. Defaults to the current working directory."`
-}
+type GlobParams = toolmeta.GlobParams
 
-type GlobResponseMetadata struct {
-	NumberOfFiles int  `json:"number_of_files"`
-	Truncated     bool `json:"truncated"`
-}
+type GlobResponseMetadata = toolmeta.GlobResponseMetadata
 
 func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 	return fantasy.NewAgentTool(

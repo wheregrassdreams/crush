@@ -24,6 +24,8 @@ import (
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/charmbracelet/crush/internal/toolmeta"
 )
 
 // regexCache provides thread-safe caching of compiled regex patterns
@@ -66,12 +68,7 @@ var (
 	globBraceRegex = regexp.MustCompile(`\{([^}]+)\}`)
 )
 
-type GrepParams struct {
-	Pattern     string `json:"pattern" description:"The regex pattern to search for in file contents"`
-	Path        string `json:"path,omitempty" description:"The directory to search in. Defaults to the current working directory."`
-	Include     string `json:"include,omitempty" description:"File pattern to include in the search (e.g. \"*.js\", \"*.{ts,tsx}\")"`
-	LiteralText bool   `json:"literal_text,omitempty" description:"If true, the pattern will be treated as literal text with special regex characters escaped. Default is false."`
-}
+type GrepParams = toolmeta.GrepParams
 
 type grepMatch struct {
 	path     string
@@ -81,13 +78,10 @@ type grepMatch struct {
 	lineText string
 }
 
-type GrepResponseMetadata struct {
-	NumberOfMatches int  `json:"number_of_matches"`
-	Truncated       bool `json:"truncated"`
-}
+type GrepResponseMetadata = toolmeta.GrepResponseMetadata
 
 const (
-	GrepToolName        = "grep"
+	GrepToolName        = toolmeta.GrepToolName
 	maxGrepContentWidth = 500
 )
 
