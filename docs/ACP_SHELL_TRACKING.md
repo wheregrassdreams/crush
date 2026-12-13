@@ -14,7 +14,8 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V4 | skills / slash | migrate to `available_commands_update` | planned | loader, toggles and catalog go |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **plan ready** (`/tmp/plan-v5-auth.md`) | net ≈ −4,500 LOC |
 | V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
-| V6 | agent runtime | delete; rebuild `!`; `systemPrompt` | planned | biggest deletion |
+| V6a | frontend cutover | `toolmeta`, `bang`, `contextfiles`, ACP-only TUI | **plan ready** (`/tmp/plan-v6.md`) | runtime still present, unused |
+| V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **blocked on V5a** | ≈ −32k non-test LOC |
 | V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
 | F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **done** (`1ba60fb`) | prerequisite for V7a |
@@ -139,6 +140,42 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
   expansion fixture. All removed in the slice.
 - `loadSessionMsg.readFiles` loses its only reader with `lspFilePaths`; the
   field and `FileTrackerListReadFiles` stay for V7.
+
+### V6 (agent runtime)
+
+Measured, not estimated: `internal/agent` is **80 non-test files / 21,957
+LOC** (plus 19,954 test LOC), `internal/app` is 1,642, and the ACP server side
+in this fork is 3,640. `internal/compaction` does not exist (summarize lives
+in `agent.go`/`coordinator.go`). `!` today is stateless — a fresh runner per
+command — so cwd/env persistence is new behavior.
+
+Carve-outs V6 must create before deleting anything:
+
+- `internal/toolmeta` (~380 LOC): the 30 tool-name constants and ~40
+  `*Params` structs the TUI still needs for rendering.
+- `internal/bang` (~230 LOC): local `bash -c` runner with cwd/env persistence,
+  no PTY, no permission, no `session/prompt`; replaces the
+  `AgentRunShellCommand` stub.
+- `internal/contextfiles` (~190 LOC): AGENTS.md/CRUSH.md/CLAUDE.md/GEMINI.md
+  loading, passed as `systemPrompt` (append) at `session/new`, gated on the
+  agent capability.
+- `internal/envexpand`: `${VAR}`/`$(cmd)` expansion extracted from
+  `internal/shell` because `config/resolve.go` needs it.
+
+`crush acp` (the ACP server in this fork) must die: it keeps `fantasy` and the
+runtime alive. Keeping `crush acp connect` (client) and the client tests.
+
+## Decisions (lead)
+
+1. **Default agent**: `options.acp.agent` in config, overridden by
+   `CRUSH_ACP_AGENT`, then by `--acp-agent`.
+2. **`crush run`**: delete; a one-shot run over ACP can return later if
+   needed.
+3. **`crushrc`**: dies with `shellconfig`; JSON config only.
+4. **`systemPrompt` on load**: send it on `session/new` only, never on load,
+   to avoid double-append; document the behavior.
+5. **Telemetry**: stays until V7b, dies with `session`/`stats` commands.
+6. **Windows `!`**: skip env persistence there; document the limitation.
 
 ## Conflict matrix (who touches what)
 
