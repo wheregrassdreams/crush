@@ -14,7 +14,6 @@ import (
 	"charm.land/log/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/crush/internal/config"
-	"github.com/charmbracelet/crush/internal/server"
 	"github.com/charmbracelet/x/term"
 	"github.com/nxadm/tail"
 	"github.com/spf13/cobra"
@@ -58,15 +57,6 @@ var logsCmd = &cobra.Command{
 			return fmt.Errorf("failed to load configuration: %v", err)
 		}
 		logsFiles := []string{filepath.Join(cfg.Config().Options.DataDirectory, "logs", "crush.log")}
-		if cmd.Flags().Changed("host") || clientServerEnabled(cfg.Config().Options.Experimental) {
-			// The agent runs in the server, which keeps its own log, and
-			// clients log their startup next to it.
-			hostURL, err := server.ParseHostURL(clientHost)
-			if err != nil {
-				return fmt.Errorf("invalid host URL: %v", err)
-			}
-			logsFiles = append(logsFiles, clientLogFile(hostURL), serverLogFile(hostURL))
-		}
 		logsFiles = slices.DeleteFunc(logsFiles, func(logsFile string) bool {
 			_, err := os.Stat(logsFile)
 			return os.IsNotExist(err)

@@ -32,7 +32,6 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
@@ -412,8 +411,8 @@ func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
 }
 
 // AgentRunShellCommand is not available: the shell belongs to the TUI.
-func (w *ACPWorkspace) AgentRunShellCommand(_ context.Context, _, _ string, _ int, _ func(string), _ bool) (proto.ShellCommandResponse, error) {
-	return proto.ShellCommandResponse{}, ErrACPUnsupported
+func (w *ACPWorkspace) AgentRunShellCommand(_ context.Context, _, _ string, _ int, _ func(string), _ bool) (ShellCommandResponse, error) {
+	return ShellCommandResponse{}, ErrACPUnsupported
 }
 
 // AgentCancel asks the agent to stop the current turn.
@@ -660,12 +659,6 @@ func pickPermissionOption(options []acpsdk.PermissionOption, allow bool) acpsdk.
 }
 
 // --- Host context / questions / pinentry / ssh ---
-
-// HostContext returns the zero context: Crush does not know what the host has
-// in view.
-func (w *ACPWorkspace) HostContext(context.Context) (proto.HostContext, error) {
-	return proto.HostContext{}, nil
-}
 
 // QuestionAnswer always reports that no batch was pending.
 func (w *ACPWorkspace) QuestionAnswer(string, []question.Answer) bool { return false }

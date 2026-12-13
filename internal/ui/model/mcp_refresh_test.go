@@ -9,7 +9,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
-	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -177,23 +176,6 @@ func TestMCPFailedFetchKeepsLastKnownGood(t *testing.T) {
 	require.False(t, m.mcpFetchInFlight)
 	require.Equal(t, mcp.StateConnected, m.mcpStates["ctx"].State,
 		"a failed fetch must keep the last-known-good states")
-}
-
-// TestConnectionRecoveredResyncsMCPStates pins the reconnect recovery: the
-// subscription loop documents that events published while the SSE stream was
-// down are gone, so recovery must re-sync the memoized MCP states.
-func TestConnectionRecoveredResyncsMCPStates(t *testing.T) {
-	pinTTLs(t)
-
-	ws := &countingWorkspace{ready: true}
-	m := newBusyUI(ws)
-	warmCaches(m, false)
-	ws.resetCounters()
-
-	m.Update(workspace.ConnectionEvent{State: workspace.ConnectionRecovered})
-	require.Zero(t, ws.syncProbes(), "the recovery handler must not probe synchronously")
-	require.True(t, m.mcpFetchInFlight,
-		"recovery must re-sync the MCP states: events published while the stream was down are gone")
 }
 
 // TestMCPAuthCompleteRefreshesStates pins the OAuth completion path: when

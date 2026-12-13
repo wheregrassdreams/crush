@@ -27,7 +27,6 @@ import (
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/filetracker"
 	"github.com/charmbracelet/crush/internal/format"
-	"github.com/charmbracelet/crush/internal/herdr"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/log"
@@ -83,17 +82,12 @@ type App struct {
 	cleanupFuncs       []func(context.Context) error
 	agentNotifications *pubsub.Broker[notify.Notification]
 	// runCompletions is the authoritative per-run completion signal,
-	// emitted once per top-level agent turn after all message
-	// updates have been flushed. Bridged into app.events so SSE
-	// subscribers (notably `crush run` in client/server mode) can
+	// emitted once per top-level agent turn after all message updates
+	// have been flushed. Bridged into app.events so subscribers can
 	// drive their exit on a deterministic, payload-bearing event
 	// instead of guessing from message finish parts.
 	runCompletions *pubsub.Broker[notify.RunComplete]
 	toolProgress   *pubsub.Broker[tools.ToolProgress]
-
-	// herdrClient reports agent state to herdr when running inside
-	// a herdr-managed pane. Nil when not in a herdr environment.
-	herdrClient *herdr.Client
 
 	// hookRunner runs user hooks for every event; it reads the config
 	// store on each event so reloads need no extra wiring.
@@ -240,15 +234,6 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, skillsMgr
 	mcp.Acquire()
 	go mcp.Initialize(ctx, app.Permissions, store, forceStart, localDisabled)
 
-	// Start herdr integration when running inside a herdr pane.
-	app.herdrClient = herdr.Init()
-	herdr.BridgeLocal(ctx, app.herdrClient, herdr.BridgeSources{
-		PermRequests:      app.Permissions,
-		PermNotifications: app.Permissions,
-		RunCompletions:    app.runCompletions,
-		Messages:          app.Messages,
-	})
-
 	// Release the shared database connection on shutdown. The pool
 	// closes the underlying *sql.DB when the last reference is released.
 	dataDir := cfg.Options.DataDirectory
@@ -347,14 +332,10 @@ func (app *App) RunCompletions() *pubsub.Broker[notify.RunComplete] {
 	return app.runCompletions
 }
 
-// ReportCurrentSession tells herdr which session the user is now
-// viewing so it can persist a resumable reference for the pane. Safe
-// to call when not running inside a herdr pane; the underlying client
-// is nil-safe. Call this whenever the active session changes (load,
-// new, or select).
+// ReportCurrentSession records the session the user is now viewing.
+// Call this whenever the active session changes (load, new, or select).
 func (app *App) ReportCurrentSession(sessionID string) {
 	app.currentSessionID.Store(sessionID)
-	app.herdrClient.SetSessionID(sessionID)
 }
 
 // RunNonInteractive runs the application in non-interactive mode with the
@@ -475,7 +456,6 @@ func (app *App) RunNonInteractive(ctx context.Context, output io.Writer, prompt,
 	// session.
 	app.Permissions.AutoApproveSession(sess.ID)
 
-	// Report session identity to herdr.
 	app.ReportCurrentSession(sess.ID)
 
 	answer, err := newAnswerPrinter(ctx, output, sess.ID, app.Messages, continueSessionID != "" || useLast)
@@ -1073,9 +1053,6 @@ func (app *App) Shutdown() {
 	wg.Go(func() {
 		shell.GetBackgroundShellManager().KillOwned(shutdownCtx, app)
 	})
-
-	// Close herdr client to stop its background writer.
-	app.herdrClient.Close()
 
 	// Shutdown all LSP clients.
 	wg.Go(func() {

@@ -20,7 +20,7 @@ func BenchmarkThemeSwitchDraw(b *testing.B) {
 	themes := []styles.Styles{gruvbox, styles.CharmtonePantera()}
 	for _, n := range []int{20, 200, 800} {
 		b.Run(fmt.Sprintf("msgs=%d", n*2), func(b *testing.B) {
-			u := newHostThemeTestUI(b, nil)
+			u := newThemeTestUI(b, nil)
 			u.chat.scrollbarMode = config.ScrollbarAlways
 			const width, height = 140, 40
 			u.chat.SetSize(width, height)

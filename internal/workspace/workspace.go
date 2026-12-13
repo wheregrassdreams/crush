@@ -1,7 +1,7 @@
 // Package workspace defines the Workspace interface used by all
 // frontends (TUI, CLI) to interact with a running workspace. Two
 // implementations exist: one wrapping a local app.App instance and one
-// wrapping the HTTP client SDK.
+// driving an external ACP agent.
 package workspace
 
 import (
@@ -19,7 +19,6 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/skills"
@@ -32,59 +31,16 @@ var (
 	// ErrAgentNotInitialized means the workspace exists but its coder
 	// agent has not been configured/initialized (e.g. no model set).
 	ErrAgentNotInitialized = errors.New("coder agent is not initialized")
-	// ErrServerUnreachable means the client could not reach the server
-	// to determine the agent's status (server down, or the workspace was
-	// torn down out from under the client).
+	// ErrServerUnreachable means the agent backend could not be reached
+	// to determine the agent's status.
 	ErrServerUnreachable = errors.New("lost connection to the crush server")
-	// ErrWorkspaceGone means the server is reachable but no longer knows
-	// this client's workspace: it was torn down, or the server was
-	// replaced underneath the client. The subscription loop re-registers
-	// the workspace in the background when it sees this.
-	ErrWorkspaceGone = errors.New("the server reset this workspace; reconnecting")
-	// ErrStreamClosed means an established event stream ended.
-	// Resubscribing usually succeeds immediately, but events published in
-	// the meantime are lost for good, so the client treats it as a
-	// degraded link that requires a resync.
-	ErrStreamClosed = errors.New("the event stream closed; reconnecting")
 )
 
-// ConnectionState describes the health of the client-server link as
-// reported by the [ClientWorkspace] subscription loop.
-type ConnectionState int
-
-const (
-	// ConnectionDegraded means the event stream is down (or the workspace
-	// was lost server-side) and the client is retrying or re-registering
-	// in the background.
-	ConnectionDegraded ConnectionState = iota
-	// ConnectionRecovered means the event stream was re-established,
-	// possibly against a re-created workspace.
-	ConnectionRecovered
-)
-
-// ConnectionEvent is delivered to the TUI as a tea.Msg on degraded and
-// recovered transitions of the client-server link. Local (in-process)
-// workspaces never emit it.
-type ConnectionEvent struct {
-	State ConnectionState
-	// Err is the most recent failure, set when State is
-	// ConnectionDegraded.
-	Err error
-	// Stuck marks a degraded connection that has resisted repeated
-	// recovery attempts. The loop keeps retrying regardless; the UI
-	// should escalate from a transient notice to a persistent error.
-	Stuck bool
-}
-
-// HostThemeEvent is delivered to the TUI as a tea.Msg when the host
-// application running Crush in a pane (an editor, for example) sets or
-// clears its theme on the server. Clients also receive the current theme
-// when their event stream attaches, and the current theme or its absence
-// after a reconnect, so the same theme can arrive more than once. Local
-// (in-process) workspaces never emit it.
-type HostThemeEvent struct {
-	// Theme is the host's theme, or nil when the host cleared it.
-	Theme *proto.HostTheme
+// ShellCommandResponse is the result of a shell command run by a workspace.
+// A workspace that cannot run shell commands returns [ErrACPUnsupported].
+type ShellCommandResponse struct {
+	Output   string `json:"output"`
+	ExitCode int    `json:"exit_code"`
 }
 
 // LSPClientInfo holds information about an LSP client's state. This is
@@ -152,17 +108,16 @@ type Workspace interface {
 
 	// RoutesChannelEvents reports whether the workspace's backing
 	// process routes MCP channel events into sessions itself. When
-	// true (client/server mode), frontends must not inject channel
-	// messages on EventChannelMessage — the server injects each event
-	// exactly once and the resulting turn arrives through the normal
-	// session/message event stream. When false (in-process mode), the
-	// frontend owns injection.
+	// true, frontends must not inject channel messages on
+	// EventChannelMessage: the agent injects each event exactly once and
+	// the resulting turn arrives through the normal session/message
+	// event stream. When false, the frontend owns injection.
 	RoutesChannelEvents() bool
 
 	// Agent
 	AgentRun(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error
 	AgentRunChannel(ctx context.Context, channel, sessionID, prompt string, attachments ...message.Attachment) error
-	AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (proto.ShellCommandResponse, error)
+	AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (ShellCommandResponse, error)
 	AgentCancel(sessionID string)
 	AgentIsBusy() bool
 	AgentIsSessionBusy(sessionID string) bool
@@ -171,7 +126,7 @@ type Workspace interface {
 	// AgentReadyErr reports nil when the coder agent is ready to accept
 	// work, or a descriptive error otherwise: ErrAgentNotInitialized
 	// when the agent simply isn't set up, or ErrServerUnreachable
-	// (wrapped) when the client could not reach the server to find out.
+	// (wrapped) when the agent backend could not be reached to find out.
 	// It lets the UI show an actionable message instead of collapsing
 	// both cases into "agent offline".
 	AgentReadyErr() error
@@ -199,10 +154,6 @@ type Workspace interface {
 	PermissionDeny(perm permission.PermissionRequest) bool
 	PermissionMode() permission.PermissionMode
 	PermissionSetMode(mode permission.PermissionMode)
-
-	// HostContext returns what the host application has in view, such
-	// as its open files, or the zero context when there is no host.
-	HostContext(ctx context.Context) (proto.HostContext, error)
 
 	// Questions
 	//

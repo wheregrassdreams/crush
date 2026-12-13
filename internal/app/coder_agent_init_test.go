@@ -8,7 +8,6 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,9 +45,7 @@ func (c *initFakeCoordinator) GenerateTitle(context.Context, string, string) {
 func (c *initFakeCoordinator) ListSettledMessages(context.Context, string) ([]message.Message, error) {
 	return nil, nil
 }
-func (c *initFakeCoordinator) AddNote(string, string)           {}
-func (c *initFakeCoordinator) SetHostContext(proto.HostContext) {}
-func (c *initFakeCoordinator) HostContext() proto.HostContext   { return proto.HostContext{} }
+func (c *initFakeCoordinator) AddNote(string, string) {}
 
 // TestInitCoderAgentCreateOnly: once a coordinator exists, a second
 // initialization (headless or interactive) is a no-op, so a channel push

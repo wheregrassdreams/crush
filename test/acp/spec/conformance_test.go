@@ -18,7 +18,6 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
 	acp "github.com/coder/acp-go-sdk"
@@ -75,8 +74,6 @@ func (c *stubCoordinator) AddNote(_, _ string)                               {}
 func (c *stubCoordinator) ListSettledMessages(_ context.Context, _ string) ([]message.Message, error) {
 	return nil, nil
 }
-func (c *stubCoordinator) SetHostContext(_ proto.HostContext)           {}
-func (c *stubCoordinator) HostContext() proto.HostContext               { return proto.HostContext{} }
 func (c *stubCoordinator) Model() agent.Model                           { return agent.Model{} }
 func (c *stubCoordinator) UpdateModels(_ context.Context) error         { return nil }
 func (c *stubCoordinator) GenerateTitle(_ context.Context, _, _ string) {}
@@ -1245,5 +1242,3 @@ func (c *stubBlockingCoordinator) AddNote(_, _ string) {}
 func (c *stubBlockingCoordinator) ListSettledMessages(_ context.Context, _ string) ([]message.Message, error) {
 	return nil, nil
 }
-func (c *stubBlockingCoordinator) SetHostContext(_ proto.HostContext) {}
-func (c *stubBlockingCoordinator) HostContext() proto.HostContext     { return proto.HostContext{} }

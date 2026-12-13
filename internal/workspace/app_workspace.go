@@ -20,7 +20,6 @@ import (
 	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
@@ -126,7 +125,7 @@ func (w *AppWorkspace) AgentRunChannel(ctx context.Context, channel, sessionID, 
 	return err
 }
 
-func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (proto.ShellCommandResponse, error) {
+func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, command string, termWidth int, onProgress func(string), isFirstMessage bool) (ShellCommandResponse, error) {
 	var persist shell.PersistFunc
 	if sessionID != "" {
 		persist = func(cmd, output string, exitCode int) error {
@@ -151,7 +150,7 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 	}
 
 	if err != nil && onProgress == nil {
-		return proto.ShellCommandResponse{}, err
+		return ShellCommandResponse{}, err
 	}
 
 	// Persist if we used the streaming path (persist wasn't called by RunAndPersist).
@@ -167,7 +166,7 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 		w.app.Agent().GenerateTitle(titleCtx, sessionID, "$ "+command)
 	}
 
-	return proto.ShellCommandResponse{
+	return ShellCommandResponse{
 		Output:   result.Output,
 		ExitCode: result.ExitCode,
 	}, nil
@@ -286,15 +285,6 @@ func (w *AppWorkspace) PermissionMode() permission.PermissionMode {
 
 func (w *AppWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 	w.app.Permissions.SetPermissionMode(mode)
-}
-
-// -- Host context --
-
-func (w *AppWorkspace) HostContext(_ context.Context) (proto.HostContext, error) {
-	if w.app.AgentCoordinator == nil {
-		return proto.HostContext{}, nil
-	}
-	return w.app.AgentCoordinator.HostContext(), nil
 }
 
 // -- Questions --

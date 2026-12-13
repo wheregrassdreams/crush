@@ -97,7 +97,7 @@ func TestApplyTheme_RendersOnlyVisibleItems(t *testing.T) {
 	t.Parallel()
 
 	const width, height = 80, 10
-	ui := newHostThemeTestUI(t, nil)
+	ui := newThemeTestUI(t, nil)
 	ui.chat.scrollbarMode = config.ScrollbarAlways
 	ui.chat.SetSize(width, height)
 	items, msgs := newCountingItems(50)
@@ -147,7 +147,7 @@ func TestApplyTheme_KeepsStreamedHeights(t *testing.T) {
 	t.Parallel()
 
 	const width, height = 60, 10
-	ui := newHostThemeTestUI(t, nil)
+	ui := newThemeTestUI(t, nil)
 	ui.chat.SetSize(width, height)
 	item := chat.NewAssistantMessageItem(ui.com.Styles, assistantMessage("", false))
 	ui.chat.SetMessages(item)

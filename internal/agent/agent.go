@@ -45,7 +45,6 @@ import (
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
-	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/stringext"
@@ -109,10 +108,6 @@ type SessionAgentCall struct {
 	PresencePenalty  *float64
 	NonInteractive   bool
 
-	// HostContext is what the host application had in view when the
-	// prompt was sent. The model sees it with this prompt only; it is
-	// not stored with the message.
-	HostContext proto.HostContext
 	// OnComplete, when non-nil, replaces the default RunComplete
 	// publish path: the inner Run hands the terminal payload to this
 	// callback instead of emitting it on the RunComplete broker. The
@@ -1004,7 +999,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 
 	// Add the user message to the session. The context sent ahead of the
 	// prompt is stored with it so later requests replay the same text.
-	modelContext := hostContextPrompt(call.HostContext) + notesPrompt(a.takeNotes(call.SessionID))
+	modelContext := notesPrompt(a.takeNotes(call.SessionID))
 	_, err = a.createUserMessage(ctx, call, modelContext)
 	if err != nil {
 		return nil, err

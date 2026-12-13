@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/charmbracelet/crush/internal/server"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -19,8 +18,8 @@ func TestTakeResumeToken(t *testing.T) {
 }
 
 func TestResumeCommand(t *testing.T) {
-	origHost, origArgs := clientHost, os.Args
-	t.Cleanup(func() { clientHost, os.Args = origHost, origArgs })
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	wd, err := os.Getwd()
@@ -29,7 +28,6 @@ func TestResumeCommand(t *testing.T) {
 	// The absolute path the user ran, such as a Homebrew or Nix link, is kept
 	// rather than resolved to the versioned file behind it.
 	link := filepath.Join(t.TempDir(), "crush")
-	clientHost = server.DefaultHost()
 	for arg0, want := range map[string]string{
 		"crush":     "crush",
 		link:        link,
@@ -50,10 +48,9 @@ func TestResumeCommand(t *testing.T) {
 		"--data-dir", "data", "-yy", "--channels", "server:webhook",
 		"--prompt", "coder=/p/coder.md", "--prompt", "task=/p/task.md",
 	}))
-	clientHost = "tcp://127.0.0.1:9999"
 	require.Equal(t,
 		[]string{
-			"crush", "--host", "tcp://127.0.0.1:9999", "--data-dir", filepath.Join(wd, "data"),
+			"crush", "--data-dir", filepath.Join(wd, "data"),
 			"--prompt", "coder=/p/coder.md", "--prompt", "task=/p/task.md",
 		},
 		resumeCommand(c),

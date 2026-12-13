@@ -141,6 +141,12 @@ type openEditorMsg struct {
 	Text string
 }
 
+// transparencyToggledMsg reports that the user's transparent background
+// toggle reached the config.
+type transparencyToggledMsg struct {
+	transparent bool
+}
+
 type shellResultMsg struct {
 	PendingID string // ID of the pending ShellItem to update.
 	Command   string
@@ -264,10 +270,6 @@ type UI struct {
 	// discarding that choice, even in client/server mode where the
 	// config round-trip may not reflect the selection immediately.
 	userThemeSelected bool
-
-	// hostTheme tracks the theme a host application pushes through the
-	// server (see hosttheme.go).
-	hostTheme hostThemeState
 
 	focus uiFocusState
 	state uiState
@@ -1679,20 +1681,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Msg:  text,
 			TTL:  10 * time.Second,
 		}))
-	case workspace.ConnectionEvent:
-		cmds = append(cmds, m.handleConnectionEvent(msg)...)
-	case workspace.HostThemeEvent:
-		if cmd := m.handleHostThemeEvent(msg); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case hostThemeStylesMsg:
-		if cmd := m.handleHostThemeStyles(msg); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
 	case transparencyToggledMsg:
-		// The user's choice wins over a host theme's override.
 		m.isTransparent = msg.transparent
-		m.hostTheme.transparent = false
 		status := "disabled"
 		if msg.transparent {
 			status = "enabled"
@@ -1932,45 +1922,6 @@ func forEachToolItem(items []chat.MessageItem, visit func(chat.ToolMessageItem))
 			forEachToolItem(nested, visit)
 		}
 	}
-}
-
-// handleConnectionEvent reports the health of the client-server link and,
-// once it recovers, reloads the open session. A reload is always needed
-// after a degraded episode: events published while the stream was down are
-// gone, and if the workspace itself was re-created any run died with it.
-func (m *UI) handleConnectionEvent(msg workspace.ConnectionEvent) []tea.Cmd {
-	info := util.InfoMsg{
-		Type: util.InfoTypeWarn,
-		Msg:  "Lost connection to the Crush server — reconnecting…",
-		TTL:  30 * time.Second,
-	}
-	switch msg.State {
-	case workspace.ConnectionDegraded:
-		slog.Warn("Server connection degraded", "error", msg.Err, "stuck", msg.Stuck)
-		if msg.Stuck {
-			info.Type = util.InfoTypeError
-			info.Msg = "Can't restore the connection to the Crush server. Restart Crush to recover."
-			info.TTL = time.Minute
-		}
-	case workspace.ConnectionRecovered:
-		info = util.InfoMsg{
-			Type: util.InfoTypeSuccess,
-			Msg:  "Reconnected to the Crush server.",
-			TTL:  DefaultStatusTTL,
-		}
-	}
-	cmds := []tea.Cmd{m.status.Show(info)}
-	if msg.State == workspace.ConnectionRecovered {
-		// Events published while the stream was down are gone: re-sync the
-		// memoized MCP states alongside the session reload.
-		if cmd := m.requestMCPRefresh(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if m.session != nil {
-			cmds = append(cmds, m.loadSession(m.session.ID))
-		}
-	}
-	return cmds
 }
 
 // loadNestedToolCalls recursively loads nested tool calls for agent/agentic_fetch tools.
@@ -2488,8 +2439,7 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		}))
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleTransparentBackground:
-		// Flip what is on screen, which a host theme may have overridden,
-		// rather than the config value.
+		// Flip what is on screen rather than the config value.
 		newValue := !m.isTransparent
 		ws := m.com.Workspace
 		cmds = append(cmds, func() tea.Msg {
@@ -2519,7 +2469,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		}
 		m.applyTheme(newStyles)
 		m.preThemeStyles = nil
-		m.userAppliedTheme()
 		cmds = append(cmds, util.ReportInfo("Theme switched to "+themeName))
 		m.userThemeSelected = true
 		m.dialog.CloseDialog(dialog.ThemeID)
@@ -2575,7 +2524,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			}
 			m.applyTheme(newStyles)
 			m.preThemeStyles = nil
-			m.userAppliedTheme()
 		}
 		cmds = append(cmds, util.ReportInfo("Theme saved"))
 		m.dialog.CloseDialog(dialog.ThemeEditorID)
@@ -2607,7 +2555,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 				// A preview snapshot holds the styles from before the
 				// revert; esc must not bring them back.
 				m.preThemeStyles = nil
-				m.userAppliedTheme()
 			}
 		}
 		cmds = append(cmds, util.ReportInfo("Reverted "+msg.Name+" to its built-in colors"))
@@ -2690,7 +2637,6 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			}
 			m.applyTheme(newStyles)
 			m.preThemeStyles = nil
-			m.userAppliedTheme()
 		}
 		cmds = append(cmds, util.ReportInfo("Deleted theme "+msg.Name))
 		m.dialog.CloseDialog(dialog.ThemeID)
@@ -3617,7 +3563,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 						m.completionsStartIndex = curIdx
 						m.completionsPositionStart = m.completionsPosition()
 						depth, limit := m.com.Config().Options.TUI.Completions.Limits()
-						cmds = append(cmds, m.completions.Open(depth, limit, hostOpenFiles(m.com.Workspace)))
+						cmds = append(cmds, m.completions.Open(depth, limit, nil))
 					}
 				}
 
@@ -5436,9 +5382,7 @@ func (m *UI) cacheSidebarLogo(width int) {
 // invalidating the markdown renderer cache and re-rendering the entire
 // transcript for no visible change.
 // A theme explicitly selected in the config always wins, so provider
-// changes never discard the user's choice. An active host theme wins too:
-// the provider's theme is only recorded, to revert to once the host clears
-// its theme.
+// changes never discard the user's choice.
 func (m *UI) applyThemeForProvider(providerID string) {
 	// A theme the user explicitly selected always wins over the
 	// per-provider default, so provider or session changes never discard
@@ -5452,9 +5396,6 @@ func (m *UI) applyThemeForProvider(providerID string) {
 		return
 	}
 	m.themeKey = key
-	if m.hostTheme.active {
-		return
-	}
 	m.applyTheme(styles.ThemeForKey(key))
 }
 

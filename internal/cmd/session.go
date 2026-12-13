@@ -25,7 +25,6 @@ import (
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
-	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
@@ -99,9 +98,8 @@ func init() {
 	sessionCmd.AddCommand(sessionRenameCmd)
 }
 
-// sessionStore is where the session commands find sessions: the server in
-// client/server mode, so it can tell open clients about changes, or else
-// the project's database.
+// sessionStore is where the session commands find sessions: the project's
+// database.
 type sessionStore interface {
 	sessionFinder
 	DeleteSession(ctx context.Context, id string) error
@@ -147,46 +145,13 @@ func (s localSessionStore) Config() *config.Config {
 	return s.cfg
 }
 
-// serverSessionStore goes through the server. The API has no rename, so a
-// rename saves the session with its new title, as the TUI does.
-type serverSessionStore struct {
-	*workspace.ClientWorkspace
-}
-
-func (s serverSessionStore) RenameSession(ctx context.Context, sess session.Session, title string) error {
-	sess.Title = title
-	_, err := s.SaveSession(ctx, sess)
-	return err
-}
-
 func sessionSetup(cmd *cobra.Command) (context.Context, sessionStore, func(), error) {
 	dataDir, _ := cmd.Flags().GetString("data-dir")
 	ctx := cmd.Context()
 
-	clientServer, cfg, err := clientServerMode(cmd)
+	cfg, err := loadLocalConfig(cmd)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-
-	// Like `crush run`, only use a server that is already up rather than
-	// leave one behind for a one-off command.
-	if clientServer && serverRunning(ctx) {
-		c, ws, cleanup, err := connectToServer(cmd)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return ctx, serverSessionStore{workspace.NewClientWorkspace(c, *ws)}, cleanup, nil
-	}
-
-	if cfg == nil {
-		cwd, err := ResolveCwd(cmd)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		cfg, err = config.Init(cmd.Context(), cwd, dataDir, false)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to initialize config: %w", err)
-		}
 	}
 	if dataDir == "" {
 		dataDir = cfg.Config().Options.DataDirectory
