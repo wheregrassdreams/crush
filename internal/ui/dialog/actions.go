@@ -95,9 +95,6 @@ type (
 		Name string
 	}
 	ActionInitializeProject struct{}
-	ActionSummarize         struct {
-		SessionID string
-	}
 	// ActionPermissionResponse carries the user's decision on a
 	// permission request.
 	ActionPermissionResponse struct {

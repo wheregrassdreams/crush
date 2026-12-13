@@ -701,9 +701,6 @@ func (w *ACPWorkspace) AgentClearQueue(string) {}
 // AgentSetMain switches the active agent. The external agent decides.
 func (w *ACPWorkspace) AgentSetMain(string) error { return nil }
 
-// AgentSummarize is not part of ACP.
-func (w *ACPWorkspace) AgentSummarize(context.Context, string) error { return ErrACPUnsupported }
-
 // UpdateAgentModel refreshes the model list. Not needed here.
 func (w *ACPWorkspace) UpdateAgentModel(context.Context) error { return nil }
 

@@ -370,11 +370,6 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
 	}
 
-	// Only show compact command if there's an active session
-	if c.hasSession {
-		commands = append(commands, NewCommandItem(c.com.Styles, "summarize", "Summarize Session", "", ActionSummarize{SessionID: c.sessionID}))
-	}
-
 	// Agent-advertised slash commands. Selecting one only fills the
 	// composer: execution stays with the agent, which may prompt for
 	// input the frontend cannot know about.

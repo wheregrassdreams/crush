@@ -3,8 +3,8 @@
 // here instead of in internal/agent/tools so the UI can decode tool payloads
 // without importing the agent runtime.
 //
-// This is a mechanical carve: every type is copied verbatim, JSON tags
-// included, and the runtime keeps aliases so its call sites are unchanged.
+// This is a mechanical carve of the tool wire contract the transcript
+// renders; the types exist only here now that the agent runtime is gone.
 package toolmeta
 
 // Tool names. These are the wire names the agent puts on tool calls and
