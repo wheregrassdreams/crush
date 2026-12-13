@@ -267,8 +267,9 @@ func (m *UI) hasAttachments() bool {
 // changeAttachments runs change and relays out if it moved the pills gap.
 func (m *UI) changeAttachments(change func() bool) bool {
 	hadGap := m.pillsAttachmentGap()
+	hadHeight := m.editorAttachmentsHeight()
 	changed := change()
-	if m.pillsAttachmentGap() != hadGap {
+	if m.pillsAttachmentGap() != hadGap || m.editorAttachmentsHeight() != hadHeight {
 		m.updateLayoutAndSize()
 		m.invalidateFrames()
 	}

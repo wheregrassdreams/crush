@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 )
@@ -28,9 +29,12 @@ type UserMessageItem struct {
 	*cachedMessageItem
 	*focusableMessageItem
 
-	attachments *attachments.Renderer
-	message     *message.Message
-	sty         *styles.Styles
+	attachments  *attachments.Renderer
+	message      *message.Message
+	sty          *styles.Styles
+	imageSupport *fimage.ImageSupport
+	imageRegions []ImageRegion
+	imageHover   int
 }
 
 // newAttachmentRenderer builds the renderer user messages use to draw their
@@ -40,9 +44,9 @@ func newAttachmentRenderer(sty *styles.Styles) *attachments.Renderer {
 }
 
 // NewUserMessageItem creates a new UserMessageItem.
-func NewUserMessageItem(sty *styles.Styles, message *message.Message, attachments *attachments.Renderer) MessageItem {
+func NewUserMessageItem(sty *styles.Styles, message *message.Message, attachments *attachments.Renderer, opts ...ItemOptions) MessageItem {
 	v := list.NewVersioned()
-	return &UserMessageItem{
+	m := &UserMessageItem{
 		Versioned:                v,
 		highlightableMessageItem: defaultHighlighter(sty, v),
 		cachedMessageItem:        &cachedMessageItem{},
@@ -50,7 +54,14 @@ func NewUserMessageItem(sty *styles.Styles, message *message.Message, attachment
 		attachments:              attachments,
 		message:                  message,
 		sty:                      sty,
+		imageHover:               -1,
 	}
+	for _, opt := range opts {
+		if opt.ImageSupport != nil {
+			m.imageSupport = opt.ImageSupport
+		}
+	}
+	return m
 }
 
 // Message returns the message the item renders.
@@ -91,8 +102,17 @@ func (m *UserMessageItem) RawRender(width int) string {
 		content = strings.TrimSuffix(result, "\n")
 	}
 
+	m.imageRegions = m.imageRegions[:0]
 	if len(m.message.BinaryContent()) > 0 {
+		if m.attachments != nil {
+			m.attachments.SetImageSupport(m.imageSupport)
+		}
 		attachmentsStr := m.renderAttachments(cappedWidth)
+		offset := 0
+		if content != "" {
+			offset = lipgloss.Height(content) + 1
+		}
+		m.recordImageRegions(offset)
 		if content == "" {
 			content = attachmentsStr
 		} else {
@@ -164,18 +184,100 @@ func (m *UserMessageItem) ID() string {
 	return m.message.ID
 }
 
-// renderAttachments renders attachments.
+// renderAttachments renders attachments, including image thumbnails. This
+// message is already posted, so the attachment can't be removed; don't
+// render the remove button.
 func (m *UserMessageItem) renderAttachments(width int) string {
-	var attachments []message.Attachment
-	for _, at := range m.message.BinaryContent() {
-		attachments = append(attachments, message.Attachment{
-			FileName: at.Path,
-			MimeType: at.MIMEType,
+	if m.attachments == nil {
+		return ""
+	}
+	return m.attachments.Render(m.attachmentList(), false, false, width)
+}
+
+// attachmentList converts the message's binary parts into the attachment
+// shape the shared renderer draws, keeping the payload for thumbnails.
+func (m *UserMessageItem) attachmentList() []message.Attachment {
+	parts := m.message.BinaryContent()
+	out := make([]message.Attachment, 0, len(parts))
+	for _, part := range parts {
+		name := previewName(part)
+		if name == "" {
+			name = part.Path
+		}
+		out = append(out, message.Attachment{
+			FilePath: part.Path,
+			FileName: name,
+			MimeType: part.MIMEType,
+			Content:  part.Data,
 		})
 	}
-	// This message is already posted, so the attachment can't be removed;
-	// don't render the remove button.
-	return m.attachments.Render(attachments, false, false, width)
+	return out
+}
+
+// recordImageRegions maps the renderer's thumbnail rectangles into message
+// lines. offset is the line the attachments block starts on.
+func (m *UserMessageItem) recordImageRegions(offset int) {
+	if m.attachments == nil {
+		return
+	}
+	for _, bounds := range m.attachments.ImageBounds() {
+		m.imageRegions = append(m.imageRegions, ImageRegion{
+			Index: bounds.Index,
+			Line:  offset + bounds.Y0,
+			Col:   bounds.X0,
+			Cols:  bounds.X1 - bounds.X0,
+			Rows:  bounds.Y1 - bounds.Y0,
+		})
+	}
+}
+
+// ImageAt returns the image part index at the given raw-render coordinates.
+func (m *UserMessageItem) ImageAt(x, y int) (int, bool) {
+	for _, region := range m.imageRegions {
+		if y >= region.Line && y < region.Line+max(1, region.Rows) &&
+			x >= region.Col && x < region.Col+region.Cols {
+			return region.Index, true
+		}
+	}
+	return 0, false
+}
+
+// PreviewImages returns the message's images for the preview overlay.
+func (m *UserMessageItem) PreviewImages() []fimage.Preview {
+	return previewImagesOf(m.message.BinaryContent())
+}
+
+// ImageHoverInfo implements [ImageHoverable].
+func (m *UserMessageItem) ImageHoverInfo(index int) HoverInfo {
+	return imageHoverInfo(index, m.PreviewImages())
+}
+
+// SetImageHovered implements [ImageHoverable].
+func (m *UserMessageItem) SetImageHovered(index int) bool {
+	if m.imageHover == index {
+		return false
+	}
+	m.imageHover = index
+	return true
+}
+
+// ImageCmds implements [ImageTransmitter], uploading the thumbnails the
+// renderer laid out.
+func (m *UserMessageItem) ImageCmds(int) []tea.Cmd {
+	if m.attachments == nil {
+		return nil
+	}
+	return m.attachments.ImageCmds()
+}
+
+// HasPendingImages reports whether this message has thumbnails that have not
+// been laid out yet, so the UI can schedule one follow-up frame.
+func (m *UserMessageItem) HasPendingImages() bool {
+	if m.attachments == nil || m.imageSupport == nil || !m.imageSupport.Graphics {
+		return false
+	}
+	return len(m.message.BinaryContent()) > 0 &&
+		m.attachments.HasPendingImages(m.attachmentList())
 }
 
 // HandleKeyEvent implements KeyEventHandler.

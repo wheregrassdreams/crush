@@ -89,10 +89,6 @@ const gitBranchFetchTimeout = 10 * time.Second
 // TextareaMaxHeight is the maximum height of the prompt textarea.
 const TextareaMaxHeight = 15
 
-// editorHeightMargin is the vertical margin added to the textarea height to
-// account for the attachments row (top) and bottom margin.
-const editorHeightMargin = 2
-
 // TextareaMinHeight is the minimum height of the prompt textarea.
 const TextareaMinHeight = 3
 
@@ -316,6 +312,10 @@ type UI struct {
 	// items. Items hold a pointer to it so a late Kitty graphics report
 	// still upgrades images already in the transcript.
 	imageSupport chat.ImageSupport
+
+	// imageTickPending guards the one follow-up frame scheduled after a
+	// frame that laid out new image thumbnails.
+	imageTickPending bool
 
 	// Editor components
 	textarea textarea.Model
@@ -828,6 +828,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The upload landed; repaint so the card shows the image instead
 		// of its fallback.
 		m.invalidateFrames()
+	case attachments.ImageTransmittedMsg:
+		// A composer or echoed-message thumbnail landed. Drop the echoed
+		// user-message caches so they redraw with the image.
+		m.invalidateFrames()
+		m.chat.RefreshUserAttachments()
+	case imageRenderTickMsg:
+		m.imageTickPending = false
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[workspace.RunComplete]:
@@ -1174,13 +1181,21 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 
-		// Check if the click landed on an attachment's remove button.
-		// The attachment chips are rendered on the first row of the
-		// editor layout area, above the textarea.
-		if m.activeInline == nil && msg.Button == uv.MouseLeft && len(m.attachments.List()) > 0 && msg.Y == m.layout.editor.Min.Y {
-			relX := msg.X - m.layout.editor.Min.X
-			if m.changeAttachments(func() bool { return m.attachments.HandleClick(relX) }) {
-				return m, tea.Batch(cmds...)
+		// Check if the click landed in the attachment band: a remove
+		// button deletes, an image thumbnail opens the preview overlay.
+		if m.activeInline == nil && msg.Button == uv.MouseLeft && m.attachments != nil && len(m.attachments.List()) > 0 {
+			relY := msg.Y - m.layout.editor.Min.Y
+			if relY >= 0 && relY < m.editorAttachmentsHeight() {
+				relX := msg.X - m.layout.editor.Min.X
+				removed, imageIndex := m.attachments.HandleClickAt(relX, relY)
+				if removed {
+					m.changeAttachments(func() bool { return true })
+					return m, tea.Batch(cmds...)
+				}
+				if imageIndex >= 0 {
+					cmds = append(cmds, m.openComposerImagePreview(imageIndex))
+					return m, tea.Batch(cmds...)
+				}
 			}
 		}
 
@@ -1590,6 +1605,20 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// scroll, session load); make sure the clock is running. This is the
 	// sole place the clock is armed so a tick never sits inside a caller's
 	// tea.Sequence.
+	// Composer thumbnails are laid out by renderEditorView; drain whatever
+	// the previous frame recorded.
+	if m.attachments != nil {
+		cmds = append(cmds, m.attachments.ImageCmds()...)
+	}
+	if !m.imageTickPending &&
+		(m.chat.NeedsImageRender() || (m.attachments != nil && m.attachments.HasPendingImages())) {
+		// An image was laid out this frame: run one follow-up update so
+		// ImageCmds sees the recorded rectangles and uploads them.
+		m.imageTickPending = true
+		cmds = append(cmds, tea.Tick(imageRenderTickDelay, func(time.Time) tea.Msg {
+			return imageRenderTickMsg{}
+		}))
+	}
 	if m.state == uiChat {
 		// Any update may have laid out a message with images that still
 		// need uploading. Items report only in-flight work, so this is a
@@ -1610,6 +1639,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, tea.Batch(cmds...)
 }
+
+// imageRenderTickMsg gives the frame that just rendered a chance to report
+// its image uploads. Thumbnail rectangles are recorded during View, so the
+// upload commands can only be built on the next Update.
+type imageRenderTickMsg struct{}
+
+// imageRenderTickDelay leaves one frame for the layout to be painted before
+// the follow-up update drains the uploads it recorded.
+const imageRenderTickDelay = 16 * time.Millisecond
 
 // openImagePreview opens the modal preview for one image of a message. The
 // image data was already decoded by the item for rendering, so opening is
@@ -1639,6 +1677,47 @@ func (m *UI) openImagePreview(request chat.ImagePreviewMsg) tea.Cmd {
 	return cmd
 }
 
+// openComposerImagePreview opens the shared preview for one image the composer
+// is about to send. Navigation covers the composer's other image attachments.
+func (m *UI) openComposerImagePreview(attachmentIndex int) tea.Cmd {
+	if m.attachments == nil {
+		return nil
+	}
+	list := m.attachments.List()
+	if attachmentIndex < 0 || attachmentIndex >= len(list) {
+		return nil
+	}
+	var (
+		images       []fimage.Preview
+		previewIndex int
+	)
+	for i, att := range list {
+		if !att.IsImage() || len(att.Content) == 0 {
+			continue
+		}
+		if i == attachmentIndex {
+			previewIndex = len(images)
+		}
+		images = append(images, fimage.Preview{
+			MIMEType: att.MimeType,
+			Data:     att.Content,
+			Name:     att.FileName,
+		})
+	}
+	if len(images) == 0 {
+		return nil
+	}
+	m.clearChatHover()
+	m.dialog.CloseDialog(dialog.ImagePreviewID)
+	preview, cmd := dialog.NewImagePreview(m.com, images, previewIndex, dialog.ImagePreviewOptions{
+		Support: &m.imageSupport,
+		Width:   m.caps.Columns,
+		Height:  m.caps.Rows,
+	})
+	m.dialog.OpenDialog(preview)
+	return cmd
+}
+
 // syncImageSupport refreshes the image capabilities chat items read from the
 // shared ImageSupport pointer. It reports whether the set changed, so the
 // caller can drop cached fallback renders.
@@ -1653,6 +1732,9 @@ func (m *UI) syncImageSupport() bool {
 	cellW, cellH := m.caps.CellSize()
 	m.imageSupport.CellSize = fimage.CellSize{Width: cellW, Height: cellH}
 	_, m.imageSupport.Tmux = m.caps.Env.LookupEnv("TMUX")
+	if m.attachments != nil {
+		m.attachments.SetImageSupport(&m.imageSupport)
+	}
 	return m.imageSupport != prev
 }
 
@@ -3824,12 +3906,11 @@ func (m *UI) updateTextarea(msg tea.Msg) tea.Cmd {
 func (m *UI) forwardMouseToTextarea(msg tea.MouseMsg) (bool, tea.Cmd) {
 	mouse := msg.Mouse()
 
-	// The textarea is rendered inside layout.editor below the attachments
-	// row. renderEditorView always reserves the first row for attachments
-	// (an empty line when there are none), so the textarea always starts
-	// one row below the editor top.
-	const attachmentsRow = 1
-	origin := image.Pt(m.layout.editor.Min.X, m.layout.editor.Min.Y+attachmentsRow)
+	// The textarea is rendered inside layout.editor below the attachment
+	// band. renderEditorView always reserves at least one row for it (an
+	// empty line when there are none), and image thumbnails can make the
+	// band taller.
+	origin := image.Pt(m.layout.editor.Min.X, m.layout.editor.Min.Y+m.editorAttachmentsHeight())
 
 	// The textarea occupies its own height starting at the origin.
 	area := image.Rectangle{Min: origin, Max: origin.Add(image.Pt(m.layout.editor.Dx(), m.textarea.Height()))}
@@ -3915,7 +3996,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 	helpHeight := 1
 	// The editor height: textarea height + margin for attachments and bottom spacing.
 	// When an inline editor is active, use its height instead.
-	editorHeight := m.textarea.Height() + editorHeightMargin
+	editorHeight := m.textarea.Height() + m.editorAttachmentsHeight() + 1
 	if m.activeInline != nil {
 		// The editor content width depends only on terminal width
 		// and layout (not on editor height), so passing the current
@@ -5307,6 +5388,19 @@ func (m *UI) handleQuestionNotification(_ question.Notification) {
 		m.textarea.Focus()
 		m.updateLayoutAndSize()
 	}
+}
+
+// editorAttachmentsHeight returns the number of rows the composer's
+// attachment band occupies. The band reserves at least one row (the empty
+// separator above the textarea) and grows when image thumbnails are present.
+func (m *UI) editorAttachmentsHeight() int {
+	if m.attachments == nil || len(m.attachments.List()) == 0 {
+		return 1
+	}
+	if h := m.attachments.Height(m.width); h > 0 {
+		return h
+	}
+	return 1
 }
 
 // editorContentWidth returns the content width available to the

@@ -100,6 +100,36 @@ func previewName(bc message.BinaryContent) string {
 	return filepath.Base(bc.Path)
 }
 
+// previewImagesOf converts message parts into preview payloads.
+func previewImagesOf(parts []message.BinaryContent) []fimage.Preview {
+	images := make([]fimage.Preview, 0, len(parts))
+	for _, part := range parts {
+		images = append(images, fimage.Preview{
+			MIMEType: part.MIMEType,
+			Data:     part.Data,
+			Name:     previewName(part),
+		})
+	}
+	return images
+}
+
+// imageHoverInfo builds the shared hover tooltip for one image.
+func imageHoverInfo(index int, images []fimage.Preview) HoverInfo {
+	if index < 0 || index >= len(images) {
+		return HoverInfo{}
+	}
+	image := images[index]
+	meta := "Click to preview"
+	if image.Name != "" {
+		meta = image.Name + " · " + meta
+	}
+	return HoverInfo{
+		Title:  fmt.Sprintf("Image #%d", index+1),
+		Detail: fimage.Describe(image),
+		Meta:   meta,
+	}
+}
+
 // imageIDs returns the content ids of the message's image parts, recomputing
 // the (SHA-256) hash only when the set of parts changes. Streaming text does
 // not touch images, so a steady state hashes nothing.
@@ -302,34 +332,12 @@ func (a *AssistantMessageItem) ImageAt(x, y int) (int, bool) {
 
 // PreviewImages returns the message's images for the preview overlay.
 func (a *AssistantMessageItem) PreviewImages() []fimage.Preview {
-	parts := a.message.BinaryContent()
-	images := make([]fimage.Preview, 0, len(parts))
-	for _, part := range parts {
-		images = append(images, fimage.Preview{
-			MIMEType: part.MIMEType,
-			Data:     part.Data,
-			Name:     previewName(part),
-		})
-	}
-	return images
+	return previewImagesOf(a.message.BinaryContent())
 }
 
 // ImageHoverInfo implements [ImageHoverable].
 func (a *AssistantMessageItem) ImageHoverInfo(index int) HoverInfo {
-	images := a.PreviewImages()
-	if index < 0 || index >= len(images) {
-		return HoverInfo{}
-	}
-	image := images[index]
-	meta := "Click to preview"
-	if image.Name != "" {
-		meta = image.Name + " · " + meta
-	}
-	return HoverInfo{
-		Title:  fmt.Sprintf("Image #%d", index+1),
-		Detail: fimage.Describe(image),
-		Meta:   meta,
-	}
+	return imageHoverInfo(index, a.PreviewImages())
 }
 
 // SetImageHovered implements [ImageHoverable].
@@ -388,6 +396,14 @@ func (a *AssistantMessageItem) ImageCmds(width int) []tea.Cmd {
 		})
 	}
 	return cmds
+}
+
+// HasPendingImages reports whether the message has images that have not
+// been laid out yet, so the UI can schedule one follow-up frame after the
+// next render. Once an item has rendered, the normal ImageCmds flow owns the
+// uploads and this turns false.
+func (a *AssistantMessageItem) HasPendingImages() bool {
+	return a.imageWidth == 0 && len(a.message.BinaryContent()) > 0
 }
 
 // ImageTransmitted drops the cached image render after an upload completes,

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -116,4 +117,36 @@ func TestAssistantImageHover(t *testing.T) {
 	require.Contains(t, info.Detail, "8×8")
 	require.Contains(t, info.Meta, "red.png")
 	require.Empty(t, item.ImageHoverInfo(3).Title)
+}
+
+// TestUserMessageShowsImageThumbnail verifies the echoed user message draws
+// the same attachment thumbnail as the composer, with a clickable region.
+func TestUserMessageShowsImageThumbnail(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	item := NewUserMessageItem(&sty, &message.Message{
+		ID:   "user-image",
+		Role: message.User,
+		Parts: []message.ContentPart{
+			message.TextContent{Text: "what is this?"},
+			message.BinaryContent{Path: "red.png", MIMEType: "image/png", Data: pngBytes(t)},
+		},
+	}, attachments.NewRenderer(sty.Attachments)).(*UserMessageItem)
+
+	out := ansi.Strip(item.RawRender(80))
+	require.Contains(t, out, "what is this?")
+	require.Contains(t, out, "[image: image/png, 8x8]")
+	require.Contains(t, out, "red.png")
+
+	require.Len(t, item.imageRegions, 1)
+	region := item.imageRegions[0]
+	index, ok := item.ImageAt(region.Col, region.Line)
+	require.True(t, ok)
+	require.Equal(t, 0, index)
+
+	images := item.PreviewImages()
+	require.Len(t, images, 1)
+	require.Equal(t, "red.png", images[0].Name)
+	require.Equal(t, pngBytes(t), images[0].Data)
 }

@@ -490,7 +490,7 @@ func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults m
 		if len(items) > 0 {
 			return items
 		}
-		return []MessageItem{NewUserMessageItem(sty, msg, newAttachmentRenderer(sty))}
+		return []MessageItem{NewUserMessageItem(sty, msg, newAttachmentRenderer(sty), opts...)}
 	case message.Assistant:
 		var items []MessageItem
 		if ShouldRenderAssistantMessage(msg) {

@@ -27,7 +27,7 @@ type pendingTurn struct {
 func (m *UI) showPendingTurn(sessionID, prompt string, attachments []message.Attachment) bool {
 	m.pending = pendingTurn{sessionID: sessionID, after: m.chat.LastPromptID()}
 	if prompt != "" || len(attachments) > 0 {
-		m.pending.echo = chat.NewPendingUserItem(m.com.Styles, prompt, attachments)
+		m.pending.echo = chat.NewPendingUserItem(m.com.Styles, prompt, attachments, m.chatItemOptions())
 	}
 	return m.syncPendingItem()
 }

@@ -22,11 +22,15 @@ const PendingUserID = "pending-user"
 // sent, instead of waiting for the agent to store it and publish it back.
 // It is an ordinary user message item over an unsaved message, so the swap
 // for the stored one is invisible.
-func NewPendingUserItem(sty *styles.Styles, content string, atts []message.Attachment) MessageItem {
+func NewPendingUserItem(sty *styles.Styles, content string, atts []message.Attachment, opts ...ItemOptions) MessageItem {
 	parts := []message.ContentPart{message.TextContent{Text: content}}
 	for _, at := range atts {
+		path := at.FileName
+		if path == "" {
+			path = at.FilePath
+		}
 		parts = append(parts, message.BinaryContent{
-			Path:     at.FilePath,
+			Path:     path,
 			MIMEType: at.MimeType,
 			Data:     at.Content,
 		})
@@ -36,7 +40,7 @@ func NewPendingUserItem(sty *styles.Styles, content string, atts []message.Attac
 		Role:      message.User,
 		Parts:     parts,
 		CreatedAt: time.Now().Unix(),
-	}, newAttachmentRenderer(sty))
+	}, newAttachmentRenderer(sty), opts...)
 }
 
 // newTurnAnim builds the working spinner shown while a turn is in flight,

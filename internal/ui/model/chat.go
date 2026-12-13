@@ -409,6 +409,34 @@ func (m *Chat) ImageCmds() []tea.Cmd {
 	return cmds
 }
 
+// NeedsImageRender reports whether a visible item has image thumbnails that
+// have not been laid out yet. Thumbnail rectangles are recorded during
+// rendering, so the UI schedules one follow-up frame after the first paint
+// to turn them into upload commands.
+func (m *Chat) NeedsImageRender() bool {
+	if m.list.Len() == 0 {
+		return false
+	}
+	start, end := m.list.VisibleItemIndices()
+	for i := max(0, start); i <= end && i < m.list.Len(); i++ {
+		pending, ok := m.list.ItemAt(i).(interface{ HasPendingImages() bool })
+		if ok && pending.HasPendingImages() {
+			return true
+		}
+	}
+	return false
+}
+
+// RefreshUserAttachments drops the cached render of user messages so their
+// attachment thumbnails redraw after an upload completes.
+func (m *Chat) RefreshUserAttachments() {
+	for i := 0; i < m.list.Len(); i++ {
+		if item, ok := m.list.ItemAt(i).(*chat.UserMessageItem); ok {
+			chat.ClearItemCache(item)
+		}
+	}
+}
+
 // Restyle drops cached rendered output on every message item so it
 // re-renders with the current styles once drawn. Styles never change
 // layout, so the list keeps its heights and only visible items render on

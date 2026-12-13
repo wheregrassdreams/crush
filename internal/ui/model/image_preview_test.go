@@ -170,3 +170,53 @@ func TestImageHoverTarget(t *testing.T) {
 	u.chat.SetHover(0, u.chat.list.Height()-1)
 	require.Empty(t, u.chat.HoverTargetID())
 }
+
+// TestComposerImageClickOpensPreview verifies a click on an attachment
+// thumbnail in the composer opens the same preview overlay, and that the
+// thumbnail band grows the editor layout.
+func TestComposerImageClickOpensPreview(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.com.Workspace = &testWorkspace{}
+	u.dialog = dialog.NewOverlay()
+	u.attachments = attachments.New(attachments.NewRenderer(u.com.Styles.Attachments), attachments.Keymap{})
+	u.updateLayoutAndSize()
+
+	att := message.Attachment{
+		FilePath: "/tmp/red.png",
+		FileName: "red.png",
+		MimeType: "image/png",
+		Content:  testPreviewPNGBytes(t),
+	}
+	require.True(t, u.attachments.Update(att))
+	u.updateLayoutAndSize()
+
+	// The marker fallback occupies two rows (marker + caption), so the
+	// textarea moves down with it.
+	require.Equal(t, 2, u.editorAttachmentsHeight())
+	require.Equal(t, u.textarea.Height()+3, u.layout.editor.Dy())
+
+	// Render the band as a frame would, then find the thumbnail cell.
+	_ = u.attachments.Render(u.width)
+	var relX, relY int
+	found := false
+	for y := 0; y < u.editorAttachmentsHeight() && !found; y++ {
+		for x := 0; x < u.width; x++ {
+			_, imageIndex := u.attachments.HandleClickAt(x, y)
+			if imageIndex == 0 {
+				relX, relY, found = x, y, true
+				break
+			}
+		}
+	}
+	require.True(t, found, "the composer thumbnail must have a clickable rect")
+
+	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{
+		X:      u.layout.editor.Min.X + relX,
+		Y:      u.layout.editor.Min.Y + relY,
+		Button: tea.MouseLeft,
+	}))
+	require.True(t, u.dialog.ContainsDialog(dialog.ImagePreviewID),
+		"a composer thumbnail click must open the preview overlay")
+}
