@@ -1,6 +1,12 @@
 # ACP (Agent Client Protocol) Implementation Plan
 
-Crush implements the Agent Client Protocol as an **ACP Server** (Zed,
+> **Historical.** This document describes the ACP *server* that Crush used to
+> ship. V6b deleted that server together with the agent runtime; Crush is now a
+> pure ACP *client* frontend (`crush acp connect`, and the TUI against
+> `--acp-agent`). The server implementation and its conformance suite
+> (`test/acp/`) are preserved in the local tag `acp-server-final`.
+
+Crush used to implement the Agent Client Protocol as an **ACP Server** (Zed,
 JetBrains, Neovim drive it) and, secondarily, as an **ACP Client**
 (`crush acp connect` drives external agents). Spec:
 https://agentclientprotocol.com/protocol/v1/ — the docs are vendored under
@@ -666,16 +672,11 @@ auth remain deferred.
 ## 8. Tests
 
 ```bash
-go test ./internal/acp/... -count=1            # unit + integration
-go test ./test/acp/spec/... -count=1           # conformance, golden, Tangerg interop
-CRUSH_BIN=$(go build -o /tmp/crush .) \
-  go test -tags e2e ./test/acp/ -count=1       # subprocess e2e
-./test/acp/run.sh all                          # full runner
+go test ./internal/acpclient/... -count=1      # client track
 ```
 
-The OpenAgents conformance harness is documented in `test/acp/README.md`; it
-stays manual because Node/pnpm setup and the external repository are not
-hermetic test-runner dependencies.
+The server conformance suite and `test/acp/run.sh` were deleted with the server
+in V6b; recover them from the local tag `acp-server-final` if ever needed.
 
 Coverage highlights: permission options + outcome mapping + remembered
 scope; load replay; delete idempotency; cwd validation and absoluteness;

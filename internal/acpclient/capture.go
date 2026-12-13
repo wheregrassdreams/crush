@@ -1,4 +1,4 @@
-package acp
+package acpclient
 
 // FrameLogger captures JSON-RPC frames on the ACP stdio transport to a
 // timestamped JSONL file, one line per frame in both directions. Enabled by

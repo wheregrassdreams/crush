@@ -1,5 +1,9 @@
 # Client/Server Mode
 
+> **Historical.** Client/server mode was deleted in slice V1 of the ACP shell
+> migration (`docs/ACP_SHELL.md`). This page is kept for reference only; the
+> commands and environment variables it describes no longer exist.
+
 Normally, each `crush` you start runs on its own. The TUI, the agent, your LSPs
 and MCP servers, and the session database all live in that one process, and they
 all go away when you quit. This page calls that local mode.

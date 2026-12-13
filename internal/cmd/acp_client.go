@@ -14,6 +14,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var acpCmd = &cobra.Command{
+	Use:   "acp",
+	Short: "Speak the Agent Client Protocol",
+	Long:  `Drive an external Agent Client Protocol agent over stdio.`,
+}
+
 var acpConnectSystemPrompt string
 
 var acpConnectCmd = &cobra.Command{
@@ -58,11 +64,22 @@ func runACPConnect(cmd *cobra.Command, args []string) error {
 	}
 	input := newLineInput(os.Stdin)
 
+	var capture *acp.FrameLogger
+	if path := os.Getenv("CRUSH_ACP_LOG"); path != "" {
+		capture, err = acp.OpenFrameLogger(path)
+		if err != nil {
+			return fmt.Errorf("acp log: %w", err)
+		}
+		defer capture.Close()
+		log.Info("ACP frame capture enabled", "path", path)
+	}
+
 	cli, err := acp.NewClient(ctx, agentPath, agentArgs,
 		acp.WithCWD(cwd),
 		acp.WithPermissionHandler(newPermissionHandler(input)),
 		acp.WithSystemPrompt(systemPrompt),
 		acp.WithElicitationHandler(newElicitationHandler(input)),
+		acp.WithFrameLogger(capture),
 	)
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)

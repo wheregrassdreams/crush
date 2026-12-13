@@ -60,6 +60,12 @@ func WithLogger(l *slog.Logger) ClientOption {
 	}
 }
 
+// WithFrameLogger captures every JSON-RPC frame on the agent stdio transport
+// to a JSONL file. It is enabled by CRUSH_ACP_LOG in `crush acp connect`.
+func WithFrameLogger(l *FrameLogger) ClientOption {
+	return func(c *Client) { c.frameLogger = l }
+}
+
 // WithElicitationHandler installs the client-side elicitation UI handler.
 func WithElicitationHandler(handler ElicitationHandler) ClientOption {
 	return func(c *Client) { c.elicitationHandler = handler }
@@ -87,6 +93,7 @@ type Client struct {
 	autoAllow bool
 	mu        sync.Mutex
 
+	frameLogger         *FrameLogger
 	systemPrompt        string
 	systemPromptOK      bool
 	promptWarnOnce      sync.Once
@@ -149,7 +156,13 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 	}
 
 	impl := &crushClient{client: c}
-	c.conn = acp.NewClientSideConnection(impl, in, out)
+	var connIn io.Writer = in
+	var connOut io.Reader = out
+	if c.frameLogger != nil {
+		connIn = c.frameLogger.Writer(in)
+		connOut = c.frameLogger.Reader(out)
+	}
+	c.conn = acp.NewClientSideConnection(impl, connIn, connOut)
 	c.pipeIn = in
 	c.pipeOut = out
 	c.cmd = cmd
