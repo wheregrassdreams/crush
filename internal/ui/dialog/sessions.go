@@ -3,6 +3,7 @@ package dialog
 import (
 	"context"
 	"image"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -70,7 +71,10 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	s.com = com
 	sessions, err := com.Workspace.ListSessions(context.TODO())
 	if err != nil {
-		return nil, err
+		// A workspace that cannot list sessions must not turn the switcher
+		// into a failed dialog; show the empty state instead.
+		slog.Warn("Failed to list sessions", "error", err)
+		sessions = nil
 	}
 
 	s.sessions = sessions
@@ -324,6 +328,10 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		rc.AddPart(inputView)
 	}
 	bodyView := t.Dialog.List.Height(s.list.Height()).Render(s.list.Render())
+	if len(s.sessions) == 0 {
+		empty := t.Dialog.Sessions.InfoBlurred.Render("No sessions yet")
+		bodyView = t.Dialog.List.Height(s.list.Height()).Render(empty)
+	}
 	bodyView = joinScrollbar(t, bodyView, listHeight, listTotalHeight, listHeight, s.list.Offset())
 	rc.AddPart(bodyView)
 	rc.Help = renderDialogHelp(t, &s.help, s, innerWidth)

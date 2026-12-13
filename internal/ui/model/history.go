@@ -3,11 +3,13 @@ package model
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/prompthistory"
 )
 
 // promptHistoryLoadedMsg is sent when prompt history is loaded.
@@ -15,34 +17,58 @@ type promptHistoryLoadedMsg struct {
 	messages []string
 }
 
-// loadPromptHistory loads user messages for history navigation. Both queries
-// stop at the 200 most recent entries; recall only steps back one at a time.
-func (m *UI) loadPromptHistory() tea.Cmd {
-	return func() tea.Msg {
-		ctx := context.Background()
-		var messages []message.Message
-		var err error
+// newPromptStore points prompt history at the project's data directory. An
+// empty path disables the store (nil config, or no data directory).
+func newPromptStore(cfg *config.Config) *prompthistory.Store {
+	if cfg == nil || cfg.Options == nil || cfg.Options.DataDirectory == "" {
+		return prompthistory.New("")
+	}
+	return prompthistory.New(filepath.Join(cfg.Options.DataDirectory, "prompt_history.jsonl"))
+}
 
-		if m.session != nil {
-			messages, err = m.com.Workspace.ListUserMessages(ctx, m.session.ID)
-		} else {
-			messages, err = m.com.Workspace.ListAllUserMessages(ctx)
+// loadPromptHistory loads the most recent prompts for history navigation.
+// Recall is client-local: one JSONL file, no database scan and no session
+// round trip.
+func (m *UI) loadPromptHistory() tea.Cmd {
+	store := m.promptStore
+	return func() tea.Msg {
+		if store == nil {
+			return promptHistoryLoadedMsg{}
 		}
+		recent, err := store.Recent(context.Background(), prompthistory.DefaultRecent)
 		if err != nil {
 			slog.Error("Failed to load prompt history", "error", err)
-			return promptHistoryLoadedMsg{messages: nil}
+			return promptHistoryLoadedMsg{}
 		}
+		return promptHistoryLoadedMsg{messages: recent}
+	}
+}
 
-		texts := make([]string, 0, len(messages))
-		for _, msg := range messages {
-			if text := msg.Content().Text; text != "" {
-				texts = append(texts, text)
-			}
-			for _, sc := range msg.ShellCommands() {
-				texts = append(texts, "!"+sc.Command)
-			}
+// recordPrompt puts a submitted prompt at the top of the recall list and
+// returns a command that appends it to the local file. It runs in Update, so
+// the in-memory update is not a race with the append.
+func (m *UI) recordPrompt(text string) tea.Cmd {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if len(m.promptHistory.messages) == 0 || m.promptHistory.messages[0] != text {
+		m.promptHistory.messages = append([]string{text}, m.promptHistory.messages...)
+		if len(m.promptHistory.messages) > prompthistory.DefaultRecent {
+			m.promptHistory.messages = m.promptHistory.messages[:prompthistory.DefaultRecent]
 		}
-		return promptHistoryLoadedMsg{messages: texts}
+	}
+	m.promptHistory.index = -1
+	m.promptHistory.draft = ""
+
+	store := m.promptStore
+	if store == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		if err := store.Append(context.Background(), text); err != nil {
+			slog.Warn("Failed to save prompt history", "error", err)
+		}
+		return nil
 	}
 }
 

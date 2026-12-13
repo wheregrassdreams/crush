@@ -106,6 +106,11 @@ type ACPWorkspace struct {
 	current       string
 	busy          map[string]bool
 	titleOverride map[string]string
+	// files holds the modified files reported by tool calls, per session.
+	// It is in memory only: session/load replays no tool-call history, so a
+	// resumed session starts empty instead of reconstructing one.
+	files   map[string]map[string]modifiedFile
+	fileSeq uint64
 	// loadLocks serializes session/load per session so two callers cannot
 	// replay the same transcript at once.
 	loadLocks map[string]*sync.Mutex
@@ -157,6 +162,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		messages:          make(map[string][]message.Message),
 		busy:              make(map[string]bool),
 		titleOverride:     make(map[string]string),
+		files:             make(map[string]map[string]modifiedFile),
 		loadLocks:         make(map[string]*sync.Mutex),
 		readFiles:         make(map[string]map[string]time.Time),
 		pending:           make(map[string]*pendingPermission),
@@ -364,6 +370,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.modes, sessionID)
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
+	delete(w.files, sessionID)
 	delete(w.loadLocks, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
@@ -1470,6 +1477,12 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 }
 
 func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdateToolCall, emit bool) {
+	// A tool call may report a file change even when there is no assistant
+	// message to attach it to, so record it before looking for one. Replayed
+	// updates (emit=false) are not live changes: session/load has no
+	// tool-call history and the modified-file list must stay empty.
+	filesChanged := emit && w.recordToolCallFiles(sessionID, call.Kind, call.Locations, call.Content)
+
 	name := ""
 	if call.Name != nil {
 		name = *call.Name
@@ -1481,6 +1494,9 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 	idx := w.lastAssistantLocked(sessionID)
 	if idx < 0 {
 		w.mu.Unlock()
+		if filesChanged {
+			w.emitFileChanges(sessionID)
+		}
 		return
 	}
 	msg := &w.messages[sessionID][idx]
@@ -1496,14 +1512,39 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
 	}
+	if filesChanged {
+		w.emitFileChanges(sessionID)
+	}
 }
 
 func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.SessionToolCallUpdate, emit bool) {
+	// tool_call_update is where most agents send the diff and the final
+	// locations, so fold them in before the message bookkeeping; the update
+	// is still a file change when the call has no message to attach to.
+	var (
+		kind      acpsdk.ToolKind
+		locations []acpsdk.ToolCallLocation
+		content   []acpsdk.ToolCallContent
+	)
+	if v, ok := update.Kind.Value(); ok {
+		kind = v
+	}
+	if v, ok := update.Locations.Value(); ok {
+		locations = v
+	}
+	if v, ok := update.Content.Value(); ok {
+		content = v
+	}
+	filesChanged := emit && w.recordToolCallFiles(sessionID, kind, locations, content)
+
 	id := string(update.ToolCallId)
 	w.mu.Lock()
 	idx := w.lastAssistantLocked(sessionID)
 	if idx < 0 {
 		w.mu.Unlock()
+		if filesChanged {
+			w.emitFileChanges(sessionID)
+		}
 		return
 	}
 	msg := &w.messages[sessionID][idx]
@@ -1540,6 +1581,9 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	w.mu.Unlock()
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
+	}
+	if filesChanged {
+		w.emitFileChanges(sessionID)
 	}
 }
 
@@ -1598,6 +1642,9 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	w.mu.Lock()
 	// The agent is the source of truth for a resumed transcript.
 	w.messages[sessionID] = nil
+	// session/load replays no tool-call history, so a resumed session
+	// starts with no modified files. Never reconstruct one from the cache.
+	delete(w.files, sessionID)
 	w.replay[sessionID] = true
 	w.mu.Unlock()
 	for _, update := range updates {

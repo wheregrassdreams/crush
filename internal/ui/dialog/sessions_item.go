@@ -58,7 +58,7 @@ var _ ListItem = &SessionItem{}
 
 // Filter returns the filterable value of the session.
 func (s *SessionItem) Filter() string {
-	return s.Title
+	return session.DisplayTitle(s.Session)
 }
 
 // ID returns the unique identifier of the session.
@@ -98,8 +98,13 @@ func (s *SessionItem) Cursor() *tea.Cursor {
 	return s.updateTitleInput.Cursor()
 }
 
-// InfoText returns the secondary text shown on the right of the item.
+// InfoText returns the secondary text shown on the right of the item. An
+// unknown timestamp is hidden instead of formatted: the zero Unix time would
+// otherwise render as "1970" or "56 years ago".
 func (s *SessionItem) InfoText() string {
+	if s.UpdatedAt <= 0 {
+		return ""
+	}
 	return humanize.Time(time.Unix(s.UpdatedAt, 0))
 }
 
@@ -140,12 +145,12 @@ func (s *SessionItem) Render(width int) string {
 			const cursorPadding = 1
 			inputWidth := max(0, width-styles.ItemFocused.GetHorizontalFrameSize()-cursorPadding)
 			s.updateTitleInput.SetWidth(inputWidth)
-			s.updateTitleInput.Placeholder = ansi.Truncate(s.Title, width, "…")
+			s.updateTitleInput.Placeholder = ansi.Truncate(session.DisplayTitle(s.Session), width, "…")
 			return styles.ItemFocused.Render(s.updateTitleInput.View())
 		}
 	}
 
-	return renderItem(styles, s.Title, info, s.focused, width, s.cache, &s.m)
+	return renderItem(styles, session.DisplayTitle(s.Session), info, s.focused, width, s.cache, &s.m)
 }
 
 type ListItemStyles struct {

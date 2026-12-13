@@ -7,6 +7,7 @@ import (
 	"charm.land/lipgloss/v2"
 	mcp "github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/logo"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -58,7 +59,7 @@ func (m *UI) updateSidebarScrollState() {
 
 	contentWidth := max(width-2, 1)
 
-	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(m.session.Title)
+	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(session.DisplayTitle(*m.session))
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
 	sidebarLogo := m.sidebarLogo
 	if height < logoHeightBreakpoint {
@@ -185,17 +186,10 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	}
 }
 
-// fileChangeCount returns the number of session files with non-zero additions
-// or deletions.
+// fileChangeCount returns the number of files the session modified. An entry
+// without diff statistics still counts: the agent reported a real path.
 func fileChangeCount(files []SessionFile) int {
-	count := 0
-	for _, f := range files {
-		if f.Additions == 0 && f.Deletions == 0 {
-			continue
-		}
-		count++
-	}
-	return count
+	return len(files)
 }
 
 // mcpCount returns the number of MCP servers that have a state entry.

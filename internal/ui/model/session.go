@@ -5,19 +5,18 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/diff"
 	"github.com/charmbracelet/crush/internal/fsext"
-	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -30,19 +29,20 @@ type loadSessionMsg struct {
 	messages  []message.Message
 }
 
-// SessionFile tracks the first and latest versions of a file in a session,
-// along with the total additions and deletions.
+// SessionFile is one file the agent reported as modified in a session.
 type SessionFile struct {
-	FirstVersion  history.File
-	LatestVersion history.File
-	Additions     int
-	Deletions     int
+	// Path is the absolute path the agent reported.
+	Path string
+	// Additions and Deletions are derived from the tool-call diff. They are
+	// zero when the agent reported only a location.
+	Additions int
+	Deletions int
 }
 
 // loadSession loads the session along with its associated files and computes
 // the diff statistics (additions and deletions) for each file in the session.
 // It returns a tea.Cmd that, when executed, fetches the session data and
-// returns a sessionFilesLoadedMsg containing the processed session files.
+// returns a loadSessionMsg containing the processed session files.
 //
 // The returned batch also reports the new current-session selection to
 // the workspace so the server can update its per-client presence map.
@@ -55,10 +55,7 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 			return util.ReportError(err)
 		}
 
-		sessionFiles, err := m.loadSessionFiles(sessionID)
-		if err != nil {
-			return util.ReportError(err)
-		}
+		sessionFiles := m.loadSessionFiles(sessionID)
 
 		readFiles, err := m.com.Workspace.FileTrackerListReadFiles(context.Background(), sessionID)
 		if err != nil {
@@ -97,71 +94,39 @@ func (m *UI) reportCurrentSession(sessionID string) tea.Cmd {
 	}
 }
 
-func (m *UI) loadSessionFiles(sessionID string) ([]SessionFile, error) {
-	files, err := m.com.Workspace.ListSessionHistory(context.Background(), sessionID)
-	if err != nil {
-		return nil, err
-	}
-
-	filesByPath := make(map[string][]history.File)
-	for _, f := range files {
-		filesByPath[f.Path] = append(filesByPath[f.Path], f)
-	}
-	sessionFiles := make([]SessionFile, 0, len(filesByPath))
-	for _, versions := range filesByPath {
-		if len(versions) == 0 {
-			continue
-		}
-
-		first := versions[0]
-		last := versions[0]
-		for _, v := range versions {
-			if v.Version < first.Version {
-				first = v
-			}
-			if v.Version > last.Version {
-				last = v
-			}
-		}
-
-		_, additions, deletions := diff.GenerateDiff(first.Content, last.Content, first.Path)
-
-		sessionFiles = append(sessionFiles, SessionFile{
-			FirstVersion:  first,
-			LatestVersion: last,
-			Additions:     additions,
-			Deletions:     deletions,
-		})
-	}
-
-	slices.SortFunc(sessionFiles, func(a, b SessionFile) int {
-		if a.LatestVersion.UpdatedAt > b.LatestVersion.UpdatedAt {
-			return -1
-		}
-		if a.LatestVersion.UpdatedAt < b.LatestVersion.UpdatedAt {
-			return 1
-		}
-		return 0
-	})
-	return sessionFiles, nil
-}
-
-// handleFileEvent processes file change events and updates the session file
-// list with new or updated file information.
-func (m *UI) handleFileEvent(file history.File) tea.Cmd {
-	if m.session == nil || file.SessionID != m.session.ID {
+// loadSessionFiles reads the files the agent reported as modified in a
+// session. A workspace without the FileChangesHost capability has no data, so
+// the section stays empty instead of inventing entries.
+func (m *UI) loadSessionFiles(sessionID string) []SessionFile {
+	host, ok := m.com.Workspace.(workspace.FileChangesHost)
+	if !ok {
 		return nil
 	}
 
-	return func() tea.Msg {
-		sessionFiles, err := m.loadSessionFiles(m.session.ID)
-		// could not load session files
-		if err != nil {
-			return util.NewErrorMsg(err)
+	changes := host.FileChanges(sessionID)
+	files := make([]SessionFile, 0, len(changes))
+	for _, change := range changes {
+		file := SessionFile{Path: change.Path}
+		if change.OldText != "" || change.NewText != "" {
+			_, additions, deletions := diff.GenerateDiff(change.OldText, change.NewText, change.Path)
+			file.Additions = additions
+			file.Deletions = deletions
 		}
+		files = append(files, file)
+	}
+	return files
+}
 
+// handleFileChanges refreshes the modified-file list after the workspace
+// reports a tool-call change for the current session.
+func (m *UI) handleFileChanges(update workspace.FileChangesUpdate) tea.Cmd {
+	if m.session == nil || update.SessionID != m.session.ID {
+		return nil
+	}
+	return func() tea.Msg {
 		return sessionFilesUpdatesMsg{
-			sessionFiles: sessionFiles,
+			sessionID:    update.SessionID,
+			sessionFiles: m.loadSessionFiles(update.SessionID),
 		}
 	}
 }
@@ -175,16 +140,15 @@ func (m *UI) filesInfo(cwd string, width, maxItems int, isSection bool) string {
 	if isSection {
 		title = common.Section(t, "Modified Files", width)
 	}
-	list := t.Files.EmptyMessage.Render("None")
-	var filesWithChanges []SessionFile
-	for _, f := range m.sessionFiles {
-		if f.Additions == 0 && f.Deletions == 0 {
-			continue
-		}
-		filesWithChanges = append(filesWithChanges, f)
+	emptyText := "None"
+	if _, ok := m.com.Workspace.(workspace.FileChangesHost); ok {
+		// A resumed session legitimately starts empty: session/load
+		// replays no tool-call history.
+		emptyText = "None yet this session"
 	}
-	if len(filesWithChanges) > 0 {
-		list = fileList(t, cwd, filesWithChanges, width, maxItems)
+	list := t.Files.EmptyMessage.Render(emptyText)
+	if len(m.sessionFiles) > 0 {
+		list = fileList(t, cwd, m.sessionFiles, width, maxItems)
 	}
 
 	return lipgloss.NewStyle().Width(width).Render(fmt.Sprintf("%s\n\n%s", title, list))
@@ -207,7 +171,7 @@ func fileList(t *styles.Styles, cwd string, filesWithChanges []SessionFile, widt
 		extraContent := strings.Join(statusParts, " ")
 
 		// Format file path
-		filePath := f.FirstVersion.Path
+		filePath := f.Path
 		if rel, err := filepath.Rel(cwd, filePath); err == nil {
 			filePath = rel
 		}

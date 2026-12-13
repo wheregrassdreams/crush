@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/stretchr/testify/require"
 )
@@ -18,7 +17,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 0, Deletions: 0},
+			{Path: "main.go", Additions: 0, Deletions: 0},
 		}
 		got := fileList(st, "/", files, 30, 10)
 		require.Contains(t, stripANSI(got), "main.go")
@@ -29,7 +28,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "/very/long/path/to/some/deeply/nested/file.go"}, Additions: 0, Deletions: 0},
+			{Path: "/very/long/path/to/some/deeply/nested/file.go", Additions: 0, Deletions: 0},
 		}
 		got := fileList(st, "/", files, 10, 10)
 		plain := stripANSI(got)
@@ -43,7 +42,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 5, Deletions: 3},
+			{Path: "main.go", Additions: 5, Deletions: 3},
 		}
 		got := fileList(st, "/", files, 20, 10)
 		plain := stripANSI(got)
@@ -59,7 +58,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 100, Deletions: 200},
+			{Path: "main.go", Additions: 100, Deletions: 200},
 		}
 		got := fileList(st, "/", files, 5, 10)
 		plain := stripANSI(got)
@@ -72,7 +71,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 3, Deletions: 0},
+			{Path: "main.go", Additions: 3, Deletions: 0},
 		}
 		got := fileList(st, "/", files, 20, 10)
 		plain := stripANSI(got)
@@ -88,7 +87,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 0, Deletions: 7},
+			{Path: "main.go", Additions: 0, Deletions: 7},
 		}
 		got := fileList(st, "/", files, 20, 10)
 		plain := stripANSI(got)
@@ -104,7 +103,7 @@ func TestFileList(t *testing.T) {
 
 		st := minimalFileStyles()
 		files := []SessionFile{
-			{FirstVersion: history.File{Path: "main.go"}, Additions: 1, Deletions: 1},
+			{Path: "main.go", Additions: 1, Deletions: 1},
 		}
 		got := fileList(st, "/", files, 20, 0)
 		require.Empty(t, got)

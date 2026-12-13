@@ -38,11 +38,11 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/fsext"
-	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pinentry"
+	"github.com/charmbracelet/crush/internal/prompthistory"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
@@ -216,6 +216,7 @@ type (
 
 	// sessionFilesUpdatesMsg is sent when the files for this session have been updated
 	sessionFilesUpdatesMsg struct {
+		sessionID    string
 		sessionFiles []SessionFile
 	}
 
@@ -519,6 +520,9 @@ type UI struct {
 		index    int
 		draft    string
 	}
+	// promptStore persists prompt history outside the transcript, so recall
+	// survives sessions and needs no database.
+	promptStore *prompthistory.Store
 }
 
 // New creates a new instance of the [UI] model.
@@ -593,6 +597,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		initialSessionID:    initialSessionID,
 		continueLastSession: continueLast,
 		skillStates:         skills.GetLatestStates(),
+		promptStore:         newPromptStore(com.Config()),
 	}
 
 	status := NewStatus(com, ui)
@@ -658,13 +663,9 @@ func (m *UI) Init() tea.Cmd {
 	if initialSession != nil {
 		cmds = append(cmds, initialSession)
 	}
-	// loadSessionMsg reloads history for whichever session arrives, so
-	// doing it here too would be discarded — and with no session set yet
-	// it reads every user message in the database, which the pending
-	// session load then queues behind on the single connection.
-	if initialSession == nil {
-		cmds = append(cmds, m.loadPromptHistory())
-	}
+	// Prompt recall is a local file read now, so it is loaded once at boot
+	// rather than reloaded per session.
+	cmds = append(cmds, m.loadPromptHistory())
 	// Prime the ChatGPT model catalog: a signed-in OpenAI provider
 	// whose catalog is missing (the fetch at login failed, or the
 	// credentials predate it) refills lazily, so the models dialog shows
@@ -974,12 +975,17 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.updateLayoutAndSize()
 		}
-		// Reload prompt history for the new session.
+		// Prompt recall is flat across sessions, so switching only resets
+		// the navigation cursor.
 		m.historyReset()
-		cmds = append(cmds, m.loadPromptHistory())
 		m.updateLayoutAndSize()
 
 	case sessionFilesUpdatesMsg:
+		// A refresh for a session the user already left must not clobber
+		// the new session's list.
+		if m.session == nil || (msg.sessionID != "" && msg.sessionID != m.session.ID) {
+			break
+		}
 		m.sessionFiles = msg.sessionFiles
 
 	case modeSwitchedMsg:
@@ -1124,8 +1130,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// there is a number of things that could change the pills here so we want to re-render
 		m.renderPills()
-	case pubsub.Event[history.File]:
-		cmds = append(cmds, m.handleFileEvent(msg.Payload))
+	case workspace.FileChangesUpdate:
+		cmds = append(cmds, m.handleFileChanges(msg))
 	case pubsub.Event[skills.Event]:
 		m.skillStates = msg.Payload.States
 	case pubsub.Event[agenttools.ToolProgress]:
@@ -1556,7 +1562,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chat.AppendMessages(item)
 			m.chat.ScrollToBottom()
 		}
-		cmds = append(cmds, m.loadPromptHistory())
 	case configOptionSetMsg:
 		if msg.err != nil {
 			cmds = append(cmds, util.ReportError(msg.err))
@@ -2747,7 +2752,7 @@ func (m *UI) openAuthDialog() bool {
 // createSession creates a session, opening the auth dialog when the agent
 // fails because it needs authentication first.
 func (m *UI) createSession() (session.Session, error) {
-	sess, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+	sess, err := m.com.Workspace.CreateSession(context.Background(), "")
 	if err != nil && m.openAuthDialog() {
 		return session.Session{}, fmt.Errorf("%w: %v", errAuthRequired, err)
 	}
@@ -3002,7 +3007,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				m.randomizePlaceholders()
 				m.historyReset()
 
-				return tea.Batch(m.sendMessage(value, attachments...), m.loadPromptHistory())
+				return m.sendMessage(value, attachments...)
 			case key.Matches(msg, m.keyMap.Chat.NewSession):
 				if !m.hasSession() {
 					break
@@ -5045,6 +5050,14 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 		cmds = append(cmds, loadCmd)
 	}
 
+	// Hidden continuations are not user prompts; do not pollute recall
+	// with them.
+	if !hidden {
+		if cmd := m.recordPrompt(content); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
 	// A queued prompt belongs in the queue pill and keeps the running
 	// turn's spinner and clock. A fresh turn gets its own, from now.
 	sessionID := m.currentSessionID()
@@ -5181,6 +5194,11 @@ func (m *UI) runShellCommand(command string) tea.Cmd {
 
 	sessionID := m.session.ID
 	contentWidth := min(m.layout.main.Dx()-2, 120)
+
+	// Bang commands are recalled with their prefix, next to regular prompts.
+	if cmd := m.recordPrompt("!" + command); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 
 	if m.liveBangRuns == nil {
 		m.liveBangRuns = make(map[bangRun]int)
@@ -5822,7 +5840,6 @@ func (m *UI) newSession() tea.Cmd {
 	agenttools.ResetCache()
 	return tea.Batch(
 		planCmd,
-		m.loadPromptHistory(),
 		m.reportCurrentSession(""),
 	)
 }

@@ -48,6 +48,24 @@ func HasIncompleteTodos(todos []Todo) bool {
 	return false
 }
 
+// DisplayTitle returns the title to render for a session. The agent owns the
+// title, but a brand-new or unnamed session must never render blank, so an
+// untitled session falls back to a short stable identifier. The same string is
+// used by the sessions dialog, the sidebar and the exit banner.
+func DisplayTitle(s Session) string {
+	if title := strings.TrimSpace(s.Title); title != "" {
+		return title
+	}
+	if s.ID == "" {
+		return "Untitled Session"
+	}
+	hash := HashID(s.ID)
+	if len(hash) > 7 {
+		hash = hash[:7]
+	}
+	return "session " + hash
+}
+
 type Session struct {
 	ID               string
 	ParentSessionID  string
