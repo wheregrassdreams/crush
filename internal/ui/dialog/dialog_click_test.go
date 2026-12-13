@@ -36,18 +36,22 @@ func TestCommandsClickActivatesRow(t *testing.T) {
 	require.NoError(t, err)
 	drawHoverDialog(commands)
 
-	// Row 1 is "Sessions" (row 0 is "New Session"). A click activates it
-	// without any prior hover.
-	point := listRowPoint(t, commands.list.List, commands.listArea, 1)
+	// Rows 0-2 are the two section headings and the empty-agent hint; the
+	// first client command ("New Session") is row 3 and "Sessions" row 4.
+	point := listRowPoint(t, commands.list.List, commands.listArea, 4)
 	action := clickAt(commands, point.X, point.Y)
 	open, ok := action.(ActionOpenDialog)
 	require.True(t, ok, "click must run the command, got %T", action)
 	require.Equal(t, SessionsID, open.DialogID)
-	require.Equal(t, 1, commands.list.Selected(), "the clicked row becomes selected")
+	require.Equal(t, 4, commands.list.Selected(), "the clicked row becomes selected")
+
+	// A click on a section heading selects nothing actionable.
+	point = listRowPoint(t, commands.list.List, commands.listArea, 0)
+	require.Nil(t, clickAt(commands, point.X, point.Y), "a section heading is not a command")
 
 	// A click outside the list is a no-op and leaves the selection alone.
 	require.Nil(t, clickAt(commands, 0, 0))
-	require.Equal(t, 1, commands.list.Selected())
+	require.Equal(t, 0, commands.list.Selected())
 }
 
 func TestAuthClickActivatesRow(t *testing.T) {

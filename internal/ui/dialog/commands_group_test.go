@@ -1,0 +1,158 @@
+package dialog
+
+import (
+	"image"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/workspace"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/stretchr/testify/require"
+)
+
+// groupedCommandWorkspace adds an agent-advertised command list to the
+// minimal dialog workspace.
+type groupedCommandWorkspace struct {
+	hoverTestWorkspace
+	commands []workspace.AgentCommand
+}
+
+func (w *groupedCommandWorkspace) Commands(string) []workspace.AgentCommand {
+	return w.commands
+}
+
+func dialogText(d Dialog) string {
+	scr := uv.NewScreenBuffer(120, 40)
+	d.Draw(scr, image.Rect(0, 0, 120, 40))
+	bounds := scr.Bounds()
+	rows := make([]string, bounds.Dy())
+	for y := range bounds.Dy() {
+		var b strings.Builder
+		for x := range bounds.Dx() {
+			if cell := scr.CellAt(x, y); cell != nil {
+				b.WriteString(cell.Content)
+			}
+		}
+		rows[y] = b.String()
+	}
+	return strings.Join(rows, "\n")
+}
+
+func newGroupedCommands(t *testing.T, cmds []workspace.AgentCommand, hasSession, hasTodos bool) *Commands {
+	t.Helper()
+	com := newHoverCommon()
+	com.Workspace = &groupedCommandWorkspace{
+		hoverTestWorkspace: hoverTestWorkspace{cfg: com.Workspace.Config()},
+		commands:           cmds,
+	}
+	d, err := NewCommands(com, "sess", hasSession, hasTodos, false, false, nil)
+	require.NoError(t, err)
+	return d
+}
+
+// TestCommandsPaletteGroupsAgentCommands proves the agent's slash commands
+// get their own headed section, above the client commands, and that the
+// client section still carries the To-Dos toggle while the dead project
+// initializer is gone.
+func TestCommandsPaletteGroupsAgentCommands(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, []workspace.AgentCommand{
+		{Name: "review", Description: "Review the current diff", Hint: "paths or refs"},
+		{Name: "test", Description: "Run the test suite"},
+	}, true, true)
+
+	rendered := dialogText(d)
+	require.Contains(t, rendered, "Agent Commands")
+	require.Contains(t, rendered, "Client Commands")
+	require.Contains(t, rendered, "/review")
+	require.Contains(t, rendered, "Review the current diff · paths or refs")
+	require.Contains(t, rendered, "/test")
+	require.Contains(t, rendered, "Toggle To-Dos")
+	require.NotContains(t, rendered, "Initialize Project")
+
+	// The first actionable row is the first agent command, not the heading.
+	selected, ok := d.list.SelectedItem().(*CommandItem)
+	require.True(t, ok, "opening the palette must select a command, not a heading")
+	require.Equal(t, "agent_review", selected.ID())
+
+	// Every stop of a full keyboard cycle lands on a command; headings and
+	// hints are skipped.
+	for range d.list.Len() {
+		d.moveSelection(1)
+		_, ok := d.list.SelectedItem().(*CommandItem)
+		require.True(t, ok, "arrow keys must skip non-actionable rows")
+	}
+	d.moveSelection(-1)
+	_, ok = d.list.SelectedItem().(*CommandItem)
+	require.True(t, ok, "reverse navigation must skip non-actionable rows too")
+}
+
+// TestCommandsPaletteSlashSurfacesAgentCommands proves pressing "/" in the
+// composer (which opens this palette) filters straight to the agent's
+// commands, because only their "/name" titles match the query.
+func TestCommandsPaletteSlashSurfacesAgentCommands(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, []workspace.AgentCommand{
+		{Name: "review", Description: "Review the current diff"},
+		{Name: "test", Description: "Run the test suite"},
+	}, true, false)
+
+	d.HandleMsg(tea.KeyPressMsg{Code: '/', Text: "/"})
+	require.Equal(t, "/", d.input.Value())
+
+	items := d.list.FilteredItems()
+	require.Len(t, items, 2)
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		cmd, ok := item.(*CommandItem)
+		require.True(t, ok, "only agent commands may match a slash query")
+		require.True(t, strings.HasPrefix(cmd.title, "/"))
+		names = append(names, cmd.ID())
+	}
+	require.ElementsMatch(t, []string{"agent_review", "agent_test"}, names)
+}
+
+// TestCommandsPaletteEmptyAgentHint proves the palette explains an empty
+// agent section instead of silently showing nothing.
+func TestCommandsPaletteEmptyAgentHint(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, nil, false, false)
+	rendered := dialogText(d)
+	require.Contains(t, rendered, "Agent Commands")
+	require.Contains(t, rendered, "Agent commands appear after the first message.")
+	require.Contains(t, rendered, "Client Commands")
+
+	// The hint is not a command: clicking it runs nothing, and the "/" query
+	// that opened the palette keeps the explanation on screen.
+	drawHoverDialog(d)
+	point := listRowPoint(t, d.list.List, d.listArea, 1)
+	require.Nil(t, clickAt(d, point.X, point.Y), "the hint row is not actionable")
+	d.HandleMsg(tea.KeyPressMsg{Code: '/', Text: "/"})
+	require.Contains(t, dialogText(d), "Agent commands appear after the first message.")
+}
+
+// TestCommandsPaletteClearAlias proves "/clear" resolves to New Session.
+func TestCommandsPaletteClearAlias(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, nil, true, false)
+	for _, r := range "clear" {
+		d.HandleMsg(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	action := d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, ok := action.(ActionNewSession)
+	require.True(t, ok, "typing clear and pressing enter must start a new session, got %T", action)
+}
+
+// TestCommandsPaletteNoToggleQueue proves the queue toggle is not offered
+// before any prompt is queued.
+func TestCommandsPaletteNoToggleQueue(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, nil, true, true)
+	require.NotContains(t, dialogText(d), "Toggle Queue")
+}

@@ -29,6 +29,10 @@ type Todo struct {
 	Content    string     `json:"content"`
 	Status     TodoStatus `json:"status"`
 	ActiveForm string     `json:"active_form"`
+	// Priority is the agent's ordering hint (high, medium, low). The pills
+	// render content and status only; it is kept so a richer renderer does
+	// not have to ask the agent again.
+	Priority string `json:"priority,omitempty"`
 }
 
 // HasIncompleteTodos returns true if there are any non-completed todos.

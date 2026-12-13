@@ -178,21 +178,9 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		case key.Matches(msg, c.keyMap.Close):
 			return ActionClose{}
 		case key.Matches(msg, c.keyMap.Previous):
-			c.list.Focus()
-			if c.list.IsSelectedFirst() {
-				c.list.SelectLast()
-			} else {
-				c.list.SelectPrev()
-			}
-			c.list.ScrollToSelected()
+			c.moveSelection(-1)
 		case key.Matches(msg, c.keyMap.Next):
-			c.list.Focus()
-			if c.list.IsSelectedLast() {
-				c.list.SelectFirst()
-			} else {
-				c.list.SelectNext()
-			}
-			c.list.ScrollToSelected()
+			c.moveSelection(1)
 		case key.Matches(msg, c.keyMap.Select):
 			return c.activateSelected()
 		case key.Matches(msg, c.keyMap.Tab):
@@ -220,12 +208,55 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			if value != prevValue {
 				c.list.SetFilter(value)
 				c.list.ScrollToTop()
-				c.list.SetSelected(0)
+				c.selectFirstActionable()
 			}
 			return ActionCmd{cmd}
 		}
 	}
 	return nil
+}
+
+// moveSelection moves the cursor by step rows, wrapping at the ends, and
+// skips non-actionable rows such as section headings and hints.
+func (c *Commands) moveSelection(step int) {
+	items := c.list.FilteredItems()
+	if len(items) == 0 {
+		return
+	}
+	c.list.Focus()
+	idx := c.list.Selected()
+	for range len(items) {
+		if step > 0 {
+			if idx >= len(items)-1 {
+				idx = 0
+			} else {
+				idx++
+			}
+		} else {
+			if idx <= 0 {
+				idx = len(items) - 1
+			} else {
+				idx--
+			}
+		}
+		if _, ok := items[idx].(*CommandItem); ok {
+			break
+		}
+	}
+	c.list.SetSelected(idx)
+	c.list.ScrollToSelected()
+}
+
+// selectFirstActionable selects the first row Enter can activate, skipping a
+// section heading at the top of the list.
+func (c *Commands) selectFirstActionable() {
+	for idx, item := range c.list.FilteredItems() {
+		if _, ok := item.(*CommandItem); ok {
+			c.list.SetSelected(idx)
+			return
+		}
+	}
+	c.list.SetSelected(0)
 }
 
 // activateSelected runs the action of the selected command, the same action
@@ -384,22 +415,25 @@ func (c *Commands) setCommandItems(commandType CommandType) {
 	c.list.SetItems(commandItems...)
 	c.list.SetFilter("")
 	c.list.ScrollToTop()
-	c.list.SetSelected(0)
+	c.selectFirstActionable()
 	c.input.SetValue("")
 }
 
 // defaultCommands returns the list of default system commands.
-func (c *Commands) defaultCommands() []*CommandItem {
-	commands := []*CommandItem{
-		NewCommandItem(c.com.Styles, "new_session", "New Session", "ctrl+shift+n", ActionNewSession{}).WithAliases("clear"),
-		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
-		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
-		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
+func (c *Commands) defaultCommands() []ListItem {
+	// Agent-advertised commands lead the palette: typing "/" opens it, so the
+	// commands the connected agent actually serves are the first thing on
+	// screen. They stay in their own group instead of being mixed in with
+	// the client toggles and dialogs below.
+	commands := []ListItem{}
+	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_agent", "Agent Commands"))
+	if len(c.agentCommands) == 0 {
+		commands = append(commands, NewCommandHintItem(c.com.Styles, "agent_hint",
+			"Agent commands appear after the first message.", "agent", "/"))
 	}
-
-	// Agent-advertised slash commands. Selecting one only fills the
-	// composer: execution stays with the agent, which may prompt for
-	// input the frontend cannot know about.
+	// Selecting an agent command only fills the composer: execution stays
+	// with the agent, which may prompt for input the frontend cannot know
+	// about.
 	for _, cmd := range c.agentCommands {
 		if cmd.Name == "" {
 			continue
@@ -423,6 +457,14 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		}
 		commands = append(commands, item)
 	}
+
+	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
+	commands = append(commands,
+		NewCommandItem(c.com.Styles, "new_session", "New Session", "ctrl+shift+n", ActionNewSession{}).WithAliases("clear", "new", "reset"),
+		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
+		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
+		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
+	)
 
 	// The agent owns authentication, so the entry only appears when it
 	// advertised at least one method.
@@ -467,7 +509,6 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		NewCommandItem(c.com.Styles, "toggle_yolo", "Toggle Yolo Mode", "alt+y", ActionToggleYoloMode{}),
 		NewCommandItem(c.com.Styles, "toggle_sysadmin", "Toggle Sysadmin Mode", "", ActionToggleSysadminMode{}),
 		NewCommandItem(c.com.Styles, "toggle_help", "Toggle Help", "ctrl+g", ActionToggleHelp{}),
-		NewCommandItem(c.com.Styles, "init", "Initialize Project", "", ActionInitializeProject{}),
 	)
 
 	// Add transparent background toggle. The label follows what is on

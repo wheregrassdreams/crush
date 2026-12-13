@@ -98,18 +98,22 @@ type ACPWorkspace struct {
 	// an unsupported transport is never sent.
 	mcpSupport MCPTransportSupport
 
-	mu            sync.Mutex
-	options       map[string][]acpsdk.SessionConfigOption
-	commands      map[string][]AgentCommand
-	modes         map[string]string
-	loaded        map[string]bool
-	replay        map[string]bool
-	lastStop      map[string]string
-	sessions      map[string]session.Session
-	order         []string
-	messages      map[string][]message.Message
-	current       string
-	busy          map[string]bool
+	mu       sync.Mutex
+	options  map[string][]acpsdk.SessionConfigOption
+	commands map[string][]AgentCommand
+	modes    map[string]string
+	loaded   map[string]bool
+	replay   map[string]bool
+	lastStop map[string]string
+	sessions map[string]session.Session
+	order    []string
+	messages map[string][]message.Message
+	current  string
+	busy     map[string]bool
+	// queued holds prompts submitted while a session was running a turn.
+	// ACP has no queue: the client starts the next session/prompt when the
+	// running one returns.
+	queued        map[string][]queuedPrompt
 	titleOverride map[string]string
 	// files holds the modified files reported by tool calls, per session.
 	// It is in memory only: session/load replays no tool-call history, so a
@@ -164,6 +168,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		sessions:          make(map[string]session.Session),
 		messages:          make(map[string][]message.Message),
 		busy:              make(map[string]bool),
+		queued:            make(map[string][]queuedPrompt),
 		titleOverride:     make(map[string]string),
 		files:             make(map[string]map[string]modifiedFile),
 		loadLocks:         make(map[string]*sync.Mutex),
@@ -386,6 +391,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.loaded, sessionID)
 	delete(w.replay, sessionID)
 	delete(w.busy, sessionID)
+	delete(w.queued, sessionID)
 	delete(w.options, sessionID)
 	delete(w.commands, sessionID)
 	delete(w.modes, sessionID)
@@ -547,7 +553,55 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, imagesS
 	}
 }
 
+// turn is one prompt turn that has already echoed its user message and
+// created the assistant message the agent streams into.
+type turn struct {
+	payload   promptPayload
+	assistant message.Message
+}
+
 func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attachments []message.Attachment) error {
+	w.mu.Lock()
+	if w.busy[sessionID] {
+		// The agent can only run one session/prompt per session at a time,
+		// so hold the prompt until the running turn returns. The UI shows
+		// it in the queue pill through AgentQueuedPromptsList.
+		w.enqueuePromptLocked(sessionID, prompt, attachments)
+		w.mu.Unlock()
+		return nil
+	}
+	w.busy[sessionID] = true
+	w.mu.Unlock()
+
+	// Echo the first turn synchronously: callers expect the user message to
+	// exist as soon as AgentRun returns. Queued turns echo when they start.
+	first := w.beginTurn(sessionID, prompt, attachments)
+	go w.runTurns(sessionID, first)
+	return nil
+}
+
+// runTurns runs one turn and then every prompt queued behind it, keeping the
+// session busy across the handoff so the UI never sees an idle gap between a
+// turn and the prompt waiting for it.
+func (w *ACPWorkspace) runTurns(sessionID string, first turn) {
+	current := first
+	for {
+		w.finishTurn(sessionID, current)
+		w.mu.Lock()
+		next, ok := w.nextQueuedPromptLocked(sessionID)
+		if !ok {
+			w.busy[sessionID] = false
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
+		current = w.beginTurn(sessionID, next.text, next.attachments)
+	}
+}
+
+// beginTurn builds the prompt payload, echoes the user message, and creates
+// the assistant message the agent will stream into.
+func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message.Attachment) turn {
 	payload := buildPromptPayload(prompt, attachments, w.caps.PromptImages)
 	if payload.ImageFallbacks > 0 {
 		// Keep a breadcrumb: the agent sees only paths, so it cannot look
@@ -579,47 +633,44 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
+	return turn{payload: payload, assistant: assistant}
+}
 
-	go func() {
-		var complete RunComplete
-		defer func() {
-			w.mu.Lock()
-			w.busy[sessionID] = false
-			w.mu.Unlock()
-			w.emit(pubsub.Event[message.Message]{
-				Type:    pubsub.UpdatedEvent,
-				Payload: w.messageByID(sessionID, assistant.ID),
-			})
-			complete.SessionID = sessionID
-			if complete.Text == "" {
-				am := w.messageByID(sessionID, assistant.ID)
-				complete.Text = am.Content().Text
-			}
-			w.emit(pubsub.Event[RunComplete]{
-				Type:    pubsub.UpdatedEvent,
-				Payload: complete,
-			})
-		}()
+// finishTurn sends one session/prompt and reports its outcome. It never
+// throws: a failed prompt still retires the turn so the next queued prompt
+// can run.
+func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
+	var complete RunComplete
+	resp, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
+		SessionId: acpsdk.SessionId(sessionID),
+		Prompt:    current.payload.Blocks,
+	})
+	w.mu.Lock()
+	if err == nil {
+		w.lastStop[sessionID] = string(resp.StopReason)
+	} else {
+		w.lastStop[sessionID] = "error"
+		complete.Error = err.Error()
+		complete.Cancelled = errors.Is(err, context.Canceled) || w.ctx.Err() != nil
+	}
+	w.mu.Unlock()
+	if err != nil && w.ctx.Err() == nil {
+		slog.Error("ACP prompt failed", "error", err)
+	}
 
-		resp, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
-			SessionId: acpsdk.SessionId(sessionID),
-			Prompt:    payload.Blocks,
-		})
-		w.mu.Lock()
-		if err == nil {
-			w.lastStop[sessionID] = string(resp.StopReason)
-		} else {
-			w.lastStop[sessionID] = "error"
-			complete.Error = err.Error()
-			complete.Cancelled = errors.Is(err, context.Canceled) || w.ctx.Err() != nil
-		}
-		w.mu.Unlock()
-		if err != nil && w.ctx.Err() == nil {
-			slog.Error("ACP prompt failed", "error", err)
-		}
-	}()
-
-	return nil
+	w.emit(pubsub.Event[message.Message]{
+		Type:    pubsub.UpdatedEvent,
+		Payload: w.messageByID(sessionID, current.assistant.ID),
+	})
+	complete.SessionID = sessionID
+	if complete.Text == "" {
+		am := w.messageByID(sessionID, current.assistant.ID)
+		complete.Text = am.Content().Text
+	}
+	w.emit(pubsub.Event[RunComplete]{
+		Type:    pubsub.UpdatedEvent,
+		Payload: complete,
+	})
 }
 
 func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
@@ -757,15 +808,6 @@ func (w *ACPWorkspace) AgentReadyErr() error {
 	}
 	return nil
 }
-
-// AgentQueuedPrompts is always zero: queueing is the TUI's business.
-func (w *ACPWorkspace) AgentQueuedPrompts(string) int { return 0 }
-
-// AgentQueuedPromptsList is always empty.
-func (w *ACPWorkspace) AgentQueuedPromptsList(string) []string { return nil }
-
-// AgentClearQueue is a no-op.
-func (w *ACPWorkspace) AgentClearQueue(string) {}
 
 // AgentSetMain switches the active agent. The external agent decides.
 func (w *ACPWorkspace) AgentSetMain(string) error { return nil }
@@ -1374,6 +1416,8 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		w.mu.Unlock()
 	case u.SessionInfoUpdate != nil:
 		w.applySessionInfo(sessionID, u.SessionInfoUpdate, emit)
+	case u.Plan != nil:
+		w.applyPlan(sessionID, u.Plan.Entries, emit)
 	}
 }
 
