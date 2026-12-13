@@ -107,6 +107,12 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 		AgentCapabilities: acp.AgentCapabilities{
 			LoadSession:         true,
 			SessionCapabilities: caps,
+			// Image prompts are an agent capability: clients read it to
+			// decide between image blocks and a textual path fallback.
+			// ACP_MOCK_NO_IMAGE_CAP makes the agent look image-unaware.
+			PromptCapabilities: acp.PromptCapabilities{
+				Image: os.Getenv("ACP_MOCK_NO_IMAGE_CAP") == "",
+			},
 		},
 	}, nil
 }
@@ -290,9 +296,13 @@ func (a *agent) Cancel(_ context.Context, params acp.CancelNotification) error {
 func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {
 	sid := params.SessionId
 	var prompt string
+	imageCount := 0
 	for _, b := range params.Prompt {
 		if b.Text != nil {
 			prompt += b.Text.Text
+		}
+		if b.Image != nil {
+			imageCount++
 		}
 	}
 	prompt = strings.TrimSpace(prompt)
@@ -349,6 +359,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	if metaEcho {
 		answer = "[mcp=" + fmt.Sprintf("%d", mcpCount) + "] " + answer
 		answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
+		answer = "[images=" + fmt.Sprintf("%d", imageCount) + "] " + answer
 	}
 
 	// Keep the transcript that session/load replays.

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -143,4 +144,25 @@ func TestAssistantMessageImagesNoGraphicsNoCmds(t *testing.T) {
 	item := NewAssistantMessageItem(&sty, msg).(*AssistantMessageItem)
 	_ = item.RawRender(80)
 	require.Empty(t, item.ImageCmds(80))
+}
+
+// TestUserMessageRendersImageAttachmentChip verifies the composer echo shows
+// an image attachment sent to the agent: the locally rendered user message
+// carries a BinaryContent part whose filename is drawn as a chip.
+func TestUserMessageRendersImageAttachmentChip(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	msg := &message.Message{
+		ID:   "user-image",
+		Role: message.User,
+		Parts: []message.ContentPart{
+			message.TextContent{Text: "what is this?"},
+			message.BinaryContent{Path: "red.png", MIMEType: "image/png", Data: pngBytes(t)},
+		},
+	}
+	item := NewUserMessageItem(&sty, msg, attachments.NewRenderer(sty.Attachments))
+	out := ansi.Strip(item.RawRender(80))
+	require.Contains(t, out, "red.png")
+	require.Contains(t, out, "what is this?")
 }

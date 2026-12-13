@@ -30,6 +30,16 @@ TUI needs to render tool cards and the permission modal. It advertises two model
 modes through ACP, so model and mode switching can be exercised too: the
 reply is prefixed with `[model=...] [mode=...]` to make the switch visible.
 
+The agent advertises `promptCapabilities.image`. Set
+`ACP_MOCK_NO_IMAGE_CAP=1` to make it look image-unaware, so the outbound gate
+can be tested: images then go to the agent as `@path` text instead of image
+blocks. Every reply is prefixed with `[images=N]`, the number of image blocks
+the client sent in `session/prompt`.
+
+Containing `image:` in a prompt makes the agent stream one 8x8 red PNG image
+block before its text reply, which exercises inbound image rendering without
+a vision model.
+
 ## Build and run
 
 ```sh

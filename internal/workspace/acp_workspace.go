@@ -52,6 +52,10 @@ type Capabilities struct {
 	// system prompt on session/new. Sending one without this is a protocol
 	// violation, so context files are dropped when it is false.
 	SystemPrompt bool
+	// PromptImages reports whether the agent accepts image content blocks
+	// in session/prompt (agentCapabilities.promptCapabilities.image).
+	// Without it image attachments fall back to @path text.
+	PromptImages bool
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
@@ -192,6 +196,11 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 			Version: "acp-frontend",
 		},
 		ClientCapabilities: acpsdk.ClientCapabilities{
+			// ACP defines no client-side prompt capabilities: the agent
+			// advertises what it accepts (agentCapabilities.
+			// promptCapabilities.image) and this frontend follows it, so
+			// there is nothing to declare for images here.
+			//
 			// Declaring boolean support lets the agent send on/off
 			// options; terminal auth stays off because this frontend
 			// cannot relaunch the agent in an interactive terminal.
@@ -214,6 +223,9 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		// A non-nil pointer is the agent's "I accept systemPrompt" signal;
 		// 'append' mode always comes with it.
 		SystemPrompt: resp.AgentCapabilities.SessionCapabilities.SystemPrompt != nil,
+		// The agent advertises image support here, not the client: ACP
+		// has no client-side promptCapabilities field.
+		PromptImages: resp.AgentCapabilities.PromptCapabilities.Image,
 	}
 	w.agentName = ""
 	if resp.AgentInfo != nil {
@@ -473,19 +485,82 @@ func (w *ACPWorkspace) AgentRunChannel(ctx context.Context, _ string, sessionID,
 	return w.run(ctx, sessionID, prompt, attachments)
 }
 
-func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attachments []message.Attachment) error {
+// promptPayload is a prompt translated into ACP content blocks plus the
+// parts of the locally echoed user message.
+type promptPayload struct {
+	// Text is the prompt text block, including @path fallbacks.
+	Text string
+	// Parts are the parts of the user message rendered by the frontend:
+	// the text first, then one BinaryContent part per sent image.
+	Parts []message.ContentPart
+	// Blocks are the session/prompt content blocks.
+	Blocks []acpsdk.ContentBlock
+	// ImageFallbacks counts image attachments that were sent as @path
+	// text because the agent does not accept image blocks.
+	ImageFallbacks int
+}
+
+// buildPromptPayload translates a prompt and its attachments into ACP
+// content blocks. Image attachments become base64 ImageBlock blocks when the
+// agent advertised promptCapabilities.image; otherwise they keep the text
+// @path fallback so an agent with file access can still open them.
+func buildPromptPayload(prompt string, attachments []message.Attachment, imagesSupported bool) promptPayload {
 	text := prompt
+	var imageBlocks []acpsdk.ContentBlock
+	var imageParts []message.ContentPart
+	fallbacks := 0
+
 	for _, att := range attachments {
+		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
+			imageBlocks = append(imageBlocks, acpsdk.ImageBlock(
+				base64.StdEncoding.EncodeToString(att.Content),
+				att.MimeType,
+			))
+			imageParts = append(imageParts, message.BinaryContent{
+				Path:     att.FileName,
+				MIMEType: att.MimeType,
+				Data:     att.Content,
+			})
+			continue
+		}
 		if att.FilePath != "" {
 			text += "\n\n@" + att.FilePath
+			if att.IsImage() {
+				fallbacks++
+			}
 		}
+	}
+
+	parts := make([]message.ContentPart, 0, 1+len(imageParts))
+	parts = append(parts, message.TextContent{Text: text})
+	parts = append(parts, imageParts...)
+
+	blocks := make([]acpsdk.ContentBlock, 0, 1+len(imageBlocks))
+	blocks = append(blocks, acpsdk.TextBlock(text))
+	blocks = append(blocks, imageBlocks...)
+
+	return promptPayload{
+		Text:           text,
+		Parts:          parts,
+		Blocks:         blocks,
+		ImageFallbacks: fallbacks,
+	}
+}
+
+func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attachments []message.Attachment) error {
+	payload := buildPromptPayload(prompt, attachments, w.caps.PromptImages)
+	if payload.ImageFallbacks > 0 {
+		// Keep a breadcrumb: the agent sees only paths, so it cannot look
+		// at the image itself.
+		slog.Warn("ACP: agent does not accept image blocks; sending paths instead",
+			"images", payload.ImageFallbacks)
 	}
 
 	user := message.Message{
 		ID:        w.nextID("msg"),
 		Role:      message.User,
 		SessionID: sessionID,
-		Parts:     []message.ContentPart{message.TextContent{Text: text}},
+		Parts:     payload.Parts,
 		CreatedAt: time.Now().Unix(),
 	}
 	assistant := message.Message{
@@ -528,7 +603,7 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 
 		resp, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
 			SessionId: acpsdk.SessionId(sessionID),
-			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(text)},
+			Prompt:    payload.Blocks,
 		})
 		w.mu.Lock()
 		if err == nil {
