@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -261,6 +262,10 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	w.agentExtensions = agents.Extensions(agents.MetaJSON(w.agentInfo.Meta))
 	w.agentProfile.NativeQueue = agents.NativeQueue(agents.MetaJSON(w.agentInfo.Meta))
 	w.auth = authMethodsFromACP(resp.AuthMethods)
+	// A local model router (magpie) is wired in as a custom gateway: the
+	// agent only advertises the "gateway" method when the client declares
+	// support, and the endpoint travels in authenticate's _meta.
+	w.maybeAuthenticateGateway(w.ctx)
 	w.mcpSupport = MCPTransportSupport{
 		Stdio: true,
 		HTTP:  resp.AgentCapabilities.McpCapabilities.Http,
@@ -299,9 +304,53 @@ func clientCapabilities() acpsdk.ClientCapabilities {
 				Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
 			},
 		},
-		Auth:      acpsdk.AuthCapabilities{Terminal: false},
+		Auth: acpsdk.AuthCapabilities{
+			Terminal: false,
+			// Advertise the custom-gateway extension so an agent that can
+			// route through an OpenAI-compatible endpoint offers it.
+			Meta: acpsdk.Meta{"gateway": json.RawMessage("true")},
+		},
 		Subagents: &acpsdk.SubagentCapabilities{},
 	}
+}
+
+// maybeAuthenticateGateway authenticates through CRUSH_ACP_GATEWAY when the
+// agent offers its gateway method. A local router needs no real credential,
+// so the key defaults to a placeholder.
+func (w *ACPWorkspace) maybeAuthenticateGateway(ctx context.Context) {
+	baseURL := strings.TrimSpace(os.Getenv("CRUSH_ACP_GATEWAY"))
+	if baseURL == "" {
+		return
+	}
+	offered := false
+	for _, method := range w.auth {
+		if method.ID == "gateway" {
+			offered = true
+			break
+		}
+	}
+	if !offered {
+		return
+	}
+	key := strings.TrimSpace(os.Getenv("CRUSH_ACP_GATEWAY_KEY"))
+	if key == "" {
+		key = "dummy"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"baseUrl": baseURL,
+		"headers": map[string]string{"Authorization": "Bearer " + key},
+	})
+	if err != nil {
+		return
+	}
+	if _, err := w.client.Authenticate(ctx, acpsdk.AuthenticateRequest{
+		MethodId: "gateway",
+		Meta:     acpsdk.Meta{"gateway": json.RawMessage(payload)},
+	}); err != nil {
+		slog.Warn("ACP gateway authentication failed", "error", err, "baseUrl", baseURL)
+		return
+	}
+	slog.Info("ACP gateway authentication succeeded", "baseUrl", baseURL)
 }
 
 // emit queues an event for the TUI. It never blocks: a stalled UI must not
