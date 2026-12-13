@@ -154,6 +154,57 @@ func TestACPWorkspaceEchoAgent(t *testing.T) {
 		t.Fatalf("fourth AgentRun: %v", err)
 	}
 	log.waitFor(t, "[mode=code]", 90*time.Second)
+
+	// Simulate an app restart: forget the local cache and resume the
+	// session from the agent through session/load.
+	w.mu.Lock()
+	delete(w.sessions, sess.ID)
+	delete(w.messages, sess.ID)
+	delete(w.loaded, sess.ID)
+	delete(w.replay, sess.ID)
+	w.mu.Unlock()
+
+	sessions, err := w.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	found := false
+	for _, s := range sessions {
+		if s.ID == sess.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("agent did not list resumed session %s", sess.ID)
+	}
+	if _, err := w.GetSession(ctx, sess.ID); err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+
+	var replayed []message.Message
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		replayed, _ = w.ListMessages(ctx, sess.ID)
+		if replayHas(t, replayed, "pineapple") && replayHas(t, replayed, "[model=") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("session replay did not restore the transcript; got %d messages", len(replayed))
+}
+
+// replayHas reports whether any replayed message contains want.
+func replayHas(t *testing.T, msgs []message.Message, want string) bool {
+	t.Helper()
+	for _, m := range msgs {
+		for _, part := range m.Parts {
+			if tc, ok := part.(message.TextContent); ok && strings.Contains(strings.ToLower(tc.Text), strings.ToLower(want)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // waitIdle blocks until the agent finished the current turn, so a new prompt
@@ -194,5 +245,56 @@ func assertToolCalls(t *testing.T, ctx context.Context, w *ACPWorkspace, session
 	}
 	if tools == 0 {
 		t.Fatal("no tool calls were synthesized from session updates")
+	}
+}
+
+// TestACPWorkspaceCancel verifies that cancel reaches the agent and the turn
+// ends with the cancelled stop reason instead of hanging.
+func TestACPWorkspaceCancel(t *testing.T) {
+	agent := os.Getenv("ACP_ECHO_AGENT")
+	if agent == "" {
+		t.Skip("set ACP_ECHO_AGENT to an ACP agent binary to run this test")
+	}
+	// Pace the stream so there is time to cancel mid-turn.
+	t.Setenv("ACP_MOCK_CHUNK_DELAY_MS", "200")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	w, err := NewACPWorkspace(ctx, agent, nil, nil)
+	if err != nil {
+		t.Fatalf("NewACPWorkspace: %v", err)
+	}
+	defer w.Shutdown()
+
+	sess, err := w.CreateSession(ctx, "cancel")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := w.SetCurrentSession(ctx, sess.ID); err != nil {
+		t.Fatalf("SetCurrentSession: %v", err)
+	}
+
+	log := collectTexts(ctx, w)
+	if err := w.AgentRun(ctx, sess.ID, "stream slowly"); err != nil {
+		t.Fatalf("AgentRun: %v", err)
+	}
+
+	start := time.Now()
+	for log.latest() == "" && time.Since(start) < 60*time.Second {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if log.latest() == "" {
+		t.Fatal("agent streamed nothing before the cancel")
+	}
+
+	w.AgentCancel(sess.ID)
+	waitIdle(t, w, sess.ID)
+
+	w.mu.Lock()
+	stop := w.lastStop[sess.ID]
+	w.mu.Unlock()
+	if stop != "cancelled" {
+		t.Fatalf("stop reason = %q, want cancelled", stop)
 	}
 }

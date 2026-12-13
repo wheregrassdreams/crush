@@ -36,6 +36,16 @@ func (m *UI) landingView() string {
 	parts = append(parts, "", m.modelInfo(width))
 	infoSection := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
+	// An external ACP agent owns code intelligence, MCP servers and skills,
+	// so those columns would only ever read "None".
+	if workspace.IsACPFrontend(m.com.Workspace) {
+		return lipgloss.NewStyle().
+			Width(width).
+			Height(m.layout.main.Dy() - 1).
+			PaddingTop(1).
+			Render(infoSection)
+	}
+
 	var remainingHeightArea image.Rectangle
 	layout.Vertical(
 		layout.Len(lipgloss.Height(infoSection)+1),

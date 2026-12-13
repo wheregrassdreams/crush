@@ -30,6 +30,19 @@ var models = []struct{ id, name string }{
 	{"zcode/GLM-5.3", "GLM 5.3"},
 }
 
+// chunkDelay paces the streamed reply so clients can be cancelled mid-turn.
+var chunkDelay = time.Duration(envInt("ACP_MOCK_CHUNK_DELAY_MS", 20)) * time.Millisecond
+
+func envInt(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -49,7 +62,14 @@ type agent struct {
 type session struct {
 	model string
 	mode  string
+	cwd   string
+	title string
+	// transcript is what session/load replays.
+	transcript []entry
 }
+
+// entry is one user prompt and the answer it produced.
+type entry struct{ user, reply string }
 
 func main() {
 	a := &agent{sessions: map[string]*session{}, turns: map[string]context.CancelFunc{}}
@@ -61,6 +81,9 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       &acp.Implementation{Name: "mockagent", Version: "0.1.0"},
+		AgentCapabilities: acp.AgentCapabilities{
+			LoadSession: true,
+		},
 	}, nil
 }
 
@@ -75,7 +98,8 @@ func (a *agent) Logout(context.Context, acp.LogoutRequest) (acp.LogoutResponse, 
 func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	id := fmt.Sprintf("mock-%d", time.Now().UnixNano())
 	a.mu.Lock()
-	a.sessions[id] = &session{model: modelName, mode: "code"}
+	title := ""
+	a.sessions[id] = &session{model: modelName, mode: "code", cwd: params.Cwd, title: title}
 	a.mu.Unlock()
 	return acp.NewSessionResponse{
 		SessionId:     acp.SessionId(id),
@@ -91,7 +115,49 @@ func (a *agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (a
 }
 
 func (a *agent) ListSessions(context.Context, acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
-	return acp.ListSessionsResponse{}, nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	sessions := make([]acp.SessionInfo, 0, len(a.sessions))
+	for id, s := range a.sessions {
+		title := s.title
+		sessions = append(sessions, acp.SessionInfo{
+			SessionId: acp.SessionId(id),
+			Cwd:       s.cwd,
+			Title:     &title,
+		})
+	}
+	return acp.ListSessionsResponse{Sessions: sessions}, nil
+}
+
+// LoadSession replays the stored transcript as session updates.
+func (a *agent) LoadSession(ctx context.Context, params acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
+	a.mu.Lock()
+	s := a.sessions[string(params.SessionId)]
+	var transcript []entry
+	if s != nil {
+		transcript = append(transcript, s.transcript...)
+	}
+	a.mu.Unlock()
+
+	for _, e := range transcript {
+		if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update: acp.SessionUpdate{UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				Content: acp.TextBlock(e.user),
+			}},
+		}); err != nil {
+			return acp.LoadSessionResponse{}, err
+		}
+		if err := a.conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update: acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				Content: acp.TextBlock(e.reply),
+			}},
+		}); err != nil {
+			return acp.LoadSessionResponse{}, err
+		}
+	}
+	return acp.LoadSessionResponse{}, nil
 }
 
 func (a *agent) ResumeSession(ctx context.Context, params acp.ResumeSessionRequest) (acp.ResumeSessionResponse, error) {
@@ -233,6 +299,15 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		}
 	}
 
+	a.mu.Lock()
+	if s := a.sessions[string(sid)]; s != nil {
+		if s.title == "" {
+			s.title = truncate(prompt, 40)
+		}
+		s.transcript = append(s.transcript, entry{user: prompt, reply: answer})
+	}
+	a.mu.Unlock()
+
 	// Mark the tool call done.
 	completed := acp.ToolCallStatusCompleted
 	if !allowed {
@@ -260,7 +335,7 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 		select {
 		case <-turnCtx.Done():
 			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(chunkDelay):
 		}
 	}
 
@@ -307,6 +382,15 @@ func chat(ctx context.Context, model, prompt string) (string, error) {
 		return "", fmt.Errorf("no content (error: %v)", out.Error)
 	}
 	return text, nil
+}
+
+// truncate shortens a title to n runes.
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
 
 func chunk(s string, n int) []string {

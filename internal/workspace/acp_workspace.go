@@ -61,6 +61,9 @@ type ACPWorkspace struct {
 	mu       sync.Mutex
 	models   map[string]string
 	modes    map[string]string
+	loaded   map[string]bool
+	replay   map[string]bool
+	lastStop map[string]string
 	sessions map[string]session.Session
 	order    []string
 	messages map[string][]message.Message
@@ -95,6 +98,9 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		cwd:       cwd,
 		models:    make(map[string]string),
 		modes:     make(map[string]string),
+		loaded:    make(map[string]bool),
+		replay:    make(map[string]bool),
+		lastStop:  make(map[string]string),
 		sessions:  make(map[string]session.Session),
 		messages:  make(map[string][]message.Message),
 		busy:      make(map[string]bool),
@@ -130,6 +136,9 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		w.cancel()
 		return nil, fmt.Errorf("ACP initialize: %w", err)
 	}
+
+	// Sessions the agent already knows about become resumable entries.
+	w.mergeAgentSessions(w.ctx)
 
 	return w, nil
 }
@@ -170,6 +179,8 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.sessions[id] = sess
 	w.order = append(w.order, id)
 	w.messages[id] = nil
+	w.loaded[id] = true
+	w.replay[id] = false
 	w.mu.Unlock()
 	w.applyConfigOptions(id, resp.ConfigOptions)
 	if resp.Modes != nil {
@@ -183,18 +194,26 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 }
 
 // GetSession returns a session by ID.
-func (w *ACPWorkspace) GetSession(_ context.Context, sessionID string) (session.Session, error) {
+func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (session.Session, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	sess, ok := w.sessions[sessionID]
+	w.mu.Unlock()
+	if !ok {
+		w.mergeAgentSessions(ctx)
+		w.mu.Lock()
+		sess, ok = w.sessions[sessionID]
+		w.mu.Unlock()
+	}
 	if !ok {
 		return session.Session{}, fmt.Errorf("session %s not found", sessionID)
 	}
+	w.ensureLoaded(ctx, sessionID)
 	return sess, nil
 }
 
 // ListSessions returns sessions in creation order.
-func (w *ACPWorkspace) ListSessions(_ context.Context) ([]session.Session, error) {
+func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, error) {
+	w.mergeAgentSessions(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]session.Session, 0, len(w.order))
@@ -258,7 +277,8 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 // --- Messages ---
 
 // ListMessages returns the messages accumulated for a session.
-func (w *ACPWorkspace) ListMessages(_ context.Context, sessionID string) ([]message.Message, error) {
+func (w *ACPWorkspace) ListMessages(ctx context.Context, sessionID string) ([]message.Message, error) {
+	w.ensureLoaded(ctx, sessionID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]message.Message(nil), w.messages[sessionID]...), nil
@@ -338,6 +358,8 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	w.mu.Lock()
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.busy[sessionID] = true
+	w.replay[sessionID] = false
+	w.loaded[sessionID] = true
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
@@ -353,10 +375,17 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 			})
 		}()
 
-		_, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
+		resp, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
 			SessionId: acpsdk.SessionId(sessionID),
 			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(text)},
 		})
+		w.mu.Lock()
+		if err == nil {
+			w.lastStop[sessionID] = string(resp.StopReason)
+		} else {
+			w.lastStop[sessionID] = "error"
+		}
+		w.mu.Unlock()
 		if err != nil && w.ctx.Err() == nil {
 			slog.Error("ACP prompt failed", "error", err)
 		}
@@ -932,8 +961,10 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate) {
 		}
 		w.appendText(sessionID, message.Assistant, text, true)
 	case u.UserMessageChunk != nil:
-		// The TUI already rendered the user's prompt locally.
-		return
+		// Live prompts are rendered locally; replay rebuilds them.
+		if w.isReplaying(sessionID) {
+			w.appendReplayUser(sessionID, contentText(u.UserMessageChunk.Content))
+		}
 	case u.ToolCall != nil:
 		w.applyToolCall(sessionID, u.ToolCall)
 	case u.ToolCallUpdate != nil:
@@ -971,6 +1002,15 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 	var idx int
 	if role == message.Assistant {
 		idx = w.lastAssistantLocked(sessionID)
+	}
+	if idx < 0 && w.replay[sessionID] {
+		w.messages[sessionID] = append(w.messages[sessionID], message.Message{
+			ID:        w.nextID("msg"),
+			Role:      message.Assistant,
+			SessionID: sessionID,
+			CreatedAt: time.Now().UnixMilli(),
+		})
+		idx = len(w.messages[sessionID]) - 1
 	}
 	if idx < 0 {
 		w.mu.Unlock()
@@ -1072,6 +1112,92 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	snapshot := *msg
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
+}
+
+// isReplaying reports whether a session is still being rebuilt from
+// session/load.
+func (w *ACPWorkspace) isReplaying(sessionID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.replay[sessionID]
+}
+
+// ensureLoaded replays a session's history from the agent the first time the
+// UI opens it, then keeps streaming its updates.
+func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
+	w.mu.Lock()
+	if w.loaded[sessionID] {
+		w.mu.Unlock()
+		return
+	}
+	w.loaded[sessionID] = true
+	w.replay[sessionID] = true
+	w.mu.Unlock()
+
+	if _, err := w.client.LoadSession(ctx, acpsdk.LoadSessionRequest{
+		SessionId:  acpsdk.SessionId(sessionID),
+		Cwd:        w.cwd,
+		McpServers: []acpsdk.McpServer{},
+	}); err != nil {
+		slog.Warn("ACP load session failed", "error", err, "sessionId", sessionID)
+	}
+	go w.pump(sessionID)
+}
+
+// mergeAgentSessions adds sessions the agent reports to the local list.
+func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
+	resp, err := w.client.ListSessions(ctx, acpsdk.ListSessionsRequest{})
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, info := range resp.Sessions {
+		id := string(info.SessionId)
+		if _, ok := w.sessions[id]; ok {
+			continue
+		}
+		title := ""
+		if info.Title != nil {
+			title = *info.Title
+		}
+		w.sessions[id] = session.Session{ID: id, Title: title}
+		w.order = append(w.order, id)
+	}
+}
+
+// appendReplayUser rebuilds one user message and the assistant message that
+// answers it while replaying session history.
+func (w *ACPWorkspace) appendReplayUser(sessionID, text string) {
+	if text == "" {
+		return
+	}
+	user := message.Message{
+		ID:        w.nextID("msg"),
+		Role:      message.User,
+		SessionID: sessionID,
+		Parts:     []message.ContentPart{message.TextContent{Text: text}},
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	assistant := message.Message{
+		ID:        w.nextID("msg"),
+		Role:      message.Assistant,
+		SessionID: sessionID,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	w.mu.Lock()
+	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
+	w.mu.Unlock()
+	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
+	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
+}
+
+// IsACPFrontend reports whether the workspace is driven by an external ACP
+// agent. Crush-local panels (LSP, MCP, skills) have no data in that mode, so
+// frontends hide them instead of rendering empty sections.
+func IsACPFrontend(ws Workspace) bool {
+	_, ok := ws.(*ACPWorkspace)
+	return ok
 }
 
 // ensure catwalk stays an import until model reporting lands.

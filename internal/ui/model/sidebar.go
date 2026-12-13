@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/logo"
+	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
 )
@@ -115,15 +116,10 @@ func (m *UI) updateSidebarScrollState() {
 	if subAgentSection := m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true); subAgentSection != "" {
 		sections = append(sections, subAgentSection, "")
 	}
-	sections = append(sections,
-		filesSection,
-		"",
-		lspSection,
-		"",
-		mcpSection,
-		"",
-		skillsSection,
-	)
+	sections = append(sections, filesSection)
+	if !workspace.IsACPFrontend(m.com.Workspace) {
+		sections = append(sections, "", lspSection, "", mcpSection, "", skillsSection)
+	}
 	// Channels are experimental and opt-in: only give them a section once
 	// at least one server is opted in.
 	if len(channels) > 0 {
