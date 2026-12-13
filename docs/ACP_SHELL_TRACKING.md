@@ -17,7 +17,7 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V6 | agent runtime | delete; rebuild `!`; `systemPrompt` | planned | biggest deletion |
 | V7a | session UI + history | migrate switcher/titles/ordering, local prompt history, derive modified files | **plan ready** (`/tmp/plan-v7-sessions.md`) | build stays green |
 | V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
-| F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **in progress** (worktree `crush-acp-f1`) | prerequisite for V7a |
+| F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **done** (`1ba60fb`) | prerequisite for V7a |
 
 ## Parallelism rules
 
@@ -150,6 +150,33 @@ disjoint layers (F1 in `acp_workspace`/`client`, V2's agent-tool deletion) may
 run in parallel worktrees, then merge one at a time.
 
 ## Completed slices
+
+### F1 — resume correctness (`1ba60fb`)
+
+Fixed, with tests:
+
+- All synthesized session/message timestamps are Unix seconds; `StartedAtMs`/
+  `FinishedAtMs` stay milliseconds. `SessionInfo.UpdatedAt` is parsed from
+  ISO 8601.
+- `mergeAgentSessions` updates known sessions in place (title, timestamps,
+  cwd filter) instead of skipping them; user renames win via `titleOverride`.
+- `ListSessions` is newest-first, so `-C` resumes the most recent session.
+- `Initialize` records `AgentCapabilities`; `session/list` and `session/load`
+  are gated on the advertised capabilities, exposed through
+  `(*ACPWorkspace).Capabilities()`.
+- Replay is deterministic: `acp.Client.LoadSessionReplay` captures the
+  notifications that precede the load response, the workspace applies them
+  silently (`emit=false`) and only then starts the pump. `replay` resets,
+  `loaded` is set after success, and a failed load stays retryable. Live
+  `user_message_chunk` no longer duplicates the prompt.
+- `resumeCommand` re-emits `--acp-agent`/`--acp-agent-arg`.
+- `session_info_update` applies title/timestamp and emits the session event.
+
+Residual risks recorded: replay assumes agents emit history before the load
+response (SDK barrier); multiple user chunks become multiple user turns;
+discovered sessions without `UpdatedAt` get "now"; zero timestamps are still
+rendered by the UI (V7a); `session/delete` is not wired yet; `titleOverride`
+has no reset path.
 
 ### V1 — client/server mode (delete) — `cc0c695`
 
