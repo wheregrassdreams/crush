@@ -10,15 +10,15 @@ Companion to `docs/ACP_FRONTEND.md` (target architecture) and
 | V1 | client/server mode | delete | **done** (`cc0c695`) | 149 files; no ACP equivalent |
 | V2 | LSP | delete full vertical (≈5.5k LOC) | **done** (`41428e3`) | net −5,865 LOC; local diagnostics deferred post-V7 |
 | V3a | MCP frontend | migrate config → `session/new.mcpServers`; delete status/auth/toggles/channels UI | **done** (`1c2471a`) | net −2,252 LOC; config editor; no mid-session changes |
-| V3b | MCP runtime | delete `internal/agent/tools/mcp` + config fields | **blocked on V6** | 34 importers; must land with/after the agent runtime |
+| V3b | MCP runtime | delete | **done inside V6b** | went with `internal/agent` |
 | V4 | skills / slash | migrate to `available_commands_update` | **done** (`edfcb6a`) | net −711 LOC; palette merges agent commands; no local fallback |
 | V5a | model picker + auth UI | migrate to config options + `authenticate` | **done** (`3659ab3`) | net −4,247 LOC; 49 files |
-| V5b | provider stack | delete fantasy/oauth/app wiring | **blocked on V6** | `app` + `agent` still build providers |
+| V5b | provider stack | delete | **done inside V6b/V7b** | fantasy in V6b, catwalk/oauth in V7b |
 | V6a-1 | `!` + context files wiring | bang/contextfiles into `ACPWorkspace`, capability-gated `systemPrompt` | **done** (`c3105be`) | `isFirstMessage` removed |
 | V6a-2 | frontend cutover | `toolmeta` carve, ACP-only boot | **done** (`3c84626`) | UI no longer depends on `agent`/`app` |
 | V6b | runtime deletion | delete agent/app/hooks/shell/shellconfig/pinentry/sshaskpass/ACP server | **done** (`14e786d`) | −39.3k non-test / −36.7k test .go LOC; fantasy gone |
 | V7a | session UI + history | switcher/titles, local prompt history, derived modified files | **done** (`3bcbbdb`) | `internal/db`/`history`/`filetracker` still present for V7b |
-| V7b | persistence | delete `internal/db` (2,896 LOC + 14 migrations), history, tracker | **blocked on V6** | |
+| V7b | persistence | delete DB, history, tracker, telemetry, providers | **done** (`c90ec59`..`7268fb2`) | −32,668 LOC |
 | F1 | resume correctness | fix replay, timestamps, ordering, capabilities | **done** (`1ba60fb`) | prerequisite for V7a |
 
 ## Parallelism rules
@@ -177,6 +177,40 @@ runtime alive. Keeping `crush acp connect` (client) and the client tests.
    to avoid double-append; document the behavior.
 5. **Telemetry**: stays until V7b, dies with `session`/`stats` commands.
 6. **Windows `!`**: skip env persistence there; document the limitation.
+
+## Final state
+
+The fork is now an ACP-only terminal frontend:
+
+- **46 internal packages** (from 84), 60 commits, ~163 MB working tree.
+- Deleted ~120,000 lines across V2/V6b/V7b (5,865 + 87,969 + 32,668), plus the
+  earlier client/server slice.
+- `go.mod` has no fantasy, sqlite, posthog, catwalk or goose. ACP is the only
+  agent integration.
+- `go test ./...` → 38 packages ok. ACP end-to-end tests still run against
+  `test/acp-mockagent`.
+- pty acceptance: landing renders (`via mockagent`), `!pwd` runs locally, `/`
+  lists agent-advertised commands (`/review`, `/test`), no panic.
+
+How to run:
+
+```sh
+go build -o crush .
+CRUSH_ACP_AGENT=/path/to/agent ./crush
+# or: ./crush --acp-agent /path/to/agent --acp-agent-arg ...
+```
+
+What it keeps: the TUI, ACP sessions with resume, permissions, model/mode
+picker from agent config options, `authenticate`, MCP config forwarding at
+`session/new`, `!` local shell with cwd/env persistence, context files as an
+appended system prompt, prompt history, modified files derived from tool-call
+locations/diffs, agent-advertised slash commands.
+
+What it does not have: its own agent, providers/API keys, LSP, MCP runtime,
+database, client/server mode, telemetry, hooks, crushrc.
+
+Known cosmetic debt: `fff25cf` repeats the `870e592` commit message (left
+as-is; history is linear and every commit is semantic).
 
 ## Conflict matrix (who touches what)
 
