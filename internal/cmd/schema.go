@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/invopop/jsonschema"
@@ -50,7 +49,7 @@ func setProviderTypeEnum(schema *jsonschema.Schema) {
 	for _, t := range catwalk.KnownProviderTypes() {
 		types = append(types, string(t))
 	}
-	types = append(types, string(hyper.Name))
+	types = append(types, config.HyperName)
 	types = append(types, discover.RegisteredProviderTypes()...)
 
 	typeProp.Enum = make([]any, len(types))

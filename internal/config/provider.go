@@ -16,7 +16,6 @@ import (
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/catwalk/v3/pkg/embedded"
-	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/x/etag"
 )
@@ -96,11 +95,11 @@ type HyperTokenRefresher func(context.Context) error
 // UpdateHyper updates the Hyper provider information from a specified URL.
 func UpdateHyper(pathOrURL string) error {
 	var provider catwalk.Provider
-	pathOrURL = cmp.Or(pathOrURL, hyper.BaseURL())
+	pathOrURL = cmp.Or(pathOrURL, HyperBaseURL())
 
 	switch {
 	case pathOrURL == "embedded":
-		provider = hyper.Embedded()
+		provider = HyperEmbedded()
 	case strings.HasPrefix(pathOrURL, "http://") || strings.HasPrefix(pathOrURL, "https://"):
 		client := realHyperClient{
 			baseURL:    pathOrURL,
@@ -209,7 +208,7 @@ func LoadProviders(ctx context.Context, cfg *Config, refreshHyper HyperTokenRefr
 			path := cachePathFor("hyper")
 			cfgSnapshot := cfg
 			hyperSyncer.Init(realHyperClient{
-				baseURL:      hyper.BaseURL(),
+				baseURL:      HyperBaseURL(),
 				resolveKey:   func() string { return ResolveHyperAPIKey(cfgSnapshot) },
 				refreshToken: refreshHyper,
 			}, path, autoupdate)

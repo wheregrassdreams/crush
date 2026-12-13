@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	hyperp "github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/env"
 	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/oauth"
@@ -234,7 +233,7 @@ func (s *ConfigStore) RefetchHyperProvider(ctx context.Context) error {
 	// client closes over the startup config and would send an expired
 	// token after OAuth re-authentication.
 	freshClient := realHyperClient{
-		baseURL:    hyperp.BaseURL(),
+		baseURL:    HyperBaseURL(),
 		resolveKey: func() string { return ResolveHyperAPIKey(s.Config()) },
 	}
 	hyperSyncer.SetClient(freshClient)
@@ -1148,7 +1147,7 @@ func (s *ConfigStore) exchangeWithProvider(ctx context.Context, providerID, refr
 		return openai.RefreshToken(ctx, refreshToken)
 	case string(catwalk.InferenceProviderXAI):
 		return grok.RefreshToken(ctx, refreshToken)
-	case hyperp.Name:
+	case HyperName:
 		return hyper.ExchangeToken(ctx, refreshToken)
 	default:
 		return nil, fmt.Errorf("OAuth refresh not supported for provider %s", providerID)

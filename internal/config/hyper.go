@@ -1,20 +1,58 @@
 package config
 
 import (
+	"cmp"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"github.com/charmbracelet/crush/internal/agent/hyper"
 	xetag "github.com/charmbracelet/x/etag"
 )
+
+// The Hyper provider descriptor lives here rather than in the agent runtime:
+// the provider catalog is configuration, and the agent runtime is going away.
+// See docs/ACP_SHELL.md.
+//
+//go:generate wget -O hyper.json https://hyper.charm.land/v1/provider/v3
+
+//go:embed hyper.json
+var hyperEmbedded []byte
+
+// HyperName is the provider ID of the Charm Hyper meta provider.
+const HyperName = "hyper"
+
+// HyperDisplayName is the display name of the Charm Hyper meta provider.
+const HyperDisplayName = "Charm Hyper"
+
+// defaultHyperBaseURL is the default Hyper proxy URL.
+const defaultHyperBaseURL = "https://hyper.charm.land"
+
+// HyperBaseURL returns the Hyper proxy base URL, which is either $HYPER_URL
+// or the default.
+var HyperBaseURL = sync.OnceValue(func() string {
+	return cmp.Or(os.Getenv("HYPER_URL"), defaultHyperBaseURL)
+})
+
+// HyperEmbedded returns the embedded Hyper provider.
+var HyperEmbedded = sync.OnceValue(func() catwalk.Provider {
+	var provider catwalk.Provider
+	if err := json.Unmarshal(hyperEmbedded, &provider); err != nil {
+		slog.Error("Could not use embedded provider data", "err", err)
+	}
+	if e := os.Getenv("HYPER_URL"); e != "" {
+		provider.APIEndpoint = e + "/api/v1/fantasy"
+	}
+	return provider
+})
 
 type hyperClient interface {
 	Get(context.Context, string) (catwalk.Provider, error)
@@ -77,14 +115,14 @@ func (s *hyperSync) fetch(ctx context.Context) {
 	s.err = nil
 	if !s.autoupdate {
 		slog.Info("Using embedded Hyper provider")
-		s.result = hyper.Embedded()
+		s.result = HyperEmbedded()
 		return
 	}
 
 	cached, etag, cachedErr := s.cache.Get()
 	if cached.ID == "" || cachedErr != nil {
 		// if cached file is empty, default to embedded provider
-		cached = hyper.Embedded()
+		cached = HyperEmbedded()
 	}
 
 	slog.Info("Fetching Hyper provider")
