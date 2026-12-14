@@ -510,6 +510,10 @@ type UI struct {
 	lastClickTime time.Time
 	hoverX        int
 	hoverY        int
+	// attachmentsHoverPoint tracks the pointer cell over a composer
+	// attachment while its tooltip is visible.
+	attachmentsHoverPoint image.Point
+	attachmentsHoverSet   bool
 
 	// animClock drives every spinner, in the transcript and the chrome.
 	animClock animClock
@@ -3437,6 +3441,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		} else {
 			editor := uv.NewStyledString(m.renderEditorView(scr.Bounds().Dx()))
 			editor.Draw(scr, layout.editor)
+			m.drawComposerAttachmentTooltip(scr)
 			m.inlineCursor = nil
 		}
 
@@ -3469,6 +3474,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			}
 			editor := uv.NewStyledString(m.renderEditorView(editorWidth))
 			editor.Draw(scr, layout.editor)
+			m.drawComposerAttachmentTooltip(scr)
 			m.inlineCursor = nil
 		}
 

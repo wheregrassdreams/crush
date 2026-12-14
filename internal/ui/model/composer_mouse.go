@@ -86,9 +86,9 @@ func (m *UI) registerComposerMouseRegions(r *mouse.Router) {
 	}
 
 	if rect := m.composerAttachmentsRect(); !rect.Empty() {
-		// No tooltip: the existing tooltip overlay is anchored to the chat
-		// viewport (Chat.HoverTooltip and drawHoverTooltip), so reusing it
-		// here would add a second hover paint path for no extra safety.
+		// Hover drives both the chip underline and the floating filename
+		// tooltip; the tooltip placement follows the pointer cell stored
+		// here so chips never need a second geometry table.
 		r.Push(mouse.Region{
 			ID:   "composer-attachments",
 			Rect: rect,
@@ -96,8 +96,19 @@ func (m *UI) registerComposerMouseRegions(r *mouse.Router) {
 				changed := false
 				if e.Leave {
 					changed = m.attachments.ClearHover()
+					m.attachmentsHoverSet = false
 				} else {
+					pt := image.Pt(e.Mouse.X, e.Mouse.Y)
+					pointChanged := !m.attachmentsHoverSet ||
+						pt != m.attachmentsHoverPoint
+					m.attachmentsHoverPoint = pt
+					m.attachmentsHoverSet = true
 					changed = m.attachments.HoverAt(e.Point.X, e.Point.Y)
+					if pointChanged {
+						if _, ok := m.attachments.HoveredAttachment(); ok {
+							changed = true
+						}
+					}
 				}
 				if changed {
 					m.invalidateFrames()
@@ -156,17 +167,44 @@ func (m *UI) composerTextareaPress(e mouse.Event) tea.Cmd {
 }
 
 // composerTextareaDrag extends an armed single-click selection. The router
-// keeps delivering motion to the captured region even outside it, so a drag
-// past the edge keeps extending to the nearest character.
+// keeps delivering motion to the captured region even outside it. A drag
+// past the top or bottom edge scrolls the draft one visible line and keeps
+// the selection head pinned to the edge cell, so the selection grows with
+// the scrolled content.
 //
-// Drag edge auto-scroll is deliberately omitted: the textarea exposes its
-// scroll offset ([textarea.Model.ScrollYOffset]) but no setter, so the UI
-// cannot scroll it without reaching into unexported viewport state.
+// The textarea exposes no scroll setter, so the scroll step reuses the
+// cursor motions it does expose: extend to the visible edge line, move the
+// cursor one line beyond it (which makes the textarea reposition its own
+// viewport), then extend to the new edge cell. ExtendSelection rewrites the
+// cursor and selection head from that cell, leaving the anchor intact.
 func (m *UI) composerTextareaDrag(e mouse.Event) {
 	if !m.composerMouse.dragging {
 		return
 	}
-	m.textarea.ExtendSelection(e.Point.X, e.Point.Y)
+	height := m.textarea.Height()
+	if height <= 0 {
+		m.textarea.ExtendSelection(e.Point.X, e.Point.Y)
+		return
+	}
+	if e.Point.Y < 0 || e.Point.Y >= height {
+		// The textarea only populates its internal viewport from View;
+		// sync it before asking a cursor motion to scroll, so a drag
+		// before the first paint still scrolls.
+		_ = m.textarea.View()
+	}
+	switch {
+	case e.Point.Y < 0:
+		m.textarea.ExtendSelection(e.Point.X, 0)
+		m.textarea.CursorUp()
+		m.textarea.ExtendSelection(e.Point.X, 0)
+	case e.Point.Y >= height:
+		bottom := height - 1
+		m.textarea.ExtendSelection(e.Point.X, bottom)
+		m.textarea.CursorDown()
+		m.textarea.ExtendSelection(e.Point.X, bottom)
+	default:
+		m.textarea.ExtendSelection(e.Point.X, e.Point.Y)
+	}
 }
 
 // composerTextareaRelease finishes the gesture. Word and line selections
@@ -194,6 +232,7 @@ func (m *UI) composerAttachmentsPress(e mouse.Event) tea.Cmd {
 	switch {
 	case removed:
 		m.attachments.ClearHover()
+		m.attachmentsHoverSet = false
 		m.changeAttachments(func() bool { return true })
 	case imageIndex >= 0:
 		cmd = tea.Batch(cmd, m.openComposerImagePreview(imageIndex))

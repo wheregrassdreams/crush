@@ -60,6 +60,20 @@ func (m *Attachments) Reset() {
 	m.ClearHover()
 }
 
+// HoveredAttachment returns the attachment whose chip or thumbnail is
+// currently hovered, as last reported by HoverAt. It reports false when no
+// chip is hovered or the hover index went stale after the list changed.
+func (m *Attachments) HoveredAttachment() (message.Attachment, bool) {
+	if m.renderer == nil {
+		return message.Attachment{}, false
+	}
+	idx := m.renderer.Hovered()
+	if idx < 0 || idx >= len(m.list) {
+		return message.Attachment{}, false
+	}
+	return m.list[idx], true
+}
+
 // HoverAt marks the chip or thumbnail under (x, y) within the band as
 // hovered. It reports whether the highlighted attachment changed.
 func (m *Attachments) HoverAt(x, y int) bool {

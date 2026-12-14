@@ -611,3 +611,32 @@ func TestRender_NoAttachmentsRendersNothing(t *testing.T) {
 	require.Empty(t, r.Render(nil, false, true, 80))
 	require.Empty(t, r.bounds)
 }
+
+func TestHoveredAttachmentTracksChipAndClears(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRenderer()
+	m := New(r, Keymap{})
+	m.list = []message.Attachment{
+		{FileName: "first.txt"},
+		{FileName: "second.txt", FilePath: "/tmp/second.txt"},
+	}
+	_ = m.Render(120)
+
+	require.True(t, m.HoverAt(0, 0))
+	got, ok := m.HoveredAttachment()
+	require.True(t, ok)
+	require.Equal(t, "first.txt", got.FileName)
+
+	require.Len(t, r.chips, 2)
+	second := r.chips[1]
+	require.True(t, m.HoverAt(second.startX, second.y))
+	got, ok = m.HoveredAttachment()
+	require.True(t, ok)
+	require.Equal(t, "second.txt", got.FileName)
+	require.Equal(t, "/tmp/second.txt", got.FilePath)
+
+	require.True(t, m.ClearHover())
+	_, ok = m.HoveredAttachment()
+	require.False(t, ok, "leaving the band clears the hovered attachment")
+}

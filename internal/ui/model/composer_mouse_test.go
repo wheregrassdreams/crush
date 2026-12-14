@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"image"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,6 +108,108 @@ func TestComposerDragSelectionStillWorks(t *testing.T) {
 	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: end.X, Y: end.Y, Button: uv.MouseLeft}))
 
 	require.Equal(t, "hello", u.textarea.SelectedText())
+}
+
+func TestComposerDragPastBottomEdgeAutoScrolls(t *testing.T) {
+	t.Parallel()
+
+	lines := make([]string, 30)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %02d", i)
+	}
+	u := newComposerMouseTestUI(t, strings.Join(lines, "\n"))
+	require.Equal(t, TextareaMaxHeight, u.textarea.Height(),
+		"the fixture must fill the textarea so the draft can scroll")
+	require.Equal(t, 0, u.textarea.ScrollYOffset())
+
+	start := composerCellAt(t, u, textarea.Position{Row: 0, Col: 0})
+	rect := u.composerTextareaRect()
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: start.X, Y: start.Y, Button: uv.MouseLeft}))
+
+	// Drag well past the bottom edge. Each motion scrolls one visible line
+	// and extends the selection to the new bottom row.
+	outside := image.Pt(rect.Min.X+10, rect.Max.Y+2)
+	for range 3 {
+		u.Update(tea.MouseMotionMsg(tea.Mouse{
+			X:      outside.X,
+			Y:      outside.Y,
+			Button: uv.MouseLeft,
+		}))
+	}
+	require.Equal(t, 3, u.textarea.ScrollYOffset(),
+		"dragging past the bottom edge must auto-scroll the draft")
+	require.Contains(t, u.textarea.SelectedText(), "line 00")
+	require.Contains(t, u.textarea.SelectedText(), "line 17",
+		"the selection must follow the scrolled viewport")
+
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{
+		X:      outside.X,
+		Y:      outside.Y,
+		Button: uv.MouseLeft,
+	}))
+	require.False(t, u.composerMouse.dragging)
+
+	// Dragging past the top edge scrolls back up the same way.
+	top := image.Pt(rect.Min.X+30, rect.Min.Y)
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: top.X, Y: top.Y, Button: uv.MouseLeft}))
+	for range 2 {
+		u.Update(tea.MouseMotionMsg(tea.Mouse{
+			X:      top.X,
+			Y:      rect.Min.Y - 2,
+			Button: uv.MouseLeft,
+		}))
+	}
+	require.Equal(t, 1, u.textarea.ScrollYOffset(),
+		"dragging past the top edge must auto-scroll back up")
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{
+		X:      top.X,
+		Y:      rect.Min.Y - 2,
+		Button: uv.MouseLeft,
+	}))
+}
+
+func TestComposerAttachmentHoverShowsTooltip(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.mouseHover = true
+	renderer := attachments.NewRenderer(u.com.Styles.Attachments)
+	u.attachments = attachments.New(renderer, attachments.Keymap{})
+	longName := "attachment-with-a-long-name-that-truncates-in-the-chip.txt"
+	fullPath := "/tmp/" + longName
+	require.True(t, u.attachments.Update(message.Attachment{
+		FileName: longName,
+		FilePath: fullPath,
+		MimeType: "text/plain",
+		Content:  []byte("hello"),
+	}))
+	u.updateLayoutAndSize()
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
+
+	band := u.composerAttachmentsRect()
+	require.False(t, band.Empty())
+	require.NotContains(t, ansi.Strip(u.View().Content), fullPath,
+		"the tooltip is not drawn before the chip is hovered")
+
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: band.Min.X + 1, Y: band.Min.Y}))
+	hovered, ok := u.attachments.HoveredAttachment()
+	require.True(t, ok)
+	require.Equal(t, longName, hovered.FileName)
+
+	content := ansi.Strip(u.View().Content)
+	require.Contains(t, content, longName,
+		"the hover tooltip must show the full filename")
+	require.Contains(t, content, fullPath,
+		"the hover tooltip must show the attachment path")
+
+	// Leaving the band clears the hover and hides the tooltip again.
+	u.Update(tea.MouseMotionMsg(tea.Mouse{
+		X: u.layout.main.Min.X + 1,
+		Y: u.layout.main.Min.Y + 1,
+	}))
+	_, ok = u.attachments.HoveredAttachment()
+	require.False(t, ok)
+	require.NotContains(t, ansi.Strip(u.View().Content), fullPath)
 }
 
 func TestComposerAttachmentHoverHighlightsWithoutLayoutShift(t *testing.T) {
