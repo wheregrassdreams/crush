@@ -15,6 +15,14 @@ import (
 // and tool updates that arrive while the turn is still running.
 const transcriptFlushInterval = time.Second
 
+// SessionCacheWarning announces that this workspace cannot persist a
+// session's transcript cache and is treating it as read-only. The UI shows it
+// as a warning so a second frontend owner is never silent.
+type SessionCacheWarning struct {
+	SessionID string
+	Message   string
+}
+
 // ensureCacheWritable makes sure this workspace owns the per-session write
 // lock and reports whether it may write the transcript snapshot.
 //
@@ -24,9 +32,9 @@ const transcriptFlushInterval = time.Second
 // markTranscriptDirty and flushTranscript leave it alone. The warning is
 // emitted once per session (cacheWarned is the same one-shot set the flush
 // path uses; a pinned session never flushes successfully, so it stays
-// suppressed). cacheMu is held across the non-blocking flock so two
-// goroutines cannot both think they are the first to acquire it; w.mu is
-// never held here.
+// suppressed) both to the log and as a [SessionCacheWarning] event for the
+// UI. cacheMu is held across the non-blocking flock so two goroutines cannot
+// both think they are the first to acquire it; w.mu is never held here.
 func (w *ACPWorkspace) ensureCacheWritable(sessionID string) bool {
 	if w.cache == nil || sessionID == "" {
 		return false
@@ -54,16 +62,20 @@ func (w *ACPWorkspace) ensureCacheWritable(sessionID string) bool {
 		w.cacheWarned[sessionID] = true
 		w.cacheMu.Unlock()
 
-		// Log outside the lock: a slow log sink must not stall the cache
-		// timer or the UI goroutine.
+		// Log and notify outside the lock: a slow log sink or UI must not
+		// stall the cache timer.
 		if warn {
+			var message string
 			if errors.Is(err, lock.ErrContended) {
+				message = "This session is open in another window; transcript saving is read-only here."
 				slog.Warn("ACP: session is open in another process; transcript cache is read-only",
 					"sessionId", sessionID)
 			} else {
+				message = "Could not lock this session's transcript cache; transcript saving is read-only here."
 				slog.Warn("ACP: could not lock session transcript cache; continuing read-only",
 					"sessionId", sessionID, "error", err)
 			}
+			w.emit(SessionCacheWarning{SessionID: sessionID, Message: message})
 		}
 		return false
 	}
@@ -147,14 +159,14 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		return
 	}
 
-	msgs := w.transcriptSnapshot(sessionID)
+	msgs, turnStarts := w.transcriptSnapshot(sessionID)
 	if len(msgs) == 0 {
 		// An empty transcript is not a useful snapshot. Leaving any last
 		// good copy alone is safer than deleting it mid-load.
 		w.finishTranscriptFlush(sessionID, gen)
 		return
 	}
-	if err := w.saveTranscript(sessionID, msgs); err != nil {
+	if err := w.saveTranscript(sessionID, msgs, turnStarts); err != nil {
 		if errors.Is(err, sessioncache.ErrTooLarge) {
 			// No complete turn fits the bounds, so there is nothing safe
 			// to cache. Retrying would only re-encode the same oversized
@@ -175,12 +187,13 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 }
 
 // saveTranscript writes one snapshot through the optional test hook and falls
-// back to the cache store in production.
-func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message) error {
+// back to the cache store in production, passing the turn boundaries recorded
+// by this workspace so the cache does not have to infer them from roles.
+func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message, turnStarts []int) error {
 	if w.cacheSave != nil {
 		return w.cacheSave(sessionID, msgs)
 	}
-	return w.cache.Save(sessionID, msgs)
+	return w.cache.SaveWithTurns(sessionID, msgs, turnStarts)
 }
 
 // clearTranscriptDirty drops a session's dirty marker only when no newer
@@ -279,36 +292,96 @@ func (w *ACPWorkspace) runTranscriptCache() {
 	}
 }
 
-// transcriptSnapshot copies a session's messages under w.mu. Parts are value
-// types, and Message.Clone gives the writer its own Parts slice; disk I/O
-// never runs while w.mu is held.
-func (w *ACPWorkspace) transcriptSnapshot(sessionID string) []message.Message {
+// transcriptSnapshot copies a session's messages and turn-boundary indexes
+// under w.mu. Parts are value types, and Message.Clone gives the writer its
+// own Parts slice; disk I/O never runs while w.mu is held. The indexes come
+// from the message IDs this workspace recorded when each turn was opened; an
+// empty result lets the store derive boundaries from roles for transcripts
+// constructed outside the turn paths (tests and legacy imports).
+func (w *ACPWorkspace) transcriptSnapshot(sessionID string) ([]message.Message, []int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	msgs := w.messages[sessionID]
 	if len(msgs) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]message.Message, len(msgs))
 	for i, msg := range msgs {
 		out[i] = msg.Clone()
 	}
-	return out
+	var starts []int
+	if ids := w.turnStartIDs[sessionID]; len(ids) > 0 {
+		for i := range msgs {
+			if ids[msgs[i].ID] {
+				starts = append(starts, i)
+			}
+		}
+	}
+	return out, starts
 }
 
-// cachedTranscript reads a session's local transcript. A missing or corrupt
-// cache yields nil: the caller keeps today's empty-session behavior rather
-// than failing to open the session.
-func (w *ACPWorkspace) cachedTranscript(sessionID string) []message.Message {
-	if w.cache == nil {
-		return nil
+// recordTurnStartLocked records that messageID opens a turn in sessionID.
+// The caller holds w.mu.
+func (w *ACPWorkspace) recordTurnStartLocked(sessionID, messageID string) {
+	if sessionID == "" || messageID == "" {
+		return
 	}
-	msgs, err := w.cache.Load(sessionID)
+	if w.turnStartIDs == nil {
+		w.turnStartIDs = make(map[string]map[string]bool)
+	}
+	set := w.turnStartIDs[sessionID]
+	if set == nil {
+		set = make(map[string]bool)
+		w.turnStartIDs[sessionID] = set
+	}
+	set[messageID] = true
+}
+
+// setTurnStartsLocked replaces sessionID's turn boundaries from the indexes
+// returned by the cache. The caller holds w.mu.
+func (w *ACPWorkspace) setTurnStartsLocked(sessionID string, msgs []message.Message, starts []int) {
+	delete(w.turnStartIDs, sessionID)
+	if len(msgs) == 0 || len(starts) == 0 {
+		return
+	}
+	for _, start := range starts {
+		if start >= 0 && start < len(msgs) {
+			w.recordTurnStartLocked(sessionID, msgs[start].ID)
+		}
+	}
+}
+
+// copyTurnStartsLocked copies the recorded turn start IDs from one session to
+// another (forking a transcript keeps its turns). The caller holds w.mu.
+func (w *ACPWorkspace) copyTurnStartsLocked(from, to string) {
+	delete(w.turnStartIDs, to)
+	src := w.turnStartIDs[from]
+	if len(src) == 0 {
+		return
+	}
+	if w.turnStartIDs == nil {
+		w.turnStartIDs = make(map[string]map[string]bool)
+	}
+	dst := make(map[string]bool, len(src))
+	for id := range src {
+		dst[id] = true
+	}
+	w.turnStartIDs[to] = dst
+}
+
+// cachedTranscript reads a session's local transcript and its persisted turn
+// boundaries. A missing or corrupt cache yields nil: the caller keeps today's
+// empty-session behavior rather than failing to open the session.
+func (w *ACPWorkspace) cachedTranscript(sessionID string) ([]message.Message, []int) {
+	if w.cache == nil {
+		return nil, nil
+	}
+	msgs, meta, err := w.cache.LoadWithMeta(sessionID)
 	if err != nil {
 		slog.Warn("ACP: could not read cached session transcript", "sessionId", sessionID, "error", err)
-		return nil
+		return nil, nil
 	}
-	return msgs
+	return msgs, meta.TurnStarts
 }
 
 // deleteCachedTranscript removes a deleted session's snapshot and any pending

@@ -212,6 +212,11 @@ type ACPWorkspace struct {
 	order       []string
 	messages    map[string][]message.Message
 	current     string
+	// turnStartIDs holds, per session, the IDs of messages that begin a turn
+	// (a real user prompt, not a local shell command). The cache persists
+	// these boundaries instead of guessing them from roles on every reload.
+	// Guarded by mu.
+	turnStartIDs map[string]map[string]bool
 
 	// cache keeps the rendered transcript on disk so session/resume can
 	// restore it after a restart. It is nil when no data directory is
@@ -568,6 +573,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.sessions[id] = sess
 	w.order = append(w.order, id)
 	w.messages[id] = nil
+	delete(w.turnStartIDs, id)
 	w.loaded[id] = true
 	w.replay[id] = false
 	if w.sessionCaps == nil {
@@ -815,6 +821,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.hidden[sessionID] = true
 	delete(w.sessions, sessionID)
 	delete(w.messages, sessionID)
+	delete(w.turnStartIDs, sessionID)
 	delete(w.loaded, sessionID)
 	delete(w.replay, sessionID)
 	delete(w.busy, sessionID)
@@ -1143,6 +1150,7 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 
 	w.mu.Lock()
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
+	w.recordTurnStartLocked(sessionID, user.ID)
 	w.busy[sessionID] = true
 	w.replay[sessionID] = false
 	w.loaded[sessionID] = true
@@ -2694,9 +2702,10 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		// Read before swapping the slice in: a periodic cache flush of the
 		// in-memory transcript can then never delete the only copy first.
 		w.ensureCacheWritable(sessionID)
-		cached := w.cachedTranscript(sessionID)
+		cached, cachedTurns := w.cachedTranscript(sessionID)
 		w.mu.Lock()
 		w.messages[sessionID] = cached
+		w.setTurnStartsLocked(sessionID, cached, cachedTurns)
 		delete(w.files, sessionID)
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
@@ -2730,6 +2739,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	// merge the local cache into it: a stale cached turn would show up
 	// twice next to the replay.
 	w.messages[sessionID] = nil
+	delete(w.turnStartIDs, sessionID)
 	// The replay is the source of truth for compaction too: a stale card
 	// must not survive a transcript that knows nothing about it.
 	delete(w.compactions, sessionID)
@@ -2872,6 +2882,7 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
 	}
 	w.mu.Lock()
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
+	w.recordTurnStartLocked(sessionID, user.ID)
 	w.mu.Unlock()
 	w.markTranscriptDirty(sessionID)
 	if emit {

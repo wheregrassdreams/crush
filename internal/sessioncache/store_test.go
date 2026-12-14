@@ -156,23 +156,26 @@ func TestStoreDoesNotPersistReplaySignatures(t *testing.T) {
 	t.Parallel()
 
 	store := New(t.TempDir())
-	msgs := []message.Message{{
-		ID:   "assistant-1",
-		Role: message.Assistant,
-		Parts: []message.ContentPart{message.ReasoningContent{
-			Thinking:         "visible thought",
-			Signature:        "provider-signature",
-			ThoughtSignature: "thought-signature",
-			ToolID:           "tool-id",
-			ResponsesData:    []byte(`{"secret":true}`),
-		}},
-	}}
+	msgs := []message.Message{
+		textMessage("user-1", message.User, "hello"),
+		{
+			ID:   "assistant-1",
+			Role: message.Assistant,
+			Parts: []message.ContentPart{message.ReasoningContent{
+				Thinking:         "visible thought",
+				Signature:        "provider-signature",
+				ThoughtSignature: "thought-signature",
+				ToolID:           "tool-id",
+				ResponsesData:    []byte(`{"secret":true}`),
+			}},
+		},
+	}
 	require.NoError(t, store.Save("sess", msgs))
 
 	got, err := store.Load("sess")
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	reasoning := got[0].ReasoningContent()
+	require.Len(t, got, 2)
+	reasoning := got[1].ReasoningContent()
 	require.Equal(t, "visible thought", reasoning.Thinking)
 	require.Empty(t, reasoning.Signature)
 	require.Empty(t, reasoning.ThoughtSignature)
@@ -280,17 +283,21 @@ func TestStoreSaveFailsAndRecovers(t *testing.T) {
 func TestTryLockIsPerSession(t *testing.T) {
 	t.Parallel()
 
-	store := New(t.TempDir())
+	dir := t.TempDir()
+	store := New(dir)
+	// A second Store over the same data directory models a second process:
+	// it contends on the same session lock file.
+	contender := New(dir)
 
 	release, err := store.TryLock("sess")
 	require.NoError(t, err)
 	require.NotNil(t, release)
 
-	_, err = store.TryLock("sess")
+	_, err = contender.TryLock("sess")
 	require.ErrorIs(t, err, lock.ErrContended)
 
 	// Different sessions use different lock files and do not contend.
-	otherRelease, err := store.TryLock("other")
+	otherRelease, err := contender.TryLock("other")
 	require.NoError(t, err)
 	otherRelease()
 
@@ -300,7 +307,7 @@ func TestTryLockIsPerSession(t *testing.T) {
 	release()
 	require.FileExists(t, lockPath, "lock files persist after release; they are never unlinked")
 
-	thirdRelease, err := store.TryLock("sess")
+	thirdRelease, err := contender.TryLock("sess")
 	require.NoError(t, err, "release must let a later lock attempt succeed")
 	thirdRelease()
 	require.FileExists(t, lockPath)
@@ -529,6 +536,175 @@ func TestStoreDoesNotCacheOversizedNewestTurn(t *testing.T) {
 	require.ErrorIs(t, New(t.TempDir()).Save("other", onlyTool), ErrTooLarge)
 }
 
+// TestStoreTurnMetadataRoundTrip checks that the kept turn starts are
+// persisted in the snapshot and reloaded with the metadata, and that a
+// snapshot can start with an explicitly recorded boundary that role detection
+// would place elsewhere.
+func TestStoreTurnMetadataRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	msgs := []message.Message{
+		textMessage("u-1", message.User, "first prompt"),
+		textMessage("a-1", message.Assistant, "first answer"),
+		textMessage("u-2", message.User, "second prompt"),
+		textMessage("a-2", message.Assistant, "second answer"),
+	}
+	require.NoError(t, store.SaveWithTurns("sess", msgs, []int{0, 2}))
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Equal(t, msgs, got)
+	require.Equal(t, []int{0, 2}, meta.TurnStarts)
+
+	raw, err := os.ReadFile(store.path("sess"))
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"turn_starts":[0,2]`)
+
+	onlyMeta, err := store.LoadMeta("sess")
+	require.NoError(t, err)
+	require.Equal(t, meta, onlyMeta)
+}
+
+// TestStoreExplicitTurnStartsDriveTrimming checks that an explicit boundary
+// list is authoritative: a user-role message that was not recorded as a turn
+// start (for example a continuation inside a long turn) is never used as a
+// cut point, even though role-only detection would pick it. The trim drops the
+// whole first turn and persists the kept boundary.
+func TestStoreExplicitTurnStartsDriveTrimming(t *testing.T) {
+	t.Parallel()
+
+	msgs := make([]message.Message, 0, 510)
+	msgs = append(msgs, textMessage("u-0", message.User, "first turn"))
+	for i := 1; i < 507; i++ {
+		if i == 10 {
+			// A user-role message inside the turn that was not recorded as
+			// a turn boundary. Role-only detection would cut here.
+			msgs = append(msgs, textMessage("continuation", message.User, "continuation"))
+			continue
+		}
+		msgs = append(msgs, textMessage(fmt.Sprintf("a-0-%d", i), message.Assistant, "body"))
+	}
+	// Final complete turn starts at index 507.
+	msgs = append(msgs,
+		textMessage("u-1", message.User, "second turn"),
+		textMessage("a-1", message.Assistant, "answer"),
+		textMessage("a-1b", message.Assistant, "more"),
+	)
+	require.Len(t, msgs, 510)
+
+	store := New(t.TempDir())
+	require.NoError(t, store.SaveWithTurns("sess", msgs, []int{0, 507}))
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Len(t, got, 3, "only the last complete turn fits")
+	require.Equal(t, "u-1", got[0].ID)
+	require.Equal(t, 510, meta.TotalMessages)
+	require.Equal(t, 507, meta.DroppedMessages)
+	require.Equal(t, "u-1", meta.FirstKeptMessageID)
+	require.Equal(t, []int{0}, meta.TurnStarts)
+	require.True(t, meta.Truncated)
+
+	// A transcript with only an explicit assistant boundary has no safe start
+	// and is refused rather than cached with an orphan chunk.
+	orphan := []message.Message{
+		textMessage("a-1", message.Assistant, "orphan"),
+		textMessage("u-1", message.User, "prompt"),
+	}
+	require.ErrorIs(t, New(t.TempDir()).SaveWithTurns("sess", orphan, []int{0}), ErrTooLarge)
+}
+
+// TestStoreLegacyOrphanSnapshotIsTrimmedOnLoad checks that an old snapshot
+// file with an orphan leading tool result or assistant chunk still loads, but
+// is repaired by trimming forward to the next real user prompt. The dropped
+// count, first kept ID, and turn starts in the normalized metadata all reflect
+// the trim.
+func TestStoreLegacyOrphanSnapshotIsTrimmedOnLoad(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		head string
+	}{
+		{
+			name: "tool role result",
+			head: `{"id":"orphan-tool","role":"tool","parts":[{"type":"tool_result","data":{"tool_call_id":"call-dropped","name":"bash","content":"orphan"}}]},`,
+		},
+		{
+			name: "assistant chunk",
+			head: `{"id":"orphan-assistant","role":"assistant","parts":[{"type":"text","data":{"text":"orphan chunk"}}]},`,
+		},
+		{
+			name: "assistant tool result only",
+			head: `{"id":"orphan-assistant","role":"assistant","parts":[{"type":"tool_result","data":{"tool_call_id":"call-dropped","name":"bash","content":"orphan"}}]},`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := New(t.TempDir())
+			path := store.path("sess")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			legacy := `{"version":1,"session_id":"sess","saved_at":42,"messages":[` +
+				tc.head +
+				`{"id":"u-1","role":"user","parts":[{"type":"text","data":{"text":"real prompt"}}]},` +
+				`{"id":"a-1","role":"assistant","parts":[{"type":"text","data":{"text":"real answer"}}]}]}`
+			require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+
+			got, meta, err := store.LoadWithMeta("sess")
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			require.Equal(t, "u-1", got[0].ID, "the loaded transcript starts at the real user prompt")
+			require.Empty(t, got[0].ToolResults())
+			require.Equal(t, 3, meta.TotalMessages)
+			require.Equal(t, 1, meta.DroppedMessages)
+			require.Equal(t, "u-1", meta.FirstKeptMessageID)
+			require.Equal(t, []int{0}, meta.TurnStarts)
+			require.True(t, meta.Truncated)
+
+			onlyMeta, err := store.LoadMeta("sess")
+			require.NoError(t, err)
+			require.Equal(t, meta, onlyMeta)
+
+			// Saving the normalized transcript migrates the file to explicit
+			// turn metadata while dropping the orphan for good.
+			require.NoError(t, store.SaveWithTurns("sess", got, meta.TurnStarts))
+			migrated, migratedMeta, err := store.LoadWithMeta("sess")
+			require.NoError(t, err)
+			require.Equal(t, got, migrated)
+			require.Equal(t, []int{0}, migratedMeta.TurnStarts)
+			require.Equal(t, 0, migratedMeta.DroppedMessages, "the rewritten snapshot starts at its first turn")
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Contains(t, string(raw), `"turn_starts":[0]`)
+		})
+	}
+}
+
+// TestStoreLegacyOrphanOnlySnapshotLoadsEmpty checks a legacy file with no
+// real user prompt at all: loading yields no transcript rather than exposing
+// an orphan chunk.
+func TestStoreLegacyOrphanOnlySnapshotLoadsEmpty(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	path := store.path("sess")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	legacy := `{"version":1,"session_id":"sess","saved_at":42,"messages":[` +
+		`{"id":"a-1","role":"assistant","parts":[{"type":"text","data":{"text":"orphan"}}]}]}`
+	require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.Equal(t, 1, meta.TotalMessages)
+	require.Equal(t, 1, meta.DroppedMessages)
+	require.True(t, meta.Truncated)
+	require.Empty(t, meta.TurnStarts)
+}
+
 // TestStoreMetaBackwardCompatible checks that a snapshot written before the
 // metadata fields existed still loads and reports derived, truthful metadata.
 func TestStoreMetaBackwardCompatible(t *testing.T) {
@@ -550,6 +726,7 @@ func TestStoreMetaBackwardCompatible(t *testing.T) {
 	require.Equal(t, 0, meta.DroppedMessages)
 	require.Equal(t, "m1", meta.FirstKeptMessageID)
 	require.False(t, meta.Truncated)
+	require.Equal(t, []int{0}, meta.TurnStarts, "a legacy snapshot derives its turn starts on read")
 
 	onlyMeta, err := store.LoadMeta("sess")
 	require.NoError(t, err)

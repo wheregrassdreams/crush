@@ -123,6 +123,7 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 		w.order = append(w.order, id)
 	}
 	w.messages[id] = transcript
+	w.copyTurnStartsLocked(sessionID, id)
 	w.loaded[id] = true
 	w.replay[id] = false
 	w.mu.Unlock()

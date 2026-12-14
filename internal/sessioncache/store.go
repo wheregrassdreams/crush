@@ -18,18 +18,25 @@
 //
 // The cache is bounded: it keeps the newest 500 messages or at most 8 MiB
 // per session, whichever limit is reached first. It only ever cuts at a turn
-// boundary, so the kept transcript starts with a real user message and never
-// with a tool result orphaned from its call. Oldest turns are dropped first.
+// boundary, so the kept transcript starts at a recorded turn start (a real
+// user prompt for transcripts this frontend writes) and never with a tool
+// result or assistant/tool chunk orphaned from its turn. Oldest turns are
+// dropped first.
 // A newest turn that alone exceeds 8 MiB is not cached at all: a snapshot that
 // starts mid-turn is worse than no snapshot. After a write, only the newest
 // 100 snapshots are kept, so sessions that are no longer opened eventually age
 // out. Deleting a session removes its snapshot immediately.
 //
 // Each snapshot records what it kept: the total message count, how many were
-// dropped from the front, the ID of the first kept message, and whether the
-// transcript was truncated. These fields are additive: snapshots written by
-// older binaries still load, and older binaries ignore the fields they do not
-// know.
+// dropped from the front, the ID of the first kept message, whether the
+// transcript was truncated, and the indexes of the kept turn starts. Turn
+// starts are persisted rather than re-derived from message roles on every
+// read, so a transcript that grows or is trimmed keeps the boundaries its
+// writer recorded. These fields are additive: snapshots written by older
+// binaries still load, and older binaries ignore the fields they do not know.
+// A legacy snapshot with no turn metadata has its boundaries derived from the
+// message roles once and is trimmed forward to the first real user prompt if
+// it begins with an orphan chunk.
 //
 // A snapshot has at most one writer across processes. [Store.TryLock] takes
 // an exclusive advisory lock on a stable per-session lock file next to the
@@ -181,7 +188,16 @@ func (s *Store) LoadWithMeta(sessionID string) ([]message.Message, Meta, error) 
 	if err != nil || snap == nil {
 		return nil, Meta{}, err
 	}
-	return decodeMessages(snap.Messages), metaOf(snap), nil
+	msgs := decodeMessages(snap.Messages)
+	meta, cut := normalizeLoadedMetadata(snap)
+	if cut > 0 {
+		if cut >= len(msgs) {
+			msgs = nil
+		} else {
+			msgs = msgs[cut:]
+		}
+	}
+	return msgs, meta, nil
 }
 
 // LoadMeta returns only the snapshot metadata. It is the cheap path for
@@ -198,7 +214,8 @@ func (s *Store) LoadMeta(sessionID string) (Meta, error) {
 	if err != nil || snap == nil {
 		return Meta{}, err
 	}
-	return metaOf(snap), nil
+	meta, _ := normalizeLoadedMetadata(snap)
+	return meta, nil
 }
 
 // Meta describes what a snapshot contains. It is stored alongside the messages
@@ -216,6 +233,11 @@ type Meta struct {
 	FirstKeptMessageID string `json:"first_kept_message_id,omitempty"`
 	// Truncated reports whether any messages were dropped.
 	Truncated bool `json:"truncated"`
+	// TurnStarts lists the indexes into the kept messages that begin a
+	// complete turn, in ascending order. A non-empty snapshot always starts
+	// with 0. Older snapshots omit the field; [LoadWithMeta] normalizes them
+	// by deriving boundaries from the messages.
+	TurnStarts []int `json:"turn_starts,omitempty"`
 }
 
 // readSnapshotLocked opens, bounds-checks, and decodes one snapshot. A missing
@@ -256,19 +278,61 @@ func (s *Store) readSnapshotLocked(sessionID string) (*snapshot, error) {
 	return &snap, nil
 }
 
-// metaOf normalizes metadata read from disk. Snapshots written before the
-// metadata fields existed have no total or first-kept ID; deriving them from
-// the kept messages is truthful for those files.
-func metaOf(snap *snapshot) Meta {
+// normalizeLoadedMetadata normalizes metadata read from disk and reports how
+// many leading messages of the stored snapshot must be trimmed. Snapshots
+// written before the metadata fields existed have no total, first-kept ID, or
+// turn starts; deriving them from the kept messages is truthful for those
+// files. A snapshot that still begins with an orphan chunk (a legacy file or
+// one edited outside this package) is trimmed forward to the first real user
+// prompt so a cache read never hands a caller an orphan turn fragment.
+func normalizeLoadedMetadata(snap *snapshot) (Meta, int) {
 	meta := snap.Meta
+	totalKept := len(snap.Messages)
 	if meta.TotalMessages == 0 {
-		meta.TotalMessages = len(snap.Messages)
+		meta.TotalMessages = totalKept
 	}
-	if meta.FirstKeptMessageID == "" && len(snap.Messages) > 0 {
+
+	boundaries := normalizeStarts(totalKept, meta.TurnStarts, func(i int) bool {
+		return wireIsSafeBoundary(snap.Messages[i])
+	})
+	if len(boundaries) == 0 {
+		// Legacy snapshot without usable metadata, or metadata referring to
+		// messages that are not turn starts: fall back to role detection.
+		boundaries = wireTurnStarts(snap.Messages)
+	}
+
+	cut := 0
+	if len(boundaries) > 0 {
+		cut = boundaries[0]
+	} else {
+		// No real user prompt exists at all, so nothing can start a turn.
+		cut = totalKept
+	}
+
+	starts := make([]int, 0, len(boundaries))
+	for _, b := range boundaries {
+		if b >= cut {
+			starts = append(starts, b-cut)
+		}
+	}
+	if len(starts) > 0 {
+		meta.TurnStarts = starts
+	} else {
+		meta.TurnStarts = nil
+	}
+
+	if cut > 0 {
+		meta.DroppedMessages += cut
+		meta.Truncated = true
+		meta.FirstKeptMessageID = ""
+		if cut < totalKept {
+			meta.FirstKeptMessageID = snap.Messages[cut].ID
+		}
+	} else if meta.FirstKeptMessageID == "" && totalKept > 0 {
 		meta.FirstKeptMessageID = snap.Messages[0].ID
 	}
 	meta.Truncated = meta.Truncated || meta.DroppedMessages > 0
-	return meta
+	return meta, cut
 }
 
 // Save writes a complete snapshot for a session, trimming the transcript at
@@ -285,6 +349,20 @@ func metaOf(snap *snapshot) Meta {
 // caller that shares the data directory with another process must hold the
 // session's [Store.TryLock] first.
 func (s *Store) Save(sessionID string, msgs []message.Message) error {
+	return s.SaveWithTurns(sessionID, msgs, nil)
+}
+
+// SaveWithTurns is Save with explicit turn boundaries. turnStarts lists the
+// indexes into msgs that begin turns, in ascending order. A nil or empty list
+// asks Save to derive the boundaries from the messages; a non-empty list is
+// authoritative, though entries that are out of range or point at an
+// assistant/tool chunk are ignored. If no safe turn start remains, Save
+// returns [ErrTooLarge] and writes nothing rather than guessing a mid-turn
+// cut.
+//
+// The kept turn starts are persisted in the snapshot metadata so later reads
+// and trims reuse them instead of re-deriving them from message roles.
+func (s *Store) SaveWithTurns(sessionID string, msgs []message.Message, turnStarts []int) error {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
@@ -292,7 +370,7 @@ func (s *Store) Save(sessionID string, msgs []message.Message) error {
 		return nil
 	}
 
-	data, err := encodeSnapshot(sessionID, msgs)
+	data, err := encodeSnapshot(sessionID, msgs, turnStarts)
 	if err != nil {
 		return err
 	}
@@ -376,29 +454,48 @@ func (s *Store) pruneSessionsLocked() {
 // turn fits, which means the newest turn alone is over the byte or message
 // cap.
 //
-// The kept transcript always starts at a turn start: the first message of the
-// original transcript (when it is not an orphaned tool result) or a user
-// message. Assistant and tool messages are never used as a cut point, so a
-// tool call and its result stay together.
-func encodeSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
+// The kept transcript always starts at a safe turn boundary. Assistant and
+// tool messages are never used as a cut point, so a tool call and its result
+// stay together, and a leading orphan fragment is trimmed forward to the next
+// turn start. Explicit turn starts are used when given; otherwise they are
+// derived from the message roles.
+func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []int) ([]byte, error) {
 	total := len(msgs)
 	if total == 0 {
 		return nil, nil
 	}
 	savedAt := time.Now().Unix()
 
-	// No start before this can fit the message bound. Walk forward to the
-	// first safe boundary: turning at anything else could cut mid-turn.
-	first := total - maxMessages
-	if first < 0 {
-		first = 0
+	var boundaries []int
+	if len(explicitStarts) > 0 {
+		boundaries = normalizeStarts(total, explicitStarts, func(i int) bool {
+			return isSafeBoundaryMessage(msgs[i])
+		})
+		if len(boundaries) == 0 {
+			return nil, ErrTooLarge
+		}
+	} else {
+		boundaries = messageTurnStarts(msgs)
+		if len(boundaries) == 0 {
+			return nil, ErrTooLarge
+		}
 	}
-	for first < total && !turnStart(msgs, first) {
-		first++
+
+	// No start before this can fit the message bound. Move forward to the
+	// first boundary at or after it: turning at anything else could cut
+	// mid-turn.
+	cutoff := total - maxMessages
+	if cutoff < 0 {
+		cutoff = 0
 	}
-	if first >= total {
+	firstBoundary := 0
+	for firstBoundary < len(boundaries) && boundaries[firstBoundary] < cutoff {
+		firstBoundary++
+	}
+	if firstBoundary >= len(boundaries) {
 		return nil, ErrTooLarge
 	}
+	first := boundaries[firstBoundary]
 
 	// Only the keepable tail is encoded; a very long live transcript does
 	// not cost a marshal of history that can never be kept.
@@ -423,10 +520,12 @@ func encodeSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
 		suffix[i] = suffix[i+1] + sizes[i] + 1
 	}
 
-	for off := 0; off < kept; off++ {
-		start := first + off
-		if !turnStart(msgs, start) {
-			continue
+	for bi := firstBoundary; bi < len(boundaries); bi++ {
+		start := boundaries[bi]
+		off := start - first
+		starts := make([]int, 0, len(boundaries)-bi)
+		for j := bi; j < len(boundaries); j++ {
+			starts = append(starts, boundaries[j]-start)
 		}
 		meta := Meta{
 			SessionID:          sessionID,
@@ -435,6 +534,7 @@ func encodeSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
 			DroppedMessages:    start,
 			FirstKeptMessageID: msgs[start].ID,
 			Truncated:          start > 0,
+			TurnStarts:         starts,
 		}
 		empty, err := marshalSnapshot(nil, meta)
 		if err != nil {
@@ -448,20 +548,10 @@ func encodeSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
 	return nil, ErrTooLarge
 }
 
-// turnStart reports whether msgs[i] is a safe place to begin the kept
-// transcript. A turn begins at a real user prompt. The start of the original
-// transcript also qualifies, because nothing before it was dropped, as long
-// as it does not look like a fragment cut from a dropped turn: a bare tool
-// result (tool role) or an assistant message holding only tool results.
-//
-// Local `!` shell commands use the user role but are not prompts. They can be
-// recorded while a turn is running, so treating one as a turn boundary could
-// split an assistant/tool exchange; they stay inside the surrounding turn.
-func turnStart(msgs []message.Message, i int) bool {
-	if i == 0 {
-		return safeTranscriptStart(msgs[0])
-	}
-	msg := msgs[i]
+// isTurnStartMessage reports whether msg is a real user prompt, the only
+// boundary derived from message roles when no turn metadata is available.
+// Local `!` shell commands use the user role but are recorded mid-turn.
+func isTurnStartMessage(msg message.Message) bool {
 	if msg.Role != message.User {
 		return false
 	}
@@ -476,17 +566,82 @@ func turnStart(msgs []message.Message, i int) bool {
 	return false
 }
 
-// safeTranscriptStart reports whether the first message of a transcript can
-// stand on its own. A tool result with no visible tool call before it would
-// render as an orphan, which is what a cut mid-turn looks like.
-func safeTranscriptStart(msg message.Message) bool {
-	if msg.Role == message.Tool {
+// isSafeBoundaryMessage reports whether msg may begin a kept transcript when
+// a writer explicitly recorded it as a turn start. The metadata is
+// authoritative, but an assistant/tool chunk can never open a transcript
+// because it would be orphaned from its turn.
+func isSafeBoundaryMessage(msg message.Message) bool {
+	return msg.Role != message.Assistant && msg.Role != message.Tool
+}
+
+// messageTurnStarts lists the indexes in msgs that begin turns.
+func messageTurnStarts(msgs []message.Message) []int {
+	var starts []int
+	for i := range msgs {
+		if isTurnStartMessage(msgs[i]) {
+			starts = append(starts, i)
+		}
+	}
+	return starts
+}
+
+// wireIsSafeBoundary is isSafeBoundaryMessage over the wire representation.
+func wireIsSafeBoundary(msg wireMessage) bool {
+	return msg.Role != message.Assistant && msg.Role != message.Tool
+}
+
+// wireIsTurnStart is isTurnStartMessage over the wire representation, used to
+// normalize metadata without decoding every part.
+func wireIsTurnStart(msg wireMessage) bool {
+	if msg.Role != message.User {
 		return false
 	}
-	if msg.Role == message.Assistant && len(msg.ToolResults()) > 0 && len(msg.ToolCalls()) == 0 {
-		return false
+	if len(msg.Parts) == 0 {
+		return true
 	}
-	return true
+	for _, part := range msg.Parts {
+		if part.Type != partShellCommand {
+			return true
+		}
+	}
+	return false
+}
+
+// wireTurnStarts lists the indexes in wire that begin turns.
+func wireTurnStarts(wire []wireMessage) []int {
+	var starts []int
+	for i := range wire {
+		if wireIsTurnStart(wire[i]) {
+			starts = append(starts, i)
+		}
+	}
+	return starts
+}
+
+// normalizeStarts returns the valid, ascending, deduplicated subset of starts
+// whose message passes isStart. Out-of-range or unsafe entries are dropped.
+func normalizeStarts(total int, starts []int, isStart func(int) bool) []int {
+	if len(starts) == 0 {
+		return nil
+	}
+	valid := make([]int, 0, len(starts))
+	for _, start := range starts {
+		if start < 0 || start >= total || !isStart(start) {
+			continue
+		}
+		valid = append(valid, start)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.Ints(valid)
+	out := valid[:1]
+	for _, start := range valid[1:] {
+		if start != out[len(out)-1] {
+			out = append(out, start)
+		}
+	}
+	return out
 }
 
 // marshalSnapshot encodes one snapshot. An empty message slice is written as

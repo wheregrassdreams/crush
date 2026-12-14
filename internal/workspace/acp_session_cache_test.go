@@ -196,6 +196,22 @@ func cacheTestMessage(id, text string) message.Message {
 	}
 }
 
+// drainCacheWarnings consumes queued workspace events and returns the
+// SessionCacheWarning values in them.
+func drainCacheWarnings(w *ACPWorkspace) []SessionCacheWarning {
+	var out []SessionCacheWarning
+	for {
+		select {
+		case raw := <-w.events:
+			if warning, ok := raw.(SessionCacheWarning); ok {
+				out = append(out, warning)
+			}
+		default:
+			return out
+		}
+	}
+}
+
 // TestACPWorkspaceSessionCacheIsSingleWriter models two frontends on the same
 // project and data directory. The first owns the session and writes turns; the
 // second opens the same session read-only, shows the owner's snapshot, and
@@ -213,6 +229,7 @@ func TestACPWorkspaceSessionCacheIsSingleWriter(t *testing.T) {
 	msgs, err := owner.ListMessages(ctx, "sess")
 	require.NoError(t, err)
 	require.Len(t, msgs, 1, "the owner loads the existing snapshot")
+	require.Empty(t, drainCacheWarnings(owner), "the normal write owner must not warn")
 
 	owner.mu.Lock()
 	owner.messages["sess"] = append(owner.messages["sess"], cacheTestMessage("assistant-1", "owner answer"))
@@ -235,6 +252,14 @@ func TestACPWorkspaceSessionCacheIsSingleWriter(t *testing.T) {
 	require.True(t, second.cacheReadOnly["sess"], "the second workspace must be pinned read-only")
 	second.cacheMu.Unlock()
 
+	// The contender gets a clear user-facing warning naming the session and
+	// the read-only fallback.
+	warnings := drainCacheWarnings(second)
+	require.Len(t, warnings, 1, "the contended workspace warns once")
+	require.Equal(t, "sess", warnings[0].SessionID)
+	require.Contains(t, warnings[0].Message, "read-only")
+	require.Contains(t, warnings[0].Message, "another window")
+
 	// Its flush must not overwrite the owner's snapshot.
 	second.mu.Lock()
 	second.messages["sess"] = append(second.messages["sess"], cacheTestMessage("intruder-1", "must not persist"))
@@ -245,6 +270,7 @@ func TestACPWorkspaceSessionCacheIsSingleWriter(t *testing.T) {
 	second.cacheMu.Lock()
 	require.NotContains(t, second.cacheDirty, "sess", "a read-only session never stays dirty")
 	second.cacheMu.Unlock()
+	require.Empty(t, drainCacheWarnings(second), "a pinned read-only session does not warn again")
 
 	saved, err = cache.Load("sess")
 	require.NoError(t, err)
@@ -418,4 +444,98 @@ func TestACPWorkspaceUncacheableTranscriptStopsRetrying(t *testing.T) {
 	w.cacheMu.Lock()
 	require.False(t, w.cacheWarned["sess"], "a successful save re-arms the warning")
 	w.cacheMu.Unlock()
+}
+
+// TestACPWorkspacePersistsRecordedTurnBoundaries checks the workspace path for
+// cache turn metadata: the IDs recorded when a turn opens become persisted
+// turn-start indexes, and a later trim keeps them relative to the kept
+// messages. A transcript with a mid-turn local shell command demonstrates why
+// roles alone are not the source of truth.
+func TestACPWorkspacePersistsRecordedTurnBoundaries(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	cache := sessioncache.New(dataDir)
+	w := newHistoryTestWorkspaceWithCache(t, Capabilities{ResumeSession: true}, &fakeSessionIO{}, cache)
+	w.appendReplayUser("sess", "first prompt", false)
+	w.appendLocalShell("sess", "pwd", "/tmp", 0)
+	w.appendReplayUser("sess", "second prompt", false)
+	require.Empty(t, drainCacheWarnings(w), "a single writer never emits a cache warning")
+
+	w.flushDirtyTranscripts()
+
+	got, meta, err := cache.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Len(t, got, 5, "two user/assistant turns plus the shell command")
+	require.Equal(t, []int{0, 3}, meta.TurnStarts, "the shell command stays inside the first turn")
+	require.Equal(t, "first prompt", got[0].Content().Text)
+	require.Equal(t, "second prompt", got[3].Content().Text)
+
+	entries, err := os.ReadDir(filepath.Join(dataDir, "session_history"))
+	require.NoError(t, err)
+	var snapshot string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			snapshot = filepath.Join(dataDir, "session_history", entry.Name())
+		}
+	}
+	require.NotEmpty(t, snapshot)
+	raw, err := os.ReadFile(snapshot)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"turn_starts":[0,3]`)
+}
+
+// TestACPWorkspaceLegacyCacheMigrationKeepsTurns checks that a cached
+// transcript written without turn metadata (and with an orphan leading tool
+// result) is repaired on load and re-saved with explicit boundaries.
+func TestACPWorkspaceLegacyCacheMigrationKeepsTurns(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cache := sessioncache.New(dataDir)
+	// Create the snapshot under its hashed name, then replace it with the
+	// raw shape an older binary wrote: an orphan tool result leading a
+	// complete turn, with no turn metadata.
+	require.NoError(t, cache.Save("sess", []message.Message{
+		cacheTestMessage("u-1", "real prompt"),
+		{
+			ID:        "a-1",
+			Role:      message.Assistant,
+			SessionID: "sess",
+			Parts:     []message.ContentPart{message.TextContent{Text: "answer"}},
+		},
+	}))
+	entries, err := os.ReadDir(filepath.Join(dataDir, "session_history"))
+	require.NoError(t, err)
+	var snapshot string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			snapshot = filepath.Join(dataDir, "session_history", entry.Name())
+		}
+	}
+	require.NotEmpty(t, snapshot)
+	legacy := `{"version":1,"session_id":"sess","saved_at":42,"messages":[` +
+		`{"id":"orphan-tool","role":"tool","parts":[{"type":"tool_result","data":{"tool_call_id":"call-dropped","name":"bash","content":"orphan"}}]},` +
+		`{"id":"u-1","role":"user","parts":[{"type":"text","data":{"text":"real prompt"}}]},` +
+		`{"id":"a-1","role":"assistant","parts":[{"type":"text","data":{"text":"answer"}}]}]}`
+	require.NoError(t, os.WriteFile(snapshot, []byte(legacy), 0o600))
+
+	w := newHistoryTestWorkspaceWithCache(t, Capabilities{ResumeSession: true}, &fakeSessionIO{}, cache)
+	msgs, err := w.ListMessages(ctx, "sess")
+	require.NoError(t, err, "a resume-only session still loads a legacy cache")
+	require.Len(t, msgs, 2, "the legacy orphan is trimmed on load")
+	require.Equal(t, "u-1", msgs[0].ID)
+	require.Equal(t, "answer", msgs[1].Content().Text)
+
+	// The next turn records its boundary and the flush migrates the file.
+	w.appendReplayUser("sess", "next prompt", false)
+	w.flushDirtyTranscripts()
+	reloaded, meta, err := cache.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Len(t, reloaded, 4)
+	require.Equal(t, []int{0, 2}, meta.TurnStarts)
+	raw, err := os.ReadFile(snapshot)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"turn_starts":[0,2]`)
 }
