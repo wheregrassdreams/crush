@@ -144,7 +144,7 @@ func (p *PermissionMode) HandleMsg(msg tea.Msg) Action {
 		p.scrollbar.HandleRelease()
 	case common.CoalescedWheelMsg:
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(p.listArea) && msg.DeltaY != 0 {
-			p.list.ScrollBy(int(msg.DeltaY))
+			p.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.MouseClickMsg:
 		if p.scrollbar.HandleClick(p.list.List, p.listArea, msg) {

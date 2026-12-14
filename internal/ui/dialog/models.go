@@ -171,7 +171,7 @@ func (m *Models) HandleMsg(msg tea.Msg) Action {
 		}
 	case common.CoalescedWheelMsg:
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(m.listArea) {
-			m.list.ScrollBy(int(msg.DeltaY))
+			m.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.MouseMotionMsg:
 		if !m.listArea.Empty() {

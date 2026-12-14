@@ -190,7 +190,7 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		// so this is the message that arrives at runtime. The palette is
 		// modal, so the wheel acts on it wherever the pointer is.
 		if msg.DeltaY != 0 {
-			c.list.ScrollBy(int(msg.DeltaY))
+			c.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.MouseClickMsg:
 		if c.scrollbar.HandleClick(c.list.List, c.listArea, msg) {

@@ -585,7 +585,7 @@ func (c *choiceList) HandleWheel(deltaX, deltaY float64) {
 	if deltaY == 0 {
 		return
 	}
-	c.scrollOffset += int(deltaY)
+	c.scrollOffset += common.WheelLines(deltaY)
 	c.wheelActive = true
 	c.clampToBounds(c.lastLines, c.lastViewport)
 }

@@ -24,6 +24,8 @@ type CoalescedWheelMsg struct {
 // before routing CoalescedWheelMsg.
 type WheelScrollable interface {
 	// HandleWheel processes a coalesced wheel event. DeltaY scrolls
-	// vertically, DeltaX scrolls horizontally.
+	// vertically, DeltaX scrolls horizontally. The deltas are raw
+	// wheel units; line-based scrolling should convert them with
+	// [WheelLines] so every surface shares one step size.
 	HandleWheel(deltaX, deltaY float64)
 }

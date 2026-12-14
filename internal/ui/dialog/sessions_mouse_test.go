@@ -61,19 +61,19 @@ func TestSessionMouseWheelScrollsListUnderPointer(t *testing.T) {
 		Mouse:  tea.Mouse{X: 10, Y: 10},
 		DeltaY: 3,
 	})
-	require.Equal(t, 3, dialog.list.Offset())
+	require.Equal(t, 6, dialog.list.Offset(), "three wheel units must scroll six rows")
 	require.Equal(t, "s00", dialog.selectedSessionItem().ID())
 
 	// Rendering must preserve the offset chosen by the wheel event.
 	dialog.Draw(scr, image.Rect(0, 0, 80, 30))
-	require.Equal(t, 3, dialog.list.Offset())
+	require.Equal(t, 6, dialog.list.Offset())
 
 	// Wheel movement outside the rendered list has no effect.
 	dialog.HandleMsg(common.CoalescedWheelMsg{
 		Mouse:  tea.Mouse{X: 0, Y: 0},
 		DeltaY: 3,
 	})
-	require.Equal(t, 3, dialog.list.Offset())
+	require.Equal(t, 6, dialog.list.Offset())
 }
 
 func TestSessionMouseClickHighlightsEntry(t *testing.T) {
@@ -165,7 +165,7 @@ func TestSessionMouseClickSelectsFirstVisibleEntryAfterScroll(t *testing.T) {
 		Mouse:  tea.Mouse{X: listArea.Min.X, Y: listArea.Min.Y},
 		DeltaY: 3,
 	})
-	require.Equal(t, 3, dialog.list.Offset())
+	require.Equal(t, 6, dialog.list.Offset())
 
 	action := dialog.HandleMsg(tea.MouseClickMsg(tea.Mouse{
 		X:      listArea.Min.X,
@@ -174,7 +174,7 @@ func TestSessionMouseClickSelectsFirstVisibleEntryAfterScroll(t *testing.T) {
 	}))
 
 	require.Nil(t, action)
-	require.Equal(t, "s03", dialog.selectedSessionItem().ID())
+	require.Equal(t, "s06", dialog.selectedSessionItem().ID())
 }
 
 func TestSessionMouseClickIgnoresUnsupportedClicks(t *testing.T) {

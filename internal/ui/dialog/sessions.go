@@ -242,7 +242,7 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 		}
 	case common.CoalescedWheelMsg:
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(s.sessionListArea()) {
-			s.list.ScrollBy(int(msg.DeltaY))
+			s.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.MouseMotionMsg:
 		if s.sessionsMode == sessionsModeNormal && !s.sessionListArea().Empty() {

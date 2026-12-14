@@ -1498,20 +1498,23 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// The @ popup scrolls its own rows without moving the selection.
 		if m.completionsOpen && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(m.completionsArea) {
-			m.completions.ScrollBy(int(msg.DeltaY))
+			m.completions.ScrollBy(common.WheelLines(msg.DeltaY))
 			m.invalidateFrames()
 			return m, tea.Batch(cmds...)
 		}
 
-		// Otherwise handle mouse wheel for chat. Use the coalesced delta
-		// directly as the line count. Terminals like Ghostty send DeltaY=3
-		// per physical wheel tick (matching their native scrollback), while
-		// others send DeltaY=1.
+		// Otherwise handle mouse wheel for chat. The coalesced delta counts
+		// raw terminal wheel units, and common.WheelLines turns each unit
+		// into common.WheelScrollLines content lines. Terminals like Ghostty
+		// report DeltaY=3 per physical tick (matching their native
+		// scrollback), so one tick there scrolls 6 lines while a terminal
+		// reporting 1 scrolls 2. There is no reliable way to identify the
+		// terminal, so the delta is never normalized.
 		switch m.state {
 		case uiChat:
 			// When sidebar is focused, route wheel events to sidebar scrolling.
 			if m.focus == uiFocusSidebar {
-				lines := int(msg.DeltaY)
+				lines := common.WheelLines(msg.DeltaY)
 				if lines != 0 {
 					m.setSidebarScrollOffset(m.sidebarOffset + lines)
 				}
@@ -1520,7 +1523,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.DeltaX != 0 {
 				m.chat.ScrollSelectedShellHorizontal(int(msg.DeltaX))
 			}
-			lines := int(msg.DeltaY)
+			lines := common.WheelLines(msg.DeltaY)
 			if lines == 0 {
 				break
 			}
@@ -3734,7 +3737,7 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 				return nil
 			},
 			Wheel: func(e mouse.Event) tea.Cmd {
-				m.completions.ScrollBy(int(e.DeltaY))
+				m.completions.ScrollBy(common.WheelLines(e.DeltaY))
 				m.invalidateFrames()
 				return nil
 			},

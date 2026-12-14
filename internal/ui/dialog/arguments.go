@@ -228,7 +228,7 @@ func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 		// The wheel scrolls the viewport without moving focus: a wheel
 		// tick must not change which field Enter submits or advances.
 		if msg.DeltaY != 0 {
-			a.viewport.SetYOffset(a.viewport.YOffset() + int(msg.DeltaY))
+			a.viewport.SetYOffset(a.viewport.YOffset() + common.WheelLines(msg.DeltaY))
 		}
 	case tea.PasteMsg:
 		var cmd tea.Cmd

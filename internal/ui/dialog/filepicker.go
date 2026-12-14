@@ -265,7 +265,7 @@ func (f *FilePicker) HandleMsg(msg tea.Msg) Action {
 		// Enter accepts must not change because the pointer scrolled past
 		// it. The dialog is modal, so this works wherever the pointer is.
 		if msg.DeltaY != 0 {
-			f.list.ScrollBy(int(msg.DeltaY))
+			f.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 		return nil
 	case filePickerDirMsg:

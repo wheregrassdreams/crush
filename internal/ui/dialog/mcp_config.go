@@ -520,7 +520,7 @@ func (m *MCPConfig) handleWheel(msg common.CoalescedWheelMsg) Action {
 	if m.mode != mcpConfigList || msg.DeltaY == 0 {
 		return nil
 	}
-	m.scrollBy(int(msg.DeltaY))
+	m.scrollBy(common.WheelLines(msg.DeltaY))
 	return nil
 }
 

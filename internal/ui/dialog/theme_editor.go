@@ -172,7 +172,7 @@ func (ed *ThemeEditor) handleWheel(msg common.CoalescedWheelMsg) Action {
 	}
 	height := ed.listArea.Dy()
 	ed.wheelActive = true
-	ed.scroll = max(0, min(ed.scroll+int(msg.DeltaY), len(ed.slots)-height))
+	ed.scroll = max(0, min(ed.scroll+common.WheelLines(msg.DeltaY), len(ed.slots)-height))
 	ed.hoverSlot = ed.slotAt(msg.Mouse.X, msg.Mouse.Y)
 	return nil
 }

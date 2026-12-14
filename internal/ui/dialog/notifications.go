@@ -137,7 +137,7 @@ func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 		// The wheel scrolls rows without moving the selection: a wheel
 		// tick must not change what Enter applies.
 		if msg.DeltaY != 0 && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(n.listArea) {
-			n.list.ScrollBy(int(msg.DeltaY))
+			n.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.KeyPressMsg:
 		switch {

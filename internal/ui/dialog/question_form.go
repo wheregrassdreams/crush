@@ -250,10 +250,8 @@ func (f *QuestionForm) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 // to the active question if it supports wheel scrolling.
 func (f *QuestionForm) HandleWheel(deltaX, deltaY float64) {
 	if f.isConfirmTab() {
-		if deltaY < 0 && f.confirmComp.scrollOffset > 0 {
-			f.confirmComp.scrollOffset--
-		} else if deltaY > 0 {
-			f.confirmComp.scrollOffset++
+		if lines := common.WheelLines(deltaY); lines != 0 {
+			f.confirmComp.scrollOffset = max(0, f.confirmComp.scrollOffset+lines)
 		}
 		return
 	}

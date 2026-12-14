@@ -207,13 +207,13 @@ func TestMCPConfigMouseWheelScrollsWithoutMovingSelection(t *testing.T) {
 
 	p := mcpRowPoint(t, m, 1)
 	require.Nil(t, wheelMCPConfig(m, p, 3))
-	require.Equal(t, 3, m.offset, "the wheel scrolls the visible window")
+	require.Equal(t, 6, m.offset, "three wheel units must scroll six rows")
 	require.Equal(t, 0, m.cursor, "the wheel must not move the selection")
 
 	// Rendering preserves the scrolled window and re-anchors the rows.
 	drawMCPConfig(m)
-	require.Equal(t, 3, m.offset)
-	require.Equal(t, 3, m.rowsFirst)
+	require.Equal(t, 6, m.offset)
+	require.Equal(t, 6, m.rowsFirst)
 	require.Equal(t, 0, m.cursor)
 
 	// Scrolling past either end clamps without wrapping the selection.

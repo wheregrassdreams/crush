@@ -180,13 +180,13 @@ func TestFilePickerMouseWheelScrollsWithoutMovingSelection(t *testing.T) {
 		Mouse:  tea.Mouse{X: f.listArea.Min.X + 1, Y: f.listArea.Min.Y + 1},
 		DeltaY: 2,
 	})
-	require.Equal(t, 2, f.list.Offset(), "the wheel scrolls the rows")
+	require.Equal(t, 4, f.list.Offset(), "two wheel units must scroll four rows")
 	require.Equal(t, 0, f.list.Selected(), "the wheel must not move the selection")
 	require.Equal(t, filepath.Join(dir, "00.png"), f.highlightedPath())
 
 	// Rendering must preserve the offset the wheel chose.
 	drawFilePicker(f)
-	require.Equal(t, 2, f.list.Offset())
+	require.Equal(t, 4, f.list.Offset())
 }
 
 func TestFilePickerMouseScrollbarClickDoesNotSelect(t *testing.T) {

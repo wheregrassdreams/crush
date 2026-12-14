@@ -298,7 +298,7 @@ func (d *FreeText) HandleMouseClick(x, y int) (bool, bool) { return false, false
 // HandleWheel scrolls the textarea viewport.
 func (d *FreeText) HandleWheel(deltaX, deltaY float64) {
 	if deltaY != 0 {
-		d.scrollOffset += int(deltaY)
+		d.scrollOffset += common.WheelLines(deltaY)
 		d.wheelActive = true
 	}
 }

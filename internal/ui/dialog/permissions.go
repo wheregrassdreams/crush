@@ -497,16 +497,21 @@ func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 			}
 		}
 	case common.CoalescedWheelMsg:
+		// Vertical scrolling is line-based, so it scales the coalesced
+		// delta like the lists elsewhere. Horizontal diff scrolling is a
+		// step, not a line count, so it keeps one step per event.
 		if p.hasDiffView() {
 			if msg.DeltaX < 0 {
 				p.scrollLeft()
 			} else if msg.DeltaX > 0 {
 				p.scrollRight()
 			} else {
-				p.viewport, _ = p.viewport.Update(tea.MouseWheelMsg(msg.Mouse))
+				p.viewport.SetYOffset(p.viewport.YOffset() + common.WheelLines(msg.DeltaY))
 			}
-		} else {
+		} else if msg.DeltaX != 0 {
 			p.viewport, _ = p.viewport.Update(tea.MouseWheelMsg(msg.Mouse))
+		} else {
+			p.viewport.SetYOffset(p.viewport.YOffset() + common.WheelLines(msg.DeltaY))
 		}
 	default:
 		// Pass unhandled keys to viewport for non-diff content scrolling.

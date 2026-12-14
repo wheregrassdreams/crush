@@ -41,17 +41,17 @@ func TestNotificationsWheelScrollsWithoutMovingSelection(t *testing.T) {
 
 	selected := n.list.Selected()
 	wheelDialog(n, n.listArea.Min.X+1, n.listArea.Min.Y, 1)
-	require.Equal(t, 1, n.list.Offset(), "the wheel must scroll the viewport")
+	require.Equal(t, 2, n.list.Offset(), "one wheel unit must scroll two rows")
 	require.Equal(t, selected, n.list.Selected(), "the wheel must not move the selection")
 
 	// Redrawing must preserve the offset the wheel chose.
 	drawDialogArea(n, 100, 10)
-	require.Equal(t, 1, n.list.Offset())
+	require.Equal(t, 2, n.list.Offset())
 	require.Equal(t, selected, n.list.Selected())
 
 	// The wheel outside the rendered list is ignored.
 	wheelDialog(n, 0, 0, 1)
-	require.Equal(t, 1, n.list.Offset())
+	require.Equal(t, 2, n.list.Offset())
 }
 
 func TestAuthWheelScrollsWithoutMovingSelection(t *testing.T) {
@@ -72,12 +72,12 @@ func TestAuthWheelScrollsWithoutMovingSelection(t *testing.T) {
 
 	selected := a.list.Selected()
 	wheelDialog(a, a.listArea.Min.X+1, a.listArea.Min.Y, 2)
-	require.Equal(t, 2, a.list.Offset(), "the wheel must scroll the viewport")
+	require.Equal(t, 4, a.list.Offset(), "two wheel units must scroll four rows")
 	require.Equal(t, selected, a.list.Selected(), "the wheel must not move the selection")
 
 	// Redrawing must preserve the offset the wheel chose.
 	drawHoverDialog(a)
-	require.Equal(t, 2, a.list.Offset())
+	require.Equal(t, 4, a.list.Offset())
 	require.Equal(t, selected, a.list.Selected())
 }
 
@@ -114,12 +114,12 @@ func TestThemeEditorWheelScrollsWithoutMovingSelection(t *testing.T) {
 	require.Zero(t, ed.index)
 
 	wheelDialog(ed, ed.listArea.Min.X+1, ed.listArea.Min.Y, 4)
-	require.Equal(t, 4, ed.scroll, "the wheel must scroll the slot window")
+	require.Equal(t, 8, ed.scroll, "four wheel units must scroll eight rows")
 	require.Zero(t, ed.index, "the wheel must not move the selected slot")
 
 	// Redrawing must preserve the offset the wheel chose.
 	drawHoverDialog(ed)
-	require.Equal(t, 4, ed.scroll)
+	require.Equal(t, 8, ed.scroll)
 	require.Zero(t, ed.index)
 
 	// A key press hands scrolling back to selection following.
@@ -154,12 +154,12 @@ func TestArgumentsWheelScrollsWithoutMovingFocus(t *testing.T) {
 	require.Zero(t, a.focused)
 
 	wheelDialog(a, a.fieldsArea.Min.X+1, a.fieldsArea.Min.Y, 5)
-	require.Equal(t, 5, a.viewport.YOffset(), "the wheel must scroll the viewport")
+	require.Equal(t, 10, a.viewport.YOffset(), "five wheel units must scroll ten lines")
 	require.Zero(t, a.focused, "the wheel must not move the focused field")
 
 	// Redrawing must preserve the offset the wheel chose.
 	drawHoverDialog(a)
-	require.Equal(t, 5, a.viewport.YOffset())
+	require.Equal(t, 10, a.viewport.YOffset())
 	require.Zero(t, a.focused)
 }
 

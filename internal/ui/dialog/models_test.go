@@ -186,14 +186,14 @@ func TestModelsMouseWheelScrollsList(t *testing.T) {
 		Mouse:  tea.Mouse{X: m.listArea.Min.X + 1, Y: m.listArea.Min.Y + 2},
 		DeltaY: 3,
 	})
-	require.Equal(t, base+3, m.list.Offset())
+	require.Equal(t, base+6, m.list.Offset(), "three wheel units must scroll six rows")
 
 	// Wheel events outside the rendered list must not scroll.
 	m.HandleMsg(common.CoalescedWheelMsg{
 		Mouse:  tea.Mouse{X: 0, Y: 0},
 		DeltaY: 5,
 	})
-	require.Equal(t, base+3, m.list.Offset())
+	require.Equal(t, base+6, m.list.Offset())
 }
 
 func TestModelsDrawsTitleAndLabels(t *testing.T) {

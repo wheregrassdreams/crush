@@ -308,7 +308,7 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 		// tick must not change what Enter switches to.
 		if th.mode == themesModeNormal && msg.DeltaY != 0 &&
 			image.Pt(msg.Mouse.X, msg.Mouse.Y).In(th.listArea) {
-			th.list.ScrollBy(int(msg.DeltaY))
+			th.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.KeyPressMsg:
 		switch th.mode {
