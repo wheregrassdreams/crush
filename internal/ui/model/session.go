@@ -174,6 +174,15 @@ func (m *UI) handleSessionCacheWarning(warning workspace.SessionCacheWarning) te
 	return util.ReportWarn(warning.Message)
 }
 
+// handleConfigOptionNotice surfaces a stale remembered model or effort
+// notice in the status bar without blocking session creation.
+func (m *UI) handleConfigOptionNotice(notice workspace.ConfigOptionNotice) tea.Cmd {
+	if notice.Message == "" {
+		return nil
+	}
+	return util.ReportWarn(notice.Message)
+}
+
 // handleFileChanges refreshes the modified-file list after the workspace
 // reports a tool-call change for the current session.
 func (m *UI) handleFileChanges(update workspace.FileChangesUpdate) tea.Cmd {

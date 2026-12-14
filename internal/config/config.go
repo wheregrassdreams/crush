@@ -262,11 +262,13 @@ type Options struct {
 	// ACPSelections remembers the last value the user picked for each
 	// agent-advertised configuration option, so a new session starts on a
 	// route known to work instead of the agent's default. The outer key is
-	// the stable agent identity (agentInfo.name, then title, then version);
-	// the inner key is the config option ID from session/new ("model",
+	// the negotiated agent identity as capability.Scope renders it
+	// (name@version, or the known half when one is missing); the inner key
+	// is the config option ID from session/new ("model",
 	// "reasoning_effort", ...) and the value is the selected value ID. Only
-	// user selections are stored; session IDs are never used as keys.
-	ACPSelections map[string]map[string]string `json:"acp_selections,omitempty" jsonschema:"description=Last user-selected ACP config option values, keyed by agent identity then option ID."`
+	// user selections are stored; session IDs and config paths are never
+	// used as keys, and the map holds no secrets.
+	ACPSelections map[string]map[string]string `json:"acp_selections,omitempty" jsonschema:"description=Last user-selected ACP config option values, keyed by negotiated agent identity (name@version) then option ID."`
 }
 
 // ACPOptions names the external Agent Client Protocol agent the TUI talks

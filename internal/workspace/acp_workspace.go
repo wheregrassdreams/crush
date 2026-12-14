@@ -141,8 +141,13 @@ type ACPWorkspace struct {
 	// to the ACP client; tests set a fake.
 	configIO acpConfigIO
 	// selectionMu serializes the read-modify-write of options.acp_selections
-	// so two quick user picks cannot lose one another.
+	// and the one-time stale-selection notice dedupe so two quick user picks
+	// cannot lose one another.
 	selectionMu sync.Mutex
+	// selectionStaleNotified records agent/option/value triples already
+	// announced as stale, so a stale memory is noticed once instead of on
+	// every session. Guarded by selectionMu.
+	selectionStaleNotified map[string]bool
 	// selectionWarnOnce keeps a broken agent from logging one line per
 	// session for a remembered selection it cannot restore.
 	selectionWarnOnce sync.Once

@@ -2,12 +2,15 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
+	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/config"
 )
 
@@ -16,6 +19,19 @@ import (
 // of options (model, effort, mode), and a cap far above that keeps a corrupt
 // or stale config from adding unbounded latency to the first prompt.
 const maxRememberedSelections = 8
+
+// ConfigOptionNotice announces that a remembered config option was not
+// applied to a new session because the agent no longer advertises the option
+// or one of its values. The message is emitted once per stale remembered
+// value and is non-blocking: the session keeps the agent's current value.
+type ConfigOptionNotice struct {
+	SessionID  string
+	Agent      string
+	OptionID   string
+	Remembered string
+	Current    string
+	Message    string
+}
 
 // acpConfigIO is the slice of the ACP client the remembered-selection path
 // needs: session/new advertises the options and session/set_config_option
@@ -38,19 +54,14 @@ func (w *ACPWorkspace) configOptionClient() acpConfigIO {
 	return w.client
 }
 
-// agentSelectionKey returns the stable identity used to remember config
-// option selections for the connected agent. agentInfo.name is the protocol
-// identity and the primary key; title and version are fallbacks for agents
-// that report no name. An empty key disables the feature: a shared
-// placeholder would leak one agent's choice into another agent's sessions.
+// agentSelectionKey returns the negotiated identity used to remember config
+// option selections for the connected agent, matching capability.Scope
+// (name@version). Title is display-only and must not key memory: two agents
+// with the same title would otherwise share each other's choices. An empty
+// scope disables the feature so a placeholder can never leak one agent's
+// choice into another agent's sessions.
 func (w *ACPWorkspace) agentSelectionKey() string {
-	if name := strings.TrimSpace(w.agentInfo.Name); name != "" {
-		return name
-	}
-	if title := strings.TrimSpace(w.agentInfo.Title); title != "" {
-		return title
-	}
-	return strings.TrimSpace(w.agentInfo.Version)
+	return capability.NewScope(w.agentInfo.Name, w.agentInfo.Version).String()
 }
 
 // rememberedSelections returns the stored selections, read through the store
@@ -64,6 +75,13 @@ func (w *ACPWorkspace) rememberedSelections() map[string]map[string]string {
 	return cfg.Options.ACPSelections
 }
 
+type staleRemembered struct {
+	optionID   string
+	optionName string
+	remembered string
+	current    string
+}
+
 // applyRememberedSelections replays the user's last selections for this agent
 // on a brand-new session. Only options the agent still advertises are
 // touched, and only when the remembered value differs from the current one,
@@ -73,7 +91,9 @@ func (w *ACPWorkspace) rememberedSelections() map[string]map[string]string {
 // It runs synchronously from CreateSession before the caller can send the
 // first prompt. It never persists: the values it applies are the ones it
 // just read, and rewriting them would loop on every session. A failed set is
-// logged once and skipped; a stale memory must never fail session/new.
+// logged once and skipped; a stale memory is reported once and skipped. A
+// stale memory must never fail session/new or reach the agent as an invalid
+// value.
 //
 // Resumed sessions do not go through this path: the agent restores their
 // selection itself, and local memory must not override it.
@@ -91,24 +111,50 @@ func (w *ACPWorkspace) applyRememberedSelections(ctx context.Context, sessionID 
 	}
 
 	// Walk the advertised options rather than the stored map: the order is
-	// the agent's, and an option it no longer advertises is simply skipped.
+	// the agent's, and an option it no longer advertises is reported once
+	// below instead of being sent.
 	applied := 0
+	seen := make(map[string]bool, len(options))
+	var stale []staleRemembered
 	for _, raw := range options {
-		if applied >= maxRememberedSelections {
-			break
-		}
 		option, ok := configOptionFromACP(raw)
 		if !ok {
 			continue
 		}
+		seen[option.ID] = true
 		want, ok := selections[option.ID]
-		if !ok || want == "" || want == option.Current {
+		if !ok || want == "" {
 			continue
 		}
-		if !configOptionOffers(option, want) {
+		// Re-read the cached option before every set: an earlier restore or
+		// agent reply can change the offered values for later options (or
+		// drop an option), and a value resolved against the stale snapshot
+		// must never go on the wire.
+		current, ok := w.cachedConfigOption(sessionID, option.ID)
+		if !ok {
+			stale = append(stale, staleRemembered{
+				optionID:   option.ID,
+				optionName: option.Name,
+				remembered: want,
+			})
+			continue
+		}
+		if want == current.Current {
+			continue
+		}
+		if !configOptionOffers(current, want) {
 			// The remembered value is no longer offered. Ignore it instead
 			// of sending a value the agent cannot accept; it stays in the
 			// config in case the agent offers it again.
+			stale = append(stale, staleRemembered{
+				optionID:   option.ID,
+				optionName: option.Name,
+				remembered: want,
+				current:    current.Current,
+			})
+			continue
+		}
+		if applied >= maxRememberedSelections {
 			continue
 		}
 		if err := w.setConfigOption(ctx, sessionID, option.ID, want, false); err != nil {
@@ -120,6 +166,89 @@ func (w *ACPWorkspace) applyRememberedSelections(ctx context.Context, sessionID 
 		}
 		applied++
 	}
+
+	// A remembered option the agent no longer advertises at all is stale as
+	// well. Sort so the one-time notice is deterministic.
+	missing := make([]string, 0, len(selections))
+	for optionID, want := range selections {
+		if want == "" || seen[optionID] {
+			continue
+		}
+		missing = append(missing, optionID)
+	}
+	sort.Strings(missing)
+	for _, optionID := range missing {
+		stale = append(stale, staleRemembered{
+			optionID:   optionID,
+			remembered: selections[optionID],
+		})
+	}
+	w.noticeStaleSelections(sessionID, key, stale)
+}
+
+// cachedConfigOption reads one option from the session's current option set.
+func (w *ACPWorkspace) cachedConfigOption(sessionID, optionID string) (ConfigOption, bool) {
+	w.mu.Lock()
+	raw := w.options[sessionID]
+	w.mu.Unlock()
+	option, ok := rawConfigOption(raw, optionID)
+	if !ok {
+		return ConfigOption{}, false
+	}
+	return configOptionFromACP(option)
+}
+
+// noticeStaleSelections logs and emits one non-blocking notice the first time
+// a remembered value goes stale for this workspace. A value the user picked
+// can stay in the config: the agent may advertise it again later. Rebuilding
+// the same session must not repeat the notice.
+func (w *ACPWorkspace) noticeStaleSelections(sessionID, key string, stale []staleRemembered) {
+	if len(stale) == 0 {
+		return
+	}
+
+	w.selectionMu.Lock()
+	if w.selectionStaleNotified == nil {
+		w.selectionStaleNotified = make(map[string]bool)
+	}
+	fresh := make([]staleRemembered, 0, len(stale))
+	for _, item := range stale {
+		id := key + "\x00" + item.optionID + "\x00" + item.remembered + "\x00" + item.current
+		if w.selectionStaleNotified[id] {
+			continue
+		}
+		w.selectionStaleNotified[id] = true
+		fresh = append(fresh, item)
+	}
+	w.selectionMu.Unlock()
+	if len(fresh) == 0 {
+		return
+	}
+
+	parts := make([]string, 0, len(fresh))
+	for _, item := range fresh {
+		label := item.optionName
+		if label == "" {
+			label = item.optionID
+		}
+		if item.current != "" {
+			parts = append(parts, fmt.Sprintf("%s %q is no longer offered (using %q)", label, item.remembered, item.current))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s %q is no longer advertised", label, item.remembered))
+		}
+	}
+	detail := strings.Join(parts, "; ")
+	message := fmt.Sprintf("Remembered setting for %s was not applied: %s.", key, detail)
+	slog.Warn("ACP: remembered config option not applied",
+		"agent", key, "sessionId", sessionID, "detail", detail)
+	w.emit(ConfigOptionNotice{
+		SessionID:  sessionID,
+		Agent:      key,
+		OptionID:   fresh[0].optionID,
+		Remembered: fresh[0].remembered,
+		Current:    fresh[0].current,
+		Message:    message,
+	})
 }
 
 // rememberSelection stores one user-chosen value in the global client config

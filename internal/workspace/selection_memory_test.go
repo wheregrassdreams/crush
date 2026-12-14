@@ -92,6 +92,12 @@ func (f *fakeConfigIO) setCalls() []acpsdk.SetSessionConfigOptionRequest {
 	return append([]acpsdk.SetSessionConfigOptionRequest(nil), f.sets...)
 }
 
+// mockAgentInfo is the negotiated identity used by selection memory tests.
+var mockAgentInfo = AgentInfo{Name: "mockagent", Version: "0.1.0"}
+
+// mockAgentKey is the capability.Scope rendering of mockAgentInfo.
+const mockAgentKey = "mockagent@0.1.0"
+
 // modelConfigOptions builds a "model" select option with the given current
 // value and choices, the shape DSH advertises for the default route.
 func modelConfigOptions(current string, values ...string) []acpsdk.SessionConfigOption {
@@ -111,6 +117,37 @@ func modelConfigOptions(current string, values ...string) []acpsdk.SessionConfig
 			Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &ungrouped},
 		},
 	}}
+}
+
+// effortConfigOptions builds a "reasoning_effort" thought-level select option.
+func effortConfigOptions(current string, values ...string) []acpsdk.SessionConfigOption {
+	category := acpsdk.SessionConfigOptionCategoryThoughtLevel
+	ungrouped := acpsdk.SessionConfigSelectOptionsUngrouped{}
+	for _, value := range values {
+		ungrouped = append(ungrouped, acpsdk.SessionConfigSelectOption{
+			Value: acpsdk.SessionConfigValueId(value),
+			Name:  value,
+		})
+	}
+	return []acpsdk.SessionConfigOption{{
+		Select: &acpsdk.SessionConfigOptionSelect{
+			Id:           "reasoning_effort",
+			Name:         "Reasoning effort",
+			Category:     &category,
+			Type:         "select",
+			CurrentValue: acpsdk.SessionConfigValueId(current),
+			Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &ungrouped},
+		},
+	}}
+}
+
+// modelAndEffortOptions builds the two options a typical agent advertises,
+// with model current/default and effort current/default and both choice sets.
+func modelAndEffortOptions(modelCurrent, effortCurrent string) []acpsdk.SessionConfigOption {
+	return append(
+		modelConfigOptions(modelCurrent, "model-a", "model-b"),
+		effortConfigOptions(effortCurrent, "low", "high")...,
+	)
 }
 
 // cloneSessionConfigOptions copies the parts of the option set the tests
@@ -140,6 +177,14 @@ func cloneSessionConfigOptions(in []acpsdk.SessionConfigOption) []acpsdk.Session
 // config path too: a restore must not rewrite that file.
 func newSelectionMemoryWorkspace(t *testing.T) (*ACPWorkspace, *config.ConfigStore, *fakeConfigIO, string) {
 	t.Helper()
+	return newSelectionMemoryWorkspaceWith(t, mockAgentInfo,
+		modelConfigOptions("model-a", "model-a", "model-b"))
+}
+
+// newSelectionMemoryWorkspaceWith is newSelectionMemoryWorkspace with a
+// caller-chosen agent identity and advertised option set.
+func newSelectionMemoryWorkspaceWith(t *testing.T, info AgentInfo, base []acpsdk.SessionConfigOption) (*ACPWorkspace, *config.ConfigStore, *fakeConfigIO, string) {
+	t.Helper()
 	globalDir := t.TempDir()
 	t.Setenv("CRUSH_GLOBAL_CONFIG", globalDir)
 	t.Setenv("CRUSH_GLOBAL_DATA", globalDir)
@@ -149,17 +194,26 @@ func newSelectionMemoryWorkspace(t *testing.T) (*ACPWorkspace, *config.ConfigSto
 	store, err := config.Init(ctx, t.TempDir(), "", false)
 	require.NoError(t, err)
 
+	w, io := attachSelectionMemory(t, store, info, base)
+	return w, store, io, filepath.Join(globalDir, "crush.json")
+}
+
+// attachSelectionMemory wires a fake config transport and agent identity onto
+// a workspace for an existing store. A second call simulates a restart that
+// reloads the same global config from disk.
+func attachSelectionMemory(t *testing.T, store *config.ConfigStore, info AgentInfo, base []acpsdk.SessionConfigOption) (*ACPWorkspace, *fakeConfigIO) {
+	t.Helper()
 	io := &fakeConfigIO{
-		base:    modelConfigOptions("model-a", "model-a", "model-b"),
+		base:    base,
 		session: make(map[acpsdk.SessionId][]acpsdk.SessionConfigOption),
 	}
 	w, _ := newHistoryTestWorkspace(t, Capabilities{}, &fakeSessionIO{})
 	w.store = store
 	w.cfg = store.Config()
 	w.cwd = store.WorkingDir()
-	w.agentInfo = AgentInfo{Name: "mockagent", Version: "0.1.0"}
+	w.agentInfo = info
 	w.configIO = io
-	return w, store, io, filepath.Join(globalDir, "crush.json")
+	return w, io
 }
 
 // currentOption returns the value the workspace has cached for one option of
@@ -184,12 +238,28 @@ func requireConfigFileStamp(t *testing.T, path string, stamp time.Time) {
 		"the automatic restore must not rewrite the config (mtime moved)")
 }
 
+// drainConfigNotices consumes queued workspace events and returns the
+// ConfigOptionNotice values in them.
+func drainConfigNotices(w *ACPWorkspace) []ConfigOptionNotice {
+	var out []ConfigOptionNotice
+	for {
+		select {
+		case raw := <-w.events:
+			if notice, ok := raw.(ConfigOptionNotice); ok {
+				out = append(out, notice)
+			}
+		default:
+			return out
+		}
+	}
+}
+
 func TestSelectionMemoryReappliesOnNewSession(t *testing.T) {
 	w, store, io, _ := newSelectionMemoryWorkspace(t)
 	ctx := context.Background()
 
 	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
-		map[string]map[string]string{"mockagent": {"model": "model-b"}}))
+		map[string]map[string]string{mockAgentKey: {"model": "model-b"}}))
 
 	sess, err := w.CreateSession(ctx, "remembered")
 	require.NoError(t, err)
@@ -204,7 +274,7 @@ func TestSelectionMemoryReappliesOnNewSession(t *testing.T) {
 	require.Equal(t, acpsdk.SessionConfigValueId("model-b"), calls[0].ValueId.Value)
 
 	// The stored value is unchanged and still readable after the restore.
-	require.Equal(t, "model-b", store.Config().Options.ACPSelections["mockagent"]["model"])
+	require.Equal(t, "model-b", store.Config().Options.ACPSelections[mockAgentKey]["model"])
 }
 
 func TestSelectionMemorySkipsValueAlreadyCurrent(t *testing.T) {
@@ -212,7 +282,7 @@ func TestSelectionMemorySkipsValueAlreadyCurrent(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
-		map[string]map[string]string{"mockagent": {"model": "model-a"}}))
+		map[string]map[string]string{mockAgentKey: {"model": "model-a"}}))
 
 	_, err := w.CreateSession(ctx, "")
 	require.NoError(t, err)
@@ -225,7 +295,7 @@ func TestSelectionMemoryIgnoresStaleValue(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
-		map[string]map[string]string{"mockagent": {
+		map[string]map[string]string{mockAgentKey: {
 			"model":          "retired-model", // no longer advertised
 			"unknown_option": "whatever",      // never advertised
 		}}))
@@ -236,8 +306,23 @@ func TestSelectionMemoryIgnoresStaleValue(t *testing.T) {
 	require.Equal(t, "model-a", currentOption(t, w, sess.ID, "model"),
 		"the session keeps the agent's default when the memory is stale")
 
+	notices := drainConfigNotices(w)
+	require.Len(t, notices, 1, "a stale remembered value surfaces one non-blocking notice")
+	require.Equal(t, mockAgentKey, notices[0].Agent)
+	require.Equal(t, "model", notices[0].OptionID)
+	require.Equal(t, "retired-model", notices[0].Remembered)
+	require.Equal(t, "model-a", notices[0].Current)
+	require.Contains(t, notices[0].Message, "retired-model")
+	require.Contains(t, notices[0].Message, "model-a")
+
 	// The stale value is kept: the agent may offer it again later.
-	require.Equal(t, "retired-model", store.Config().Options.ACPSelections["mockagent"]["model"])
+	require.Equal(t, "retired-model", store.Config().Options.ACPSelections[mockAgentKey]["model"])
+
+	// A second new session does not repeat the notice.
+	second, err := w.CreateSession(ctx, "stale again")
+	require.NoError(t, err)
+	require.Equal(t, "model-a", currentOption(t, w, second.ID, "model"))
+	require.Empty(t, drainConfigNotices(w), "the stale notice is one-time per value")
 }
 
 func TestSelectionMemoryPersistsUserSelection(t *testing.T) {
@@ -251,7 +336,7 @@ func TestSelectionMemoryPersistsUserSelection(t *testing.T) {
 
 	// A user pick is persisted for this agent and option.
 	require.NoError(t, w.SetConfigOption(ctx, "model", "model-b"))
-	require.Equal(t, "model-b", store.Config().Options.ACPSelections["mockagent"]["model"])
+	require.Equal(t, "model-b", store.Config().Options.ACPSelections[mockAgentKey]["model"])
 
 	// A new session restores it, and the restore itself does not write the
 	// config: pin the file's mtime and require it to stay put.
@@ -279,7 +364,7 @@ func TestSelectionMemoryResumeKeepsAgentSelection(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
-		map[string]map[string]string{"mockagent": {"model": "model-b"}}))
+		map[string]map[string]string{mockAgentKey: {"model": "model-b"}}))
 
 	// The agent restores an existing session on model-a; local memory says
 	// model-b. Resume is agent-owned, so the agent wins and no set is sent.
@@ -311,7 +396,7 @@ func TestSelectionMemoryRestoreFailureIsNonFatal(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
-		map[string]map[string]string{"mockagent": {"model": "model-b"}}))
+		map[string]map[string]string{mockAgentKey: {"model": "model-b"}}))
 	io.setErr = errors.New("agent refused the model")
 
 	first, err := w.CreateSession(ctx, "first")
@@ -327,6 +412,140 @@ func TestSelectionMemoryRestoreFailureIsNonFatal(t *testing.T) {
 		"a broken agent must be logged once, not once per session")
 }
 
+func TestSelectionMemorySwitchesModelAndEffortAndPersists(t *testing.T) {
+	w, store, io, globalPath := newSelectionMemoryWorkspaceWith(t, mockAgentInfo,
+		modelAndEffortOptions("model-a", "low"))
+	ctx := context.Background()
+
+	first, err := w.CreateSession(ctx, "first")
+	require.NoError(t, err)
+	require.NoError(t, w.SetCurrentSession(ctx, first.ID))
+	require.Nil(t, store.Config().Options.ACPSelections[mockAgentKey],
+		"the agent's initial model/effort defaults must not be remembered")
+
+	// Every user switch updates memory; the latest choice wins.
+	require.NoError(t, w.SetConfigOption(ctx, "model", "model-b"))
+	require.Equal(t, "model-b", store.Config().Options.ACPSelections[mockAgentKey]["model"])
+	require.NoError(t, w.SetConfigOption(ctx, "reasoning_effort", "high"))
+	require.Equal(t, "high", store.Config().Options.ACPSelections[mockAgentKey]["reasoning_effort"])
+	require.NoError(t, w.SetConfigOption(ctx, "model", "model-a"))
+	require.Equal(t, "model-a", store.Config().Options.ACPSelections[mockAgentKey]["model"])
+	require.NoError(t, w.SetConfigOption(ctx, "model", "model-b"))
+	require.NoError(t, w.SetConfigOption(ctx, "reasoning_effort", "low"))
+	require.NoError(t, w.SetConfigOption(ctx, "reasoning_effort", "high"))
+
+	// The global config file carries the identity-keyed map, non-secret and
+	// small. A fresh store loaded from disk sees the same values.
+	raw, err := os.ReadFile(globalPath)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"acp_selections"`)
+	require.Contains(t, string(raw), `"`+mockAgentKey+`"`)
+
+	reloaded, err := config.Init(ctx, store.WorkingDir(), "", false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"model":            "model-b",
+		"reasoning_effort": "high",
+	}, reloaded.Config().Options.ACPSelections[mockAgentKey],
+		"the remembered values survive a restart")
+
+	// A new session after the restart applies both remembered values.
+	w2, io2 := attachSelectionMemory(t, reloaded, mockAgentInfo,
+		modelAndEffortOptions("model-a", "low"))
+	stamp := time.Unix(1234, 0)
+	require.NoError(t, os.Chtimes(globalPath, stamp, stamp))
+	second, err := w2.CreateSession(ctx, "second")
+	require.NoError(t, err)
+	require.Equal(t, "model-b", currentOption(t, w2, second.ID, "model"))
+	require.Equal(t, "high", currentOption(t, w2, second.ID, "reasoning_effort"))
+	require.Len(t, io2.setCalls(), 2)
+	require.Empty(t, drainConfigNotices(w2))
+	requireConfigFileStamp(t, globalPath, stamp)
+
+	// io remains the first fake; it only saw the user's switches.
+	require.Len(t, io.setCalls(), 6)
+}
+
+func TestSelectionMemorySeparatesAgentIdentities(t *testing.T) {
+	w, store, io, _ := newSelectionMemoryWorkspaceWith(t, mockAgentInfo,
+		modelAndEffortOptions("model-a", "low"))
+	ctx := context.Background()
+
+	first, err := w.CreateSession(ctx, "first")
+	require.NoError(t, err)
+	require.NoError(t, w.SetCurrentSession(ctx, first.ID))
+	require.NoError(t, w.SetConfigOption(ctx, "model", "model-b"))
+	require.NoError(t, w.SetConfigOption(ctx, "reasoning_effort", "high"))
+	require.Len(t, io.setCalls(), 2)
+
+	// Same name, different version: the capability scope differs, so the old
+	// memory must not leak into the new agent.
+	otherVersion, otherIO := attachSelectionMemory(t, store,
+		AgentInfo{Name: "mockagent", Version: "0.2.0"},
+		modelAndEffortOptions("model-a", "low"))
+	sess, err := otherVersion.CreateSession(ctx, "other version")
+	require.NoError(t, err)
+	require.Empty(t, otherIO.setCalls(), "a different agent version has its own memory")
+	require.Equal(t, "model-a", currentOption(t, otherVersion, sess.ID, "model"))
+	require.Equal(t, "low", currentOption(t, otherVersion, sess.ID, "reasoning_effort"))
+
+	// Different name, same version: also separate.
+	otherName, otherNameIO := attachSelectionMemory(t, store,
+		AgentInfo{Name: "otheragent", Version: "0.1.0"},
+		modelAndEffortOptions("model-a", "low"))
+	sess, err = otherName.CreateSession(ctx, "other name")
+	require.NoError(t, err)
+	require.Empty(t, otherNameIO.setCalls(), "a different agent name has its own memory")
+	require.Equal(t, "model-a", currentOption(t, otherName, sess.ID, "model"))
+	require.Equal(t, "low", currentOption(t, otherName, sess.ID, "reasoning_effort"))
+
+	// The original identity still restores its own selections.
+	same, sameIO := attachSelectionMemory(t, store, mockAgentInfo,
+		modelAndEffortOptions("model-a", "low"))
+	sess, err = same.CreateSession(ctx, "same agent")
+	require.NoError(t, err)
+	require.Len(t, sameIO.setCalls(), 2)
+	require.Equal(t, "model-b", currentOption(t, same, sess.ID, "model"))
+	require.Equal(t, "high", currentOption(t, same, sess.ID, "reasoning_effort"))
+}
+
+func TestSelectionMemoryHandlesMissingAndSingleValueOptions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("agent without a model option", func(t *testing.T) {
+		w, store, io, _ := newSelectionMemoryWorkspaceWith(t, mockAgentInfo,
+			effortConfigOptions("low", "low", "high"))
+		require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
+			map[string]map[string]string{mockAgentKey: {"reasoning_effort": "high"}}))
+
+		sess, err := w.CreateSession(ctx, "no model")
+		require.NoError(t, err)
+		require.Len(t, io.setCalls(), 1, "the effort option still restores")
+		require.Equal(t, "high", currentOption(t, w, sess.ID, "reasoning_effort"))
+		w.mu.Lock()
+		_, hasModel := rawConfigOption(w.options[sess.ID], "model")
+		w.mu.Unlock()
+		require.False(t, hasModel)
+		require.Empty(t, drainConfigNotices(w))
+	})
+
+	t.Run("model with one value", func(t *testing.T) {
+		w, store, io, _ := newSelectionMemoryWorkspaceWith(t, mockAgentInfo,
+			modelConfigOptions("only", "only"))
+		require.NoError(t, store.SetConfigField(config.ScopeGlobal, "options.acp_selections",
+			map[string]map[string]string{mockAgentKey: {"model": "retired"}}))
+
+		sess, err := w.CreateSession(ctx, "single value")
+		require.NoError(t, err)
+		require.Empty(t, io.setCalls(), "a single-value option never gets a stale set")
+		require.Equal(t, "only", currentOption(t, w, sess.ID, "model"))
+		notices := drainConfigNotices(w)
+		require.Len(t, notices, 1)
+		require.Contains(t, notices[0].Message, "retired")
+		require.Contains(t, notices[0].Message, "only")
+	})
+}
+
 func TestAgentSelectionKey(t *testing.T) {
 	t.Parallel()
 
@@ -335,9 +554,10 @@ func TestAgentSelectionKey(t *testing.T) {
 		info AgentInfo
 		want string
 	}{
-		{name: "name wins", info: AgentInfo{Name: " dsh ", Title: "DeepSeek", Version: "1"}, want: "dsh"},
-		{name: "title fallback", info: AgentInfo{Title: "DeepSeek", Version: "1"}, want: "DeepSeek"},
-		{name: "version fallback", info: AgentInfo{Version: "1.2.3"}, want: "1.2.3"},
+		{name: "name and version", info: AgentInfo{Name: " dsh ", Title: "DeepSeek", Version: "1"}, want: "dsh@1"},
+		{name: "name without version", info: AgentInfo{Name: "dsh", Version: " "}, want: "dsh"},
+		{name: "version only", info: AgentInfo{Version: "1.2.3"}, want: "@1.2.3"},
+		{name: "title is display-only", info: AgentInfo{Title: "DeepSeek"}, want: ""},
 		{name: "no identity disables memory", info: AgentInfo{}, want: ""},
 	}
 	for _, test := range tests {
