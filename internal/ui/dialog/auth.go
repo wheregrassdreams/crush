@@ -8,12 +8,14 @@ import (
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/sahilm/fuzzy"
@@ -36,6 +38,13 @@ type Auth struct {
 	help  help.Model
 	list  *list.FilterableList
 	input textinput.Model
+
+	// loading is true while the chosen method is running agent-side.
+	loading     bool
+	methodLabel string
+	authErr     string
+	notice      string
+	spinner     spinner.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer events can be mapped back to a row.
 	listArea  image.Rectangle
@@ -89,6 +98,10 @@ func NewAuth(com *common.Common, methods []workspace.AuthMethod) *Auth {
 	a.input.SetStyles(com.Styles.TextInput)
 	a.input.Focus()
 
+	a.spinner = spinner.New()
+	a.spinner.Spinner = spinner.Dot
+	a.spinner.Style = com.Styles.Dialog.Spinner
+
 	a.keyMap.Select = key.NewBinding(
 		key.WithKeys("enter", "ctrl+y"),
 		key.WithHelp("enter", "authenticate"),
@@ -119,14 +132,74 @@ func (a *Auth) ID() string {
 
 var _ BackdropCloser = (*Auth)(nil)
 
+// BeginAuth marks the dialog as authenticating with methodID and returns
+// the spinner tick command.
+func (a *Auth) BeginAuth(methodID string) tea.Cmd {
+	a.loading = true
+	a.authErr = ""
+	a.methodLabel = methodID
+	for _, method := range a.methods {
+		if method.ID == methodID {
+			a.methodLabel = method.Name
+			if a.methodLabel == "" {
+				a.methodLabel = methodID
+			}
+			break
+		}
+	}
+	return a.spinner.Tick
+}
+
+// EndAuth clears the loading state after a successful authentication.
+func (a *Auth) EndAuth() {
+	a.loading = false
+	a.authErr = ""
+}
+
+// SetAuthError leaves the dialog open with a visible failure message.
+func (a *Auth) SetAuthError(err error) {
+	a.loading = false
+	if err == nil {
+		a.authErr = ""
+		return
+	}
+	a.authErr = util.SanitizeText(err.Error())
+}
+
+// SetNotice shows context above the methods, e.g. why auth was requested.
+func (a *Auth) SetNotice(notice string) {
+	a.notice = util.SanitizeText(notice)
+}
+
+// Loading reports whether an authentication call is in flight.
+func (a *Auth) Loading() bool { return a.loading }
+
+// Error returns the current visible authentication error.
+func (a *Auth) Error() string { return a.authErr }
+
 // HandleMsg implements [Dialog].
 func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case spinner.TickMsg:
+		if a.loading {
+			var cmd tea.Cmd
+			a.spinner, cmd = a.spinner.Update(msg)
+			return ActionCmd{Cmd: cmd}
+		}
 	case tea.MouseMotionMsg:
+		if a.loading {
+			return nil
+		}
 		a.scrollbar.HandleMotion(a.list.List, a.listArea, msg)
 	case tea.MouseReleaseMsg:
 		a.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if a.loading {
+			if a.backdrop.clickedOutside(msg) {
+				return ActionCancelAuth{}
+			}
+			return nil
+		}
 		if a.backdrop.clickedOutside(msg) {
 			return ActionClose{}
 		}
@@ -143,6 +216,12 @@ func (a *Auth) HandleMsg(msg tea.Msg) Action {
 			a.list.ScrollBy(common.WheelLines(msg.DeltaY))
 		}
 	case tea.KeyPressMsg:
+		if a.loading {
+			if key.Matches(msg, a.keyMap.Close) {
+				return ActionCancelAuth{}
+			}
+			return nil
+		}
 		switch {
 		case key.Matches(msg, a.keyMap.Close):
 			return ActionClose{}
@@ -223,8 +302,18 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc := NewRenderContext(t, width)
 	rc.Title = "Authenticate"
 
+	if a.notice != "" {
+		rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Render(a.notice))
+	}
+
 	var listView string
-	if len(a.list.FilteredItems()) > 0 {
+	if a.loading {
+		label := a.methodLabel
+		if label == "" {
+			label = "the selected method"
+		}
+		rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Render("Signing in with " + label + "…"))
+	} else if len(a.list.FilteredItems()) > 0 {
 		inputView := t.Dialog.InputPrompt.Render(a.input.View())
 		rc.AddPart(inputView)
 
@@ -239,6 +328,9 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	} else {
 		rc.AddPart(t.Dialog.SecondaryText.Render("The agent needs you to sign in before it can run."))
 	}
+	if a.authErr != "" {
+		rc.AddPart(t.Status.ErrorMessage.Width(innerWidth).Render(a.authErr))
+	}
 
 	hint := a.terminalHint(t, innerWidth)
 	if hint != "" {
@@ -246,6 +338,9 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	rc.Help = renderDialogHelp(t, &a.help, a, innerWidth)
+	if a.loading {
+		rc.Help = t.Dialog.HelpView.Width(innerWidth).Render(a.spinner.View() + " Authenticating… (esc cancel)")
+	}
 
 	view := rc.Render()
 	a.backdrop.setFrame(area, view)
@@ -262,7 +357,7 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	cur := a.Cursor()
-	if len(a.list.FilteredItems()) == 0 {
+	if a.loading || len(a.list.FilteredItems()) == 0 {
 		cur = nil
 	}
 	DrawCenterCursor(scr, area, view, cur)
@@ -293,15 +388,27 @@ func (a *Auth) terminalHint(t *styles.Styles, width int) string {
 	return lipglossJoin(lines, width)
 }
 
+// closeBinding adapts the Esc hint to what Esc does right now.
+func (a *Auth) closeBinding() key.Binding {
+	b := a.keyMap.Close
+	if a.loading {
+		b.SetHelp("esc", "cancel")
+	} else {
+		b.SetHelp("esc", "exit")
+	}
+	return b
+}
+
 // ShortHelp returns the short help view.
 func (a *Auth) ShortHelp() []key.Binding {
-	if len(a.list.FilteredItems()) == 0 {
-		return []key.Binding{a.keyMap.Close}
+	closeBinding := a.closeBinding()
+	if a.loading || len(a.list.FilteredItems()) == 0 {
+		return []key.Binding{closeBinding}
 	}
 	return []key.Binding{
 		a.keyMap.UpDown,
 		a.keyMap.Select,
-		a.keyMap.Close,
+		closeBinding,
 	}
 }
 

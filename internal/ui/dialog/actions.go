@@ -45,6 +45,10 @@ type ActionAuthenticate struct {
 	MethodID string
 }
 
+// ActionCancelAuth asks the UI to stop waiting on an in-flight
+// authentication flow and dismiss the auth dialog.
+type ActionCancelAuth struct{}
+
 // Messages for commands
 type (
 	ActionNewSession struct{}

@@ -138,10 +138,6 @@ type shellResultMsg struct {
 	ExitCode  int
 }
 
-// errAuthRequired reports that a session could not be created because the
-// agent needs authentication first. The auth dialog is already open.
-var errAuthRequired = errors.New("agent requires authentication")
-
 // configOptionSetMsg reports the outcome of setting an agent config option.
 type configOptionSetMsg struct {
 	optionID string
@@ -153,6 +149,7 @@ type configOptionSetMsg struct {
 // authDoneMsg reports that an agent authentication method finished.
 type authDoneMsg struct {
 	methodID string
+	gen      uint64
 	err      error
 }
 
@@ -493,6 +490,16 @@ type UI struct {
 	sessionLoadErr       error
 	sessionLoadErrID     string
 	loadGen              uint64
+
+	// Auth flow state. authCancel cancels the UI wait for an in-flight
+	// authenticate; authGen discards late results after a cancel/retry.
+	authCancel   context.CancelFunc
+	authInFlight bool
+	authMethodID string
+	authGen      uint64
+	// lastSent remembers the last prompt submitted per session so a
+	// mid-session auth-required failure can retry it after authentication.
+	lastSent map[string]*pendingSessionAction
 
 	// preThemeStyles stores the styles before a theme preview so we can revert.
 	preThemeStyles *styles.Styles
@@ -907,6 +914,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[workspace.RunComplete]:
 		m.endPendingTurn(msg.Payload.SessionID)
+		cmds = append(cmds, m.handleRunCompleteError(msg.Payload)...)
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1707,16 +1715,39 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, util.ReportInfo("Model changed to "+name))
 	case authDoneMsg:
+		if msg.gen != 0 && msg.gen != m.authGen {
+			break
+		}
+		if m.authCancel != nil {
+			m.authCancel()
+			m.authCancel = nil
+		}
+		m.authInFlight = false
+		m.authMethodID = ""
+		authDialog, _ := m.dialog.Dialog(dialog.AuthID).(*dialog.Auth)
 		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) {
+				// Cancelled from the dialog; nothing to report.
+				break
+			}
+			if authDialog != nil {
+				authDialog.SetAuthError(msg.err)
+			}
 			cmds = append(cmds, util.ReportError(fmt.Errorf("authentication failed: %w", msg.err)))
 			break
 		}
+		if authDialog != nil {
+			authDialog.EndAuth()
+		}
+		m.dialog.CloseDialog(dialog.AuthID)
 		m.invalidateBusyCaches()
 		if cmd := m.dispatchBusyRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		cmds = append(cmds, util.ReportInfo("Authentication complete"))
-		if host, ok := m.com.Workspace.(workspace.ConfigHost); ok && len(host.ConfigOptions()) > 0 {
+		if cmd := m.retryAfterAuth(); cmd != nil {
+			cmds = append(cmds, cmd)
+		} else if host, ok := m.com.Workspace.(workspace.ConfigHost); ok && len(host.ConfigOptions()) > 0 {
 			if cmd := m.openModelsDialog(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -2662,6 +2693,8 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, m.handleSelectConfigOption(msg))
 	case dialog.ActionAuthenticate:
 		cmds = append(cmds, m.authenticate(msg.MethodID))
+	case dialog.ActionCancelAuth:
+		cmds = append(cmds, m.cancelAuth())
 	case dialog.ActionPermissionResponse:
 		m.dialog.CloseDialog(dialog.PermissionsID)
 		if msg.OptionID != "" {
@@ -2804,42 +2837,6 @@ func (m *UI) handleSelectConfigOption(msg dialog.ActionSelectConfigOption) tea.C
 		}
 		return configOptionSetMsg{optionID: msg.OptionID, value: msg.Value, label: label}
 	}
-}
-
-// authenticate runs one authentication method agent-side. ACP has no way to
-// cancel an in-flight authenticate, so the request keeps running even when
-// the user dismisses the dialog; the timeout only bounds a hung agent.
-func (m *UI) authenticate(methodID string) tea.Cmd {
-	m.dialog.CloseDialog(dialog.AuthID)
-
-	host, ok := m.com.Workspace.(workspace.AuthHost)
-	if !ok {
-		return util.ReportError(errors.New("the connected agent does not support authentication"))
-	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), authTimeout)
-		defer cancel()
-		return authDoneMsg{methodID: methodID, err: host.Authenticate(ctx, methodID)}
-	}
-}
-
-// openAuthDialog opens the authentication picker when the agent advertised
-// methods. It reports whether a dialog was opened.
-func (m *UI) openAuthDialog() bool {
-	host, ok := m.com.Workspace.(workspace.AuthHost)
-	if !ok {
-		return false
-	}
-	methods := host.AuthMethods()
-	if len(methods) == 0 {
-		return false
-	}
-	if m.dialog.ContainsDialog(dialog.AuthID) {
-		m.dialog.BringToFront(dialog.AuthID)
-		return true
-	}
-	m.dialog.OpenDialog(dialog.NewAuth(m.com, methods))
-	return true
 }
 
 func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
@@ -5879,6 +5876,16 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	if queued && !hidden {
 		pendingID = m.promptQueue.Add(content)
 		m.updateLayoutAndSize()
+	}
+	if m.lastSent == nil {
+		m.lastSent = make(map[string]*pendingSessionAction)
+	}
+	m.lastSent[sessionID] = &pendingSessionAction{
+		kind:        sessionActionPrompt,
+		prompt:      content,
+		hidden:      hidden,
+		attachments: append([]message.Attachment(nil), attachments...),
+		sessionID:   sessionID,
 	}
 	cmds = append(cmds, func() tea.Msg {
 		// AgentRun is fire-and-forget: it returns once the prompt has

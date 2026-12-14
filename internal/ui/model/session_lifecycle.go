@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -106,6 +107,11 @@ func (m *UI) retrySessionCreation() tea.Cmd {
 func (m *UI) handleSessionCreated(msg sessionCreatedMsg) []tea.Cmd {
 	m.creatingSession = false
 	if msg.err != nil {
+		if workspace.IsAuthRequired(msg.err) && m.openAuthDialogWithNotice("Authentication required to create a session.") {
+			// Keep pendingSessionAction (and the composer draft): authDoneMsg
+			// retries the creation and its prompt automatically.
+			return nil
+		}
 		m.sessionCreateErr = msg.err
 		// Keep pendingSessionAction (and any draft held by the composer) so
 		// pressing enter retries the same work.
