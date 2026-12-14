@@ -90,6 +90,15 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		require.Equal(t, dialog.MessageActionClose, actions[2].Kind)
 	})
 
+	t.Run("long plain message adds maximize without expand", func(t *testing.T) {
+		t.Parallel()
+		item := blockTestUser(sty, "user-long", strings.Repeat("long line\n", 12))
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Maximize", "Close"}, menuLabels(actions))
+		require.Equal(t, dialog.MessageActionMaximize, actions[2].Kind)
+	})
+
 	t.Run("assistant with long thinking adds expand", func(t *testing.T) {
 		t.Parallel()
 		item := blockTestAssistant(sty, strings.Repeat("reasoning line\n\n", 15))
@@ -130,8 +139,11 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		t.Parallel()
 		actions, ok := blockMenuActions(blockTestLongTool(sty))
 		require.True(t, ok)
-		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Maximize", "Close"}, menuLabels(actions))
 		require.Contains(t, actions[0].Text, "line")
+		require.Equal(t, dialog.MessageActionMaximize, actions[3].Kind)
+		require.Equal(t, actions[0].Text, actions[3].Text,
+			"maximize must use the same open-time text snapshot as copy")
 	})
 
 	t.Run("expanded tool card labels collapse", func(t *testing.T) {
@@ -158,7 +170,7 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		_ = item.Render(80)
 		actions, ok := blockMenuActions(item)
 		require.True(t, ok)
-		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Maximize", "Close"}, menuLabels(actions))
 		require.Contains(t, actions[0].Text, "line")
 	})
 
@@ -308,4 +320,58 @@ func TestMessageActionsToggleExpand(t *testing.T) {
 	}))
 	_, expanded := chat.BlockExpandable(item)
 	require.True(t, expanded, "the action must toggle the block by ID")
+}
+
+func TestMessageActionsMaximizeOpensSnapshotOverlay(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	streamed := strings.TrimSpace(strings.Repeat("streamed line\n", 20))
+	msg := &message.Message{
+		ID:    "assistant-1",
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: streamed}},
+	}
+	item := chat.NewAssistantMessageItem(u.com.Styles, msg)
+	u.chat.SetMessages(item)
+	u.chat.ScrollToTop()
+	u.updateLayoutAndSize()
+
+	actions, ok := blockMenuActions(item)
+	require.True(t, ok)
+	var maximize dialog.MessageAction
+	for _, action := range actions {
+		if action.Kind == dialog.MessageActionMaximize {
+			maximize = action
+		}
+	}
+	require.Equal(t, "Maximize", maximize.Label)
+	require.Equal(t, streamed, maximize.Text)
+	require.True(t, u.openMessageActionsAt(item, image.Pt(5, 5)))
+
+	// A streaming update after the menu opened must not change what the
+	// action captured: Copy, Copy to prompt and Maximize all use the
+	// snapshot from when the user opened the menu.
+	msg.Parts[0] = message.TextContent{Text: "changed after menu opened"}
+	for _, action := range actions {
+		require.NotContains(t, action.Text, "changed after menu opened")
+	}
+	require.Equal(t, streamed, actions[0].Text, "copy keeps its open-time snapshot")
+
+	u.handleMessageAction(dialog.ActionMessageAction{
+		ItemID: item.ID(),
+		Kind:   maximize.Kind,
+		Text:   maximize.Text,
+	})
+	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID),
+		"the menu closes before the overlay opens")
+	require.True(t, u.dialog.ContainsDialog(dialog.MaximizedBlockID))
+	overlay, ok := u.dialog.Dialog(dialog.MaximizedBlockID).(*dialog.MaximizedBlock)
+	require.True(t, ok, "maximize must open the scrollable block overlay")
+	require.Equal(t, streamed, overlay.Text(),
+		"the overlay shows the text captured when the menu opened")
+
+	u.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	require.False(t, u.dialog.ContainsDialog(dialog.MaximizedBlockID),
+		"escape must close the maximize overlay")
 }

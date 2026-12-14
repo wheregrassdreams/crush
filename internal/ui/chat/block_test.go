@@ -219,3 +219,17 @@ func TestBlockExpandable(t *testing.T) {
 		require.True(t, expanded)
 	})
 }
+
+func TestBlockMaximizable(t *testing.T) {
+	t.Parallel()
+
+	require.False(t, BlockMaximizable(""), "empty text is not maximizable")
+	require.False(t, BlockMaximizable("   \n  "), "whitespace is not maximizable")
+	require.False(t, BlockMaximizable("hello world"), "a short line stays in the card")
+	tenLines := strings.Repeat("line\n", 9) + "line"
+	require.False(t, BlockMaximizable(tenLines), "ten lines still fit the collapsed view")
+	elevenLines := strings.Repeat("line\n", 10) + "line"
+	require.True(t, BlockMaximizable(elevenLines), "more than ten lines offers Maximize")
+	require.True(t, BlockMaximizable(strings.Repeat("word ", 60)),
+		"a long single line offers Maximize")
+}

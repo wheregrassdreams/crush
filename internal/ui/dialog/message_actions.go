@@ -22,6 +22,9 @@ const (
 	MessageActionCopy MessageActionKind = iota
 	// MessageActionCopyToPrompt inserts the block's text into the composer.
 	MessageActionCopyToPrompt
+	// MessageActionMaximize opens the block's text in the scrollable
+	// Maximize reading overlay.
+	MessageActionMaximize
 	// MessageActionToggleExpand expands or collapses the block.
 	MessageActionToggleExpand
 	// MessageActionClose dismisses the menu without doing anything.
@@ -32,8 +35,10 @@ const (
 type MessageAction struct {
 	Kind  MessageActionKind
 	Label string
-	// Text is the block text a copy action should use. It is empty for
-	// actions that do not copy.
+	// Text is the block text a copy or maximize action should use. It is
+	// a snapshot captured when the menu opened, not a live reference to a
+	// streaming item, so the chosen action operates on what the user saw.
+	// It is empty for actions that do not use text.
 	Text string
 }
 

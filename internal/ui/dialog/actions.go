@@ -155,7 +155,10 @@ type (
 	// agent's negotiated identity as a local, non-destructive note.
 	ActionShowAgentIdentity struct{}
 	// ActionMessageAction carries a choice from the transcript block action
-	// menu. ItemID identifies the block; the frontend re-reads its state.
+	// menu. ItemID identifies the block for actions that re-read its state
+	// (Expand/Collapse). Text is the snapshot captured when the menu opened;
+	// Copy, Copy to prompt and Maximize act on that snapshot rather than
+	// re-reading a live-changing stream.
 	ActionMessageAction struct {
 		ItemID string
 		Kind   MessageActionKind

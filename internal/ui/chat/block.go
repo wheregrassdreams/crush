@@ -1,6 +1,9 @@
 package chat
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // BlockCopyable is implemented by message items whose block has plain text
 // worth copying. Items without it (info footers, spinners, image-only
@@ -18,6 +21,29 @@ type BlockCopyable interface {
 type BlockExpandState interface {
 	CanExpand() bool
 	Expanded() bool
+}
+
+// Thresholds that make a block feel cramped in the transcript and worth
+// offering the Maximize reading overlay for. Eleven lines is one more than
+// the ten-line collapsed views used by tool cards and thinking blocks; a
+// long single line is also awkward to read wrapped inside a card.
+const (
+	blockMaximizeMinLines = 10
+	blockMaximizeMinRunes = 240
+)
+
+// BlockMaximizable reports whether text is long enough that opening it in
+// the scrollable Maximize overlay helps. It is independent of [Expandable]:
+// long plain messages can be maximized even though they have no inline
+// collapse state.
+func BlockMaximizable(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if strings.Count(text, "\n")+1 > blockMaximizeMinLines {
+		return true
+	}
+	return utf8.RuneCountInString(text) > blockMaximizeMinRunes
 }
 
 // BlockText returns the copyable text of item. It reports false when the

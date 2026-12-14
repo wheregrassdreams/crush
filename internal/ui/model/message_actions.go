@@ -13,6 +13,11 @@ import (
 // blockMenuActions builds the contextual action menu for one transcript
 // block. It reports false when the block has nothing actionable, so a menu
 // is never opened with only Close in it.
+//
+// The block's text is read once here and copied into every text action.
+// That snapshot is what the menu showed when it opened: Copy, Copy to
+// prompt and Maximize all act on it, so a streaming turn cannot change the
+// selection after the fact.
 func blockMenuActions(item chat.MessageItem) ([]dialog.MessageAction, bool) {
 	text, hasText := chat.BlockText(item)
 	var actions []dialog.MessageAction
@@ -38,6 +43,13 @@ func blockMenuActions(item chat.MessageItem) ([]dialog.MessageAction, bool) {
 		actions = append(actions, dialog.MessageAction{
 			Kind:  dialog.MessageActionToggleExpand,
 			Label: label,
+		})
+	}
+	if hasText && chat.BlockMaximizable(text) {
+		actions = append(actions, dialog.MessageAction{
+			Kind:  dialog.MessageActionMaximize,
+			Label: "Maximize",
+			Text:  text,
 		})
 	}
 	if len(actions) == 0 {
@@ -110,7 +122,8 @@ func (m *UI) handleMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 
 // applyMessageAction runs a block menu choice. The text and item ID were
 // captured when the menu opened, so a streaming item cannot change what the
-// user selected after the fact.
+// user selected after the fact: Copy, Copy to prompt and Maximize operate
+// on that snapshot, while Expand/Collapse re-reads the block state by ID.
 func (m *UI) applyMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 	switch action.Kind {
 	case dialog.MessageActionCopy:
@@ -120,6 +133,14 @@ func (m *UI) applyMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 		return common.CopyToClipboard(action.Text, "Message copied to clipboard")
 	case dialog.MessageActionCopyToPrompt:
 		return m.copyBlockToPrompt(action.Text)
+	case dialog.MessageActionMaximize:
+		if strings.TrimSpace(action.Text) == "" {
+			return nil
+		}
+		m.clearChatHover()
+		m.dialog.CloseDialog(dialog.MaximizedBlockID)
+		m.dialog.OpenDialog(dialog.NewMaximizedBlock(m.com, "Block", action.Text))
+		m.invalidateFrames()
 	case dialog.MessageActionToggleExpand:
 		m.chat.ToggleExpandedMessage(action.ItemID)
 		m.invalidateFrames()
