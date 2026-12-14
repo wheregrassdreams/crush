@@ -55,7 +55,27 @@ type Attachments struct {
 }
 
 func (m *Attachments) List() []message.Attachment { return m.list }
-func (m *Attachments) Reset()                     { m.list = nil }
+func (m *Attachments) Reset() {
+	m.list = nil
+	m.ClearHover()
+}
+
+// HoverAt marks the chip or thumbnail under (x, y) within the band as
+// hovered. It reports whether the highlighted attachment changed.
+func (m *Attachments) HoverAt(x, y int) bool {
+	if m.renderer == nil {
+		return false
+	}
+	return m.renderer.SetHover(m.renderer.AttachmentAt(x, y))
+}
+
+// ClearHover drops the chip highlight. It reports whether one was active.
+func (m *Attachments) ClearHover() bool {
+	if m.renderer == nil {
+		return false
+	}
+	return m.renderer.SetHover(-1)
+}
 
 func (m *Attachments) Update(msg tea.Msg) bool {
 	switch msg := msg.(type) {
@@ -165,7 +185,7 @@ func (m *Attachments) SetImageSupport(support *fimage.ImageSupport) {
 }
 
 func NewRenderer(s styles.AttachmentStyles) *Renderer {
-	return &Renderer{styles: s, attempted: map[string]bool{}}
+	return &Renderer{styles: s, attempted: map[string]bool{}, hover: -1}
 }
 
 // SetStyles updates the renderer styles in place.
@@ -191,6 +211,16 @@ type chipBounds struct {
 	removeEnd int // exclusive end X of the remove button (0 if none)
 }
 
+// hoverBounds is the full cell span of a chip, including its icon, for
+// pointer hover. It is kept apart from the remove hit boxes so hiding the
+// remove button never makes the chip un-hoverable.
+type hoverBounds struct {
+	index  int
+	y      int
+	startX int
+	endX   int
+}
+
 type imageUpload struct {
 	id   string
 	data []byte
@@ -207,6 +237,8 @@ type block struct {
 	// imageIndex is the attachment index for a thumbnail block, -1 for a
 	// plain chip.
 	imageIndex int
+	// caption width within the block.
+	chipWidth int
 	// thumb rectangle within the block.
 	thumbX, thumbY, thumbCols, thumbRows int
 	// remove button rectangle within the block (removeRow is relative).
@@ -221,6 +253,8 @@ type Renderer struct {
 	support *fimage.ImageSupport
 	// bounds stores each chip's remove-button X range for hit-testing.
 	bounds []chipBounds
+	// chips stores each chip's full X range for hover hit-testing.
+	chips []hoverBounds
 	// images stores each thumbnail rectangle for hit-testing.
 	images []ImageBounds
 	// pending holds uploads needed by the most recent render.
@@ -230,6 +264,43 @@ type Renderer struct {
 	// renderedSig is the image signature of the list rendered last, so the
 	// UI can schedule exactly one follow-up update after that frame.
 	renderedSig string
+	// hover is the attachment index whose chip is under the pointer, or -1.
+	// It lives here, next to the layout that resolves it, so hover has a
+	// single source of truth and never changes a chip's click target.
+	hover int
+}
+
+// SetHover marks the attachment index as hovered and reports whether that
+// changed the rendered state. The highlight is styling only, so widths and
+// heights are unaffected.
+func (r *Renderer) SetHover(index int) bool {
+	if index < 0 {
+		index = -1
+	}
+	if r.hover == index {
+		return false
+	}
+	r.hover = index
+	return true
+}
+
+// Hovered returns the attachment index under the pointer, or -1.
+func (r *Renderer) Hovered() int { return r.hover }
+
+// AttachmentAt resolves the attachment whose chip or thumbnail contains
+// (x, y) within the band, or -1 when the cell is empty or the "more" hint.
+func (r *Renderer) AttachmentAt(x, y int) int {
+	for _, b := range r.images {
+		if x >= b.X0 && x < b.X1 && y >= b.Y0 && y < b.Y1 {
+			return b.Index
+		}
+	}
+	for _, b := range r.chips {
+		if b.y == y && x >= b.startX && x < b.endX {
+			return b.index
+		}
+	}
+	return -1
 }
 
 // Render renders the attachment band. Each chip shows an icon and a
@@ -240,6 +311,7 @@ type Renderer struct {
 // removal is not possible.
 func (r *Renderer) Render(attachments []message.Attachment, deleting, showRemove bool, width int) string {
 	r.bounds = r.bounds[:0]
+	r.chips = r.chips[:0]
 	r.images = r.images[:0]
 	r.pending = r.pending[:0]
 	r.renderedSig = imageSig(attachments)
@@ -437,6 +509,7 @@ func (r *Renderer) layout(attachments []message.Attachment, deleting, showRemove
 				index:       i,
 				width:       blockW,
 				height:      rows + 1,
+				chipWidth:   captionW,
 				imageIndex:  i,
 				thumbX:      (blockW - cols) / 2,
 				thumbY:      0,
@@ -468,6 +541,7 @@ func (r *Renderer) layout(attachments []message.Attachment, deleting, showRemove
 				index:       i,
 				width:       captionW,
 				height:      1,
+				chipWidth:   captionW,
 				imageIndex:  -1,
 				removeRow:   0,
 				removeStart: removeStart,
@@ -552,6 +626,11 @@ func (r *Renderer) chip(att message.Attachment, index int, deleting, showRemove 
 	if !showRemove {
 		nameStyle = nameStyle.MarginRight(1)
 	}
+	if r.hover == index {
+		// Underline reuses the chip's own style: it marks the target
+		// without changing its geometry, so hover never shifts the band.
+		nameStyle = nameStyle.Underline(true)
+	}
 
 	trailingStr := ""
 	if deleting {
@@ -599,6 +678,14 @@ func (r *Renderer) recordBounds(blocks []block) {
 				X1:    x + b.thumbX + b.thumbCols,
 				Y0:    yOffset + b.thumbY,
 				Y1:    yOffset + b.thumbY + b.thumbRows,
+			})
+		}
+		if b.index >= 0 {
+			r.chips = append(r.chips, hoverBounds{
+				index:  b.index,
+				y:      yOffset + b.removeRow,
+				startX: x,
+				endX:   x + b.chipWidth,
 			})
 		}
 		if b.removeStart >= 0 && b.removeEnd > b.removeStart {

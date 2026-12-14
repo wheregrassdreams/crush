@@ -341,10 +341,9 @@ type UI struct {
 	// Editor components
 	textarea textarea.Model
 
-	// textareaMouseSelecting tracks whether a mouse selection gesture is
-	// currently in progress within the textarea (left button held after a
-	// click inside the textarea region).
-	textareaMouseSelecting bool
+	// composerMouse tracks the multi-click run and drag arming of the
+	// composer textarea. It is independent of the chat's click state.
+	composerMouse composerPointerState
 
 	// Active inline editor replaces the textarea when non-nil.
 	activeInline dialog.InlineEditor
@@ -1275,32 +1274,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Check if the click landed in the attachment band: a remove
-		// button deletes, an image thumbnail opens the preview overlay.
-		if m.activeInline == nil && msg.Button == uv.MouseLeft && m.attachments != nil && len(m.attachments.List()) > 0 {
-			relY := msg.Y - m.layout.editor.Min.Y
-			if relY >= 0 && relY < m.editorAttachmentsHeight() {
-				relX := msg.X - m.layout.editor.Min.X
-				removed, imageIndex := m.attachments.HandleClickAt(relX, relY)
-				if removed {
-					m.changeAttachments(func() bool { return true })
-					return m, tea.Batch(cmds...)
-				}
-				if imageIndex >= 0 {
-					cmds = append(cmds, m.openComposerImagePreview(imageIndex))
-					return m, tea.Batch(cmds...)
-				}
-			}
-		}
-
-		// Forward clicks within the textarea region to the textarea so it
-		// can position the cursor and start a selection.
-		if m.activeInline == nil {
-			if handled, cmd := m.forwardMouseToTextarea(msg); handled {
-				cmds = append(cmds, cmd)
-				return m, tea.Batch(cmds...)
-			}
-		}
+		// The composer textarea and attachment band are router regions, so
+		// their presses never reach this legacy path.
 
 		switch m.state {
 		case uiChat:
@@ -1329,8 +1304,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// claims the motion, so nothing beneath it highlights. An active
 		// selection drag owns the motion instead: routing it to hover would
 		// steal the drag from the chat or the textarea.
-		selecting := (m.chat != nil && m.chat.IsDragging()) ||
-			(m.activeInline == nil && m.textareaMouseSelecting)
+		selecting := m.chat != nil && m.chat.IsDragging()
 		wantsMotion := m.mouseHover || m.dialog.HasDialogs() || m.completionsOpen
 		if !selecting && wantsMotion {
 			if handled, _ := m.router().Motion(tea.Mouse(msg)); handled {
@@ -1374,15 +1348,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					clickable.SetHover(msg.X, msg.Y)
 				}
 			}
-		}
-
-		// While a mouse selection is in progress in the textarea, forward
-		// motion events to it and skip chat drag handling.
-		if m.activeInline == nil && m.textareaMouseSelecting {
-			if handled, cmd := m.forwardMouseToTextarea(msg); handled {
-				cmds = append(cmds, cmd)
-			}
-			return m, tea.Batch(cmds...)
 		}
 
 		switch m.state {
@@ -1453,15 +1418,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, tea.Batch(cmds...)
 				}
 			}
-		}
-
-		// End any in-progress textarea mouse selection.
-		if m.activeInline == nil && m.textareaMouseSelecting {
-			m.textareaMouseSelecting = false
-			if handled, cmd := m.forwardMouseToTextarea(msg); handled {
-				cmds = append(cmds, cmd)
-			}
-			return m, tea.Batch(cmds...)
 		}
 
 		switch m.state {
@@ -3574,7 +3530,9 @@ func (m *UI) viewMouseMode() tea.MouseMode {
 // registerMouseRegions publishes the pointer targets of this frame in paint
 // order. Only the surfaces migrated to the router are registered; widgets
 // that still own their mouse handling (chat text selection, image regions,
-// question compositors) keep using the legacy paths.
+// question compositors) keep using the legacy paths. The composer textarea
+// and its attachment band are migrated, so their press capture cannot leak
+// into the chat.
 func (m *UI) registerMouseRegions(screen image.Rectangle) {
 	r := m.router()
 	r.BeginFrame()
@@ -3583,6 +3541,7 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 		m.registerSidebarMouseRegions(r)
 	}
 	m.registerChatScrollbarRegion(r)
+	m.registerComposerMouseRegions(r)
 
 	if m.state == uiChat && m.chat != nil && m.backToBottomVisible() {
 		r.Push(mouse.Region{
@@ -4651,54 +4610,6 @@ func (m *UI) handleTextareaHeightChange(prevHeight int) tea.Cmd {
 // the textarea height changed as a result.
 func (m *UI) updateTextarea(msg tea.Msg) tea.Cmd {
 	return m.updateTextareaWithPrevHeight(msg, m.textarea.Height())
-}
-
-// forwardMouseToTextarea forwards a mouse event to the textarea with
-// coordinates translated into the textarea's local space. It reports whether
-// the event landed within the textarea's rendered region and was forwarded.
-func (m *UI) forwardMouseToTextarea(msg tea.MouseMsg) (bool, tea.Cmd) {
-	mouse := msg.Mouse()
-
-	// The textarea is rendered inside layout.editor below the attachment
-	// band. renderEditorView always reserves at least one row for it (an
-	// empty line when there are none), and image thumbnails can make the
-	// band taller.
-	origin := image.Pt(m.layout.editor.Min.X, m.layout.editor.Min.Y+m.editorAttachmentsHeight())
-
-	// The textarea occupies its own height starting at the origin.
-	area := image.Rectangle{Min: origin, Max: origin.Add(image.Pt(m.layout.editor.Dx(), m.textarea.Height()))}
-	if !image.Pt(mouse.X, mouse.Y).In(area) {
-		return false, nil
-	}
-
-	rel := tea.Mouse{
-		X:      mouse.X - origin.X,
-		Y:      mouse.Y - origin.Y,
-		Button: mouse.Button,
-		Mod:    mouse.Mod,
-	}
-
-	switch msg.(type) {
-	case tea.MouseClickMsg:
-		if rel.Button != uv.MouseLeft {
-			return false, nil
-		}
-		m.textareaMouseSelecting = true
-		m.textarea.BeginSelection(rel.X, rel.Y)
-		return true, nil
-	case tea.MouseMotionMsg:
-		if !m.textareaMouseSelecting {
-			return true, nil
-		}
-		m.textarea.ExtendSelection(rel.X, rel.Y)
-		return true, nil
-	case tea.MouseReleaseMsg:
-		m.textarea.EndSelection()
-		m.textareaMouseSelecting = false
-		return true, nil
-	default:
-		return false, nil
-	}
 }
 
 // updateTextareaWithPrevHeight is for cases when the height of the layout may

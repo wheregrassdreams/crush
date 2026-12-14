@@ -1,6 +1,7 @@
 package model
 
 import (
+	"image"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -19,6 +20,9 @@ func newSelectionTestUI() *UI {
 		attachments.Keymap{},
 	)
 	u.updateLayoutAndSize()
+	// Publish the composer regions the way a painted frame does; the router
+	// only knows the targets registered for the current frame.
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
 	return u
 }
 
@@ -77,14 +81,14 @@ func TestTextareaMouseSelection(t *testing.T) {
 	y := u.layout.editor.Min.Y + 1
 
 	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{X: startX, Y: y, Button: uv.MouseLeft}))
-	require.True(t, u.textareaMouseSelecting)
+	require.True(t, u.composerMouse.dragging)
 
 	// Drag a few cells to the right.
 	_, _ = u.Update(tea.MouseMotionMsg(tea.Mouse{X: startX + 5, Y: y, Button: uv.MouseLeft}))
 
 	// Release to end the gesture.
 	_, _ = u.Update(tea.MouseReleaseMsg(tea.Mouse{X: startX + 5, Y: y, Button: uv.MouseLeft}))
-	require.False(t, u.textareaMouseSelecting)
+	require.False(t, u.composerMouse.dragging)
 
 	require.True(t, u.textarea.HasSelection())
 	require.Equal(t, "hello", u.textarea.SelectedText())
@@ -106,6 +110,6 @@ func TestTextareaMouseClickOutsideDoesNotSelect(t *testing.T) {
 		Button: uv.MouseLeft,
 	}))
 
-	require.False(t, u.textareaMouseSelecting)
+	require.False(t, u.composerMouse.dragging)
 	require.False(t, u.textarea.HasSelection())
 }

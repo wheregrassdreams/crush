@@ -1,6 +1,7 @@
 package model
 
 import (
+	"image"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -30,6 +31,7 @@ func newAttachmentClickTestUI(t *testing.T) (*UI, int) {
 	u.updateLayoutAndSize()
 	require.True(t, u.attachments.Update(message.Attachment{FileName: "test.txt"}))
 	_ = u.attachments.Render(u.layout.editor.Dx())
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
 
 	for x := range u.layout.editor.Dx() {
 		if renderer.HitTestRemove(u.attachments.List(), x) == 0 {

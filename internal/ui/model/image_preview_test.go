@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/base64"
+	"image"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -211,6 +212,14 @@ func TestComposerImageClickOpensPreview(t *testing.T) {
 		}
 	}
 	require.True(t, found, "the composer thumbnail must have a clickable rect")
+	u.mouseHover = true
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
+
+	// Hovering the thumbnail highlights it and must not change the click.
+	_, _ = u.Update(tea.MouseMotionMsg(tea.Mouse{
+		X: u.layout.editor.Min.X + relX,
+		Y: u.layout.editor.Min.Y + relY,
+	}))
 
 	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{
 		X:      u.layout.editor.Min.X + relX,
