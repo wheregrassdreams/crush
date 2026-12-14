@@ -272,8 +272,11 @@ func (r *ListRegion) ScrollbarRect(area image.Rectangle) image.Rectangle {
 	if area.Empty() || !r.geo.Visible() {
 		return image.Rectangle{}
 	}
-	height := min(r.geo.Height, area.Dy())
-	return image.Rect(area.Max.X-1, area.Min.Y, area.Max.X, area.Min.Y+height)
+	bar := r.geo.Rect(image.Pt(area.Max.X-1, area.Min.Y))
+	if bar.Dy() > area.Dy() {
+		bar.Max.Y = area.Min.Y + area.Dy()
+	}
+	return bar
 }
 
 // HandleClick consumes a click on the scrollbar: pressing the thumb starts a
@@ -286,14 +289,17 @@ func (r *ListRegion) HandleClick(l *list.List, area image.Rectangle, msg tea.Mou
 		return false
 	}
 	row := msg.Y - bar.Min.Y
-	if r.geo.ThumbContains(row) {
+	switch r.geo.HitTest(0, row) {
+	case common.ScrollbarHitThumb:
 		r.dragging = true
 		r.grab = row - r.geo.ThumbTop
-		return true
-	}
-	r.dragging = false
-	if direction := r.geo.PageDirection(row); direction != 0 {
-		l.ScrollBy(direction * max(1, r.geo.ViewportSize))
+	case common.ScrollbarHitTrack:
+		r.dragging = false
+		if direction := r.geo.PageDirection(row); direction != 0 {
+			l.ScrollBy(direction * max(1, r.geo.ViewportSize))
+		}
+	default:
+		return false
 	}
 	return true
 }
@@ -311,7 +317,10 @@ func (r *ListRegion) HandleMotion(l *list.List, area image.Rectangle, msg tea.Mo
 	}
 
 	bar := r.ScrollbarRect(area)
-	r.hovered = !bar.Empty() && image.Pt(msg.X, msg.Y).In(bar)
+	r.hovered = false
+	if !bar.Empty() && image.Pt(msg.X, msg.Y).In(bar) {
+		r.hovered = r.geo.HitTest(0, msg.Y-bar.Min.Y) != common.ScrollbarHitNone
+	}
 	if r.hovered {
 		l.ClearHover()
 		return true

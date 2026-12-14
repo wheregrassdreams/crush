@@ -178,10 +178,7 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 		geo := common.NewScrollbarGeometry(contentHeight, totalLines, contentHeight, m.sidebarOffset)
 		if geo.Visible() {
 			m.sidebarScrollbarGeo = geo
-			m.sidebarScrollbarArea = image.Rectangle{
-				Min: image.Point{X: area.Max.X - 1, Y: contentRect.Min.Y},
-				Max: image.Point{X: area.Max.X, Y: contentRect.Min.Y + geo.Height},
-			}
+			m.sidebarScrollbarArea = geo.Rect(image.Pt(area.Max.X-1, contentRect.Min.Y))
 			scrollbar := common.ScrollbarGeometryRows(
 				m.com.Styles,
 				geo,
@@ -219,14 +216,17 @@ func (m *UI) SidebarScrollbarPress(y int) {
 	if !m.sidebarScrollbarGeo.Visible() {
 		return
 	}
-	if m.sidebarScrollbarGeo.ThumbContains(y) {
+	switch m.sidebarScrollbarGeo.HitTest(0, y) {
+	case common.ScrollbarHitThumb:
 		m.sidebarScrollbarDragging = true
 		m.sidebarScrollbarGrab = y - m.sidebarScrollbarGeo.ThumbTop
-		return
-	}
-	m.sidebarScrollbarDragging = false
-	if direction := m.sidebarScrollbarGeo.PageDirection(y); direction != 0 {
-		m.setSidebarScrollOffset(m.sidebarOffset + direction*max(1, m.sidebarScrollbarGeo.ViewportSize))
+	case common.ScrollbarHitTrack:
+		m.sidebarScrollbarDragging = false
+		if direction := m.sidebarScrollbarGeo.PageDirection(y); direction != 0 {
+			m.setSidebarScrollOffset(m.sidebarOffset + direction*max(1, m.sidebarScrollbarGeo.ViewportSize))
+		}
+	default:
+		m.sidebarScrollbarDragging = false
 	}
 }
 

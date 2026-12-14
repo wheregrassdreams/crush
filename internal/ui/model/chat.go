@@ -271,10 +271,7 @@ func (m *Chat) Draw(scr uv.Screen, area uv.Rectangle) {
 		geo := common.NewScrollbarGeometry(listHeight, m.list.TotalHeight()-1, listHeight, m.list.Offset())
 		if geo.Visible() {
 			m.scrollbarGeo = geo
-			m.scrollbarArea = image.Rectangle{
-				Min: image.Point{X: area.Max.X - m.scrollbarCols(), Y: area.Min.Y},
-				Max: image.Point{X: area.Max.X, Y: area.Min.Y + geo.Height},
-			}
+			m.scrollbarArea = geo.Rect(image.Pt(area.Max.X-m.scrollbarCols(), area.Min.Y))
 			scrollbar := common.ScrollbarGeometryRows(
 				m.com.Styles,
 				geo,
@@ -433,14 +430,17 @@ func (m *Chat) ScrollbarPress(y int) {
 		return
 	}
 	m.showScrollbar()
-	if m.scrollbarGeo.ThumbContains(y) {
+	switch m.scrollbarGeo.HitTest(0, y) {
+	case common.ScrollbarHitThumb:
 		m.scrollbarDragging = true
 		m.scrollbarGrab = y - m.scrollbarGeo.ThumbTop
-		return
-	}
-	m.scrollbarDragging = false
-	if direction := m.scrollbarGeo.PageDirection(y); direction != 0 {
-		m.ScrollBy(direction * m.scrollbarPage())
+	case common.ScrollbarHitTrack:
+		m.scrollbarDragging = false
+		if direction := m.scrollbarGeo.PageDirection(y); direction != 0 {
+			m.ScrollBy(direction * m.scrollbarPage())
+		}
+	default:
+		m.scrollbarDragging = false
 	}
 }
 

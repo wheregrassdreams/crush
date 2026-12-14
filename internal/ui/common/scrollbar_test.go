@@ -1,6 +1,7 @@
 package common
 
 import (
+	"image"
 	"strings"
 	"testing"
 
@@ -121,6 +122,70 @@ func TestScrollbarGeometry_PageDirection(t *testing.T) {
 
 	invisible := NewScrollbarGeometry(20, 5, 10, 0)
 	require.Zero(t, invisible.PageDirection(0))
+}
+
+func TestScrollbarGeometry_RectAndThumbRect(t *testing.T) {
+	t.Parallel()
+
+	g := NewScrollbarGeometry(20, 100, 10, 45)
+	origin := image.Pt(79, 4)
+	require.Equal(t, image.Rect(79, 4, 80, 24), g.Rect(origin))
+	require.Equal(t, image.Rect(79, 13, 80, 15), g.ThumbRect(origin))
+	require.Equal(t, image.Rect(79, 13, 80, 15), g.Thumb().Add(origin))
+
+	invisible := NewScrollbarGeometry(20, 5, 10, 0)
+	require.True(t, invisible.Rect(origin).Empty())
+	require.True(t, invisible.ThumbRect(origin).Empty())
+}
+
+func TestScrollbarGeometry_HitTest(t *testing.T) {
+	t.Parallel()
+
+	g := NewScrollbarGeometry(20, 100, 10, 45) // thumb rows 9..10
+	require.Equal(t, ScrollbarHitNone, g.HitTest(-1, 0), "left of the track")
+	require.Equal(t, ScrollbarHitNone, g.HitTest(0, -1), "above the track")
+	require.Equal(t, ScrollbarHitNone, g.HitTest(0, g.Height), "below the track")
+	require.Equal(t, ScrollbarHitNone, g.HitTest(1, 0), "right of the track")
+	require.Equal(t, ScrollbarHitThumb, g.HitTest(0, 9))
+	require.Equal(t, ScrollbarHitThumb, g.HitTest(0, 10))
+	require.Equal(t, ScrollbarHitTrack, g.HitTest(0, 8))
+	require.Equal(t, ScrollbarHitTrack, g.HitTest(0, 11))
+	require.Equal(t, ScrollbarHitTrack, g.HitTest(0, g.Height-1))
+
+	invisible := NewScrollbarGeometry(20, 5, 10, 0)
+	for y := range 20 {
+		require.Equal(t, ScrollbarHitNone, invisible.HitTest(0, y),
+			"an invisible bar must not claim pointer hits")
+	}
+}
+
+func TestScrollbarGeometry_DragAnchorMapsProportionally(t *testing.T) {
+	t.Parallel()
+
+	// height 20, content 100, viewport 10: thumbSize 2, trackSpace 18,
+	// maxOffset 90. Grab the thumb at row 10 while its top is 9, so the
+	// grab anchor is 1 row below the top.
+	g := NewScrollbarGeometry(20, 100, 10, 45)
+	require.Equal(t, 9, g.ThumbTop)
+	const grab = 1
+
+	cases := []struct {
+		pointerY int
+		want     int
+	}{
+		{pointerY: 0, want: 0}, // dragging above the top clamps to the start
+		{pointerY: grab, want: 0},
+		{pointerY: 10, want: 45},  // back to the original row restores the offset
+		{pointerY: 19, want: 90},  // dragging to the last row reaches the end
+		{pointerY: 100, want: 90}, // past the bottom clamps to the end
+	}
+	for _, tc := range cases {
+		got := g.OffsetForThumbTop(tc.pointerY - grab)
+		require.Equalf(t, tc.want, got, "pointer row %d", tc.pointerY)
+		back := NewScrollbarGeometry(20, 100, 10, got)
+		require.Equalf(t, min(max(tc.pointerY-grab, 0), g.TrackSpace()), back.ThumbTop,
+			"pointer row %d must round-trip to the same thumb row", tc.pointerY)
+	}
 }
 
 func TestScrollbar_StableRendering(t *testing.T) {

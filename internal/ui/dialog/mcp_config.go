@@ -555,8 +555,11 @@ func (m *MCPConfig) scrollbarRect() image.Rectangle {
 	if m.rowsArea.Empty() || !m.scrollbar.Visible() {
 		return image.Rectangle{}
 	}
-	height := min(m.scrollbar.Height, m.rowsArea.Dy())
-	return image.Rect(m.rowsArea.Max.X-1, m.rowsArea.Min.Y, m.rowsArea.Max.X, m.rowsArea.Min.Y+height)
+	bar := m.scrollbar.Rect(image.Pt(m.rowsArea.Max.X-1, m.rowsArea.Min.Y))
+	if bar.Dy() > m.rowsArea.Dy() {
+		bar.Max.Y = m.rowsArea.Min.Y + m.rowsArea.Dy()
+	}
+	return bar
 }
 
 // handleScrollbarClick consumes a click on the scrollbar: pressing the thumb
@@ -568,14 +571,17 @@ func (m *MCPConfig) handleScrollbarClick(p image.Point) bool {
 		return false
 	}
 	row := p.Y - bar.Min.Y
-	if m.scrollbar.ThumbContains(row) {
+	switch m.scrollbar.HitTest(0, row) {
+	case common.ScrollbarHitThumb:
 		m.scrollDragging = true
 		m.scrollGrab = row - m.scrollbar.ThumbTop
-		return true
-	}
-	m.scrollDragging = false
-	if direction := m.scrollbar.PageDirection(row); direction != 0 {
-		m.scrollBy(direction * max(1, m.scrollbar.ViewportSize))
+	case common.ScrollbarHitTrack:
+		m.scrollDragging = false
+		if direction := m.scrollbar.PageDirection(row); direction != 0 {
+			m.scrollBy(direction * max(1, m.scrollbar.ViewportSize))
+		}
+	default:
+		return false
 	}
 	return true
 }

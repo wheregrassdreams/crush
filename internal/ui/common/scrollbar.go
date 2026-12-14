@@ -81,6 +81,13 @@ func (g ScrollbarGeometry) Track() image.Rectangle {
 	return image.Rect(0, 0, 1, g.Height)
 }
 
+// Rect returns the screen rectangle of the track for a bar whose top-left
+// cell is origin. The rectangle is one column wide, exactly Height rows
+// tall, and empty when the bar is not visible.
+func (g ScrollbarGeometry) Rect(origin image.Point) image.Rectangle {
+	return g.Track().Add(origin)
+}
+
 // Thumb returns the thumb rectangle in local coordinates (one column wide,
 // positioned on the track).
 func (g ScrollbarGeometry) Thumb() image.Rectangle {
@@ -88,6 +95,38 @@ func (g ScrollbarGeometry) Thumb() image.Rectangle {
 		return image.Rectangle{}
 	}
 	return image.Rect(0, g.ThumbTop, 1, g.ThumbTop+g.ThumbSize)
+}
+
+// ThumbRect returns the screen rectangle of the thumb for a bar whose
+// top-left cell is origin.
+func (g ScrollbarGeometry) ThumbRect(origin image.Point) image.Rectangle {
+	return g.Thumb().Add(origin)
+}
+
+// ScrollbarHit classifies what part of a scrollbar a pointer cell hits.
+type ScrollbarHit uint8
+
+const (
+	// ScrollbarHitNone is a cell outside the painted track.
+	ScrollbarHitNone ScrollbarHit = iota
+	// ScrollbarHitTrack is a cell on the track outside the thumb.
+	ScrollbarHitTrack
+	// ScrollbarHitThumb is a cell covered by the thumb.
+	ScrollbarHitThumb
+)
+
+// HitTest classifies the pointer cell (x, y) in the bar's local coordinate
+// space, where (0, 0) is the track's top-left cell. It reports
+// [ScrollbarHitThumb] on the thumb, [ScrollbarHitTrack] on the rest of the
+// track, and [ScrollbarHitNone] outside an invisible or one-column bar.
+func (g ScrollbarGeometry) HitTest(x, y int) ScrollbarHit {
+	if !g.Visible() || x != 0 || y < 0 || y >= g.Height {
+		return ScrollbarHitNone
+	}
+	if g.ThumbContains(y) {
+		return ScrollbarHitThumb
+	}
+	return ScrollbarHitTrack
 }
 
 // ThumbContains reports whether track row y is covered by the thumb.
