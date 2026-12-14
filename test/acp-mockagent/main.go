@@ -91,7 +91,10 @@ type session struct {
 	systemPrompt string
 	// mcpCount is how many servers session/new handed the agent. The
 	// prompt echo exposes it so a test can assert the client payload.
-	mcpCount  int
+	mcpCount int
+	// resumed records that the client reattached with session/resume, which
+	// exercises the path DSH uses instead of session/load.
+	resumed   bool
 	updatedAt time.Time
 	// transcript is what session/load replays.
 	transcript []entry
@@ -110,6 +113,12 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 	caps := acp.SessionCapabilities{
 		List: &acp.SessionListCapabilities{},
 	}
+	// ACP_MOCK_RESUME_ONLY makes the agent look like DSH: it can reattach
+	// with session/resume but cannot replay a transcript with session/load.
+	resumeOnly := os.Getenv("ACP_MOCK_RESUME_ONLY") == "1"
+	if resumeOnly {
+		caps.Resume = &acp.SessionResumeCapabilities{}
+	}
 	// ACP_MOCK_NO_SYSTEM_PROMPT makes the agent look like one that does
 	// not advertise systemPrompt, so the client-side gate can be tested.
 	if os.Getenv("ACP_MOCK_NO_SYSTEM_PROMPT") == "" {
@@ -120,7 +129,7 @@ func (a *agent) Initialize(_ context.Context, params acp.InitializeRequest) (acp
 		Meta:            initializeMeta,
 		AgentInfo:       &acp.Implementation{Name: agentName, Version: "0.1.0"},
 		AgentCapabilities: acp.AgentCapabilities{
-			LoadSession:         true,
+			LoadSession:         !resumeOnly,
 			SessionCapabilities: caps,
 			// Image prompts are an agent capability: clients read it to
 			// decide between image blocks and a textual path fallback.
@@ -287,6 +296,14 @@ func (a *agent) LoadSession(ctx context.Context, params acp.LoadSessionRequest) 
 }
 
 func (a *agent) ResumeSession(ctx context.Context, params acp.ResumeSessionRequest) (acp.ResumeSessionResponse, error) {
+	a.mu.Lock()
+	if s := a.sessions[string(params.SessionId)]; s != nil {
+		s.resumed = true
+		// Per spec a resume re-applies the complete MCP list for the session.
+		s.mcpCount = len(params.McpServers)
+		s.updatedAt = time.Now()
+	}
+	a.mu.Unlock()
 	return acp.ResumeSessionResponse{}, nil
 }
 
@@ -381,9 +398,11 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	model, mode := modelName, "code"
 	systemPrompt := ""
 	mcpCount := 0
+	resumed := false
 	if sess != nil {
 		model, mode, systemPrompt = sess.model, sess.mode, sess.systemPrompt
 		mcpCount = sess.mcpCount
+		resumed = sess.resumed
 	}
 	a.mu.Unlock()
 
@@ -412,6 +431,9 @@ func (a *agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	// it. A gateway failure still gets the probe, so the assertion does not
 	// depend on the model being reachable.
 	if metaEcho {
+		if resumed {
+			answer = "[resumed=1] " + answer
+		}
 		answer = "[mcp=" + fmt.Sprintf("%d", mcpCount) + "] " + answer
 		answer = "[sysprompt=" + systemPromptProbe(systemPrompt) + "] " + answer
 		answer = "[images=" + fmt.Sprintf("%d", imageCount) + "] " + answer

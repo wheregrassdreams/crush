@@ -12,11 +12,31 @@ the cutover was done and what was deliberately left behind.
 
 ## Running it
 
-The TUI needs an ACP agent binary. Pick one of:
+The TUI needs an ACP agent. The first agent this fork targets is
+[DeepSeek Harness](https://deepseek.ai) (DSH), whose ACP server lives behind
+the `acp` profile. With no arguments, `crush acp` runs
+`dsh --profile acp` in the current directory:
+
+```sh
+# DSH with the current directory as the workspace.
+crush acp
+
+# Same, spelled out; the workspace is a positional argument like `toad acp`.
+crush acp "dsh --profile acp" /path/to/workspace
+
+# Any other ACP agent works too.
+crush acp /path/to/agent --agent-flag
+```
+
+Alternatively, point the TUI at an agent explicitly:
 
 ```sh
 # Flag.
 crush --acp-agent /path/to/agent
+
+# A bare `dsh` is expanded to `dsh --profile acp`; import it once, then pick
+# a model in the UI (`ctrl+l`) when the profile's default route has no key.
+crush --acp-agent dsh
 
 # Environment variable (useful for terminals and CI).
 CRUSH_ACP_AGENT=/path/to/agent crush
@@ -27,7 +47,9 @@ CRUSH_ACP_AGENT=/path/to/agent crush
 
 Extra agent arguments can be passed with repeated `--acp-agent-arg`, or with
 `CRUSH_ACP_AGENT_ARGS` (whitespace-separated) when the binary comes from the
-environment.
+environment. For DSH specifically, the profile's default model route may need
+credentials; choose a working model from the model picker and the selection is
+scoped to that session.
 
 Other useful flags:
 
@@ -50,9 +72,10 @@ CRUSH_ACP_AGENT=/tmp/acp-mockagent ./crush
 
 - **The TUI.** Chat rendering, markdown, diffs, attachments, themes,
   keybindings, sidebar, status line and the command palette.
-- **Sessions.** Listing, loading, renaming and deleting sessions through
-  `session/list`, `session/load` and `session/delete`. The agent owns the
-  session store.
+- **Sessions.** Listing, loading and resuming sessions through
+  `session/list`, `session/load` and `session/resume` (agents such as DSH
+  support the latter without replaying history); renaming and deleting use
+  the agent's advertised session methods. The agent owns the session store.
 - **Permissions.** `session/request_permission` prompts, permission modes and
   per-session allow-lists.
 - **Model and mode picker.** The agent's `configOptions` from `session/new`

@@ -143,6 +143,14 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 		opt(c)
 	}
 
+	// Resolve a bare command name before starting so a missing agent reports
+	// the binary, not an opaque stdio failure after the handshake begins.
+	if !strings.ContainsAny(agentPath, `/\`) {
+		if _, err := exec.LookPath(agentPath); err != nil {
+			return nil, fmt.Errorf("find ACP agent %q: %w", agentPath, err)
+		}
+	}
+
 	cmd := exec.CommandContext(ctx, agentPath, args...)
 	cmd.Stderr = os.Stderr
 
@@ -308,6 +316,27 @@ func (c *Client) LoadSessionReplay(ctx context.Context, req acp.LoadSessionReque
 	}
 	c.clearPermissionCancel(req.SessionId)
 	return resp, capture.updates, nil
+}
+
+// ResumeSession reattaches to a session the agent already knows about,
+// without replaying its transcript. Agents that advertise
+// sessionCapabilities.resume (DSH, for example) use this instead of
+// session/load. The live update channel is registered before the call, so
+// updates sent right after the response are not lost.
+func (c *Client) ResumeSession(ctx context.Context, req acp.ResumeSessionRequest) (acp.ResumeSessionResponse, error) {
+	c.sessMu.Lock()
+	if _, ok := c.sessionChs[req.SessionId]; !ok {
+		c.sessionChs[req.SessionId] = make(chan acp.SessionUpdate, 64)
+	}
+	c.sessMu.Unlock()
+
+	resp, err := c.conn.ResumeSession(ctx, req)
+	if err != nil {
+		return acp.ResumeSessionResponse{}, fmt.Errorf("resume session: %w", err)
+	}
+	c.clearPermissionCancel(req.SessionId)
+	c.log.Info("ACP client: resumed session", "sessionId", req.SessionId)
+	return resp, nil
 }
 
 // SetMode switches the session to another agent-advertised mode.

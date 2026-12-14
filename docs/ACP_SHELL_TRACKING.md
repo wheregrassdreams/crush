@@ -636,6 +636,46 @@ Result: `870e592` → `fff25cf` (docs) → `cc0c695` (V1). `fff25cf` repeats the
 `870e592` message; reword during the final history cleanup. Never force-push;
 the fork is local-only.
 
+## Post-cutover: hooking up DSH
+
+DSH is the first real agent this frontend targets. Its ACP server is a
+profile (`dsh --profile acp`), it requires an absolute `cwd` on
+`session/new`, and it advertises `session/resume` instead of
+`session/load`. The integration slice:
+
+- `crush acp [agent-command] [workspace]` launches the TUI the way
+  `toad acp "dsh --profile acp" /path/to/workspace` does. With no arguments
+  it runs `dsh --profile acp` in the current directory. One positional
+  argument is a command unless it names an existing directory.
+- A bare `dsh` passed to `--acp-agent`, `CRUSH_ACP_AGENT` or
+  `options.acp.agent` is expanded to `dsh --profile acp`; an explicit
+  `--profile` always wins.
+- `Capabilities.ResumeSession` records `sessionCapabilities.resume`.
+  `ensureLoaded` now prefers `session/load` when advertised, otherwise
+  `session/resume`, and only then falls back to "loaded with no history".
+  Resume sends the same `cwd`, MCP list and append-only system prompt as
+  load, folds the returned config options and mode, and starts the update
+  pump.
+- `resumeCommand` preserves `--cwd`, so a terminal-initiated restart keeps
+  the project directory.
+- The mock agent gained `ACP_MOCK_RESUME_ONLY=1` and a `[resumed=1]` echo,
+  so the resume-only path has a protocol-level test. The dsh path itself
+  was verified end to end against `dsh --profile acp`: handshake, a prompt
+  after switching the model to `magpie/auto/deepseek-v4.1-flash`, process
+  restart, `session/list`, `session/resume`, and a second prompt in the
+  same session.
+- DSH's profile still defaults to `deepseek-official`; without a
+  `DEEPSEEK_API_KEY` the first turn fails until a working model is picked
+  (`ctrl+l`). Patching the profile's `acp` config is the durable fix; the
+  frontend only reflects the agent's advertisement.
+
+Verified: `go build .`; `go vet` on `cmd`, `acpclient` and `workspace`;
+`go test ./internal/cmd ./internal/acpclient`; the workspace suite with
+`ACP_ECHO_AGENT=/tmp/acp-mockagent-v4` (the only failure was the mock
+gateway at `127.0.0.1:3425` being down, unrelated to this change); pty
+boots of `crush acp`, `crush --acp-agent dsh` and `crush acp --cwd /tmp`
+all render `via deepseek-harness-acp`; `gofmt -l` clean on changed files.
+
 ## Per-slice checklist
 
 Copy this block per slice when starting.

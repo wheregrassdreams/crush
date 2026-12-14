@@ -62,7 +62,13 @@ var rootCmd = &cobra.Command{
 	Short: "A terminal-first AI assistant for software development",
 	Long:  "A glamorous, terminal-first AI assistant for software development and adjacent tasks",
 	Example: `
-# Run the TUI against an external ACP agent
+# Run the TUI against DSH's ACP profile in the current directory
+crush acp
+
+# Run the TUI against an external ACP agent and workspace
+crush acp "dsh --profile acp" /path/to/workspace
+
+# Run the TUI against an external ACP agent directly
 crush --acp-agent /path/to/agent
 
 # Run with debug logging in a specific directory
@@ -78,69 +84,75 @@ crush --session {session-id}
 crush --continue
   `,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Bail out before loading config or reporting anything when there is
-		// no terminal to draw on, e.g. package manager validators that run
-		// the binary with redirected streams and no console.
-		if !hasTerminal(term.IsTerminal, os.Stdin.Fd(), os.Stdout.Fd()) {
-			fmt.Fprintln(cmd.ErrOrStderr(), "Crush needs an interactive terminal.")
-			return nil
-		}
+		return runTUI(cmd)
+	},
+}
 
-		sessionID, _ := cmd.Flags().GetString("session")
-		continueLast, _ := cmd.Flags().GetBool("continue")
+// runTUI boots the Bubble Tea frontend against the workspace selected by the
+// command's flags. Both the root command and `crush acp` end up here.
+func runTUI(cmd *cobra.Command) error {
+	// Bail out before loading config or reporting anything when there is
+	// no terminal to draw on, e.g. package manager validators that run
+	// the binary with redirected streams and no console.
+	if !hasTerminal(term.IsTerminal, os.Stdin.Fd(), os.Stdout.Fd()) {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Crush needs an interactive terminal.")
+		return nil
+	}
 
-		ws, cleanup, err := setupWorkspaceWithProgressBar(cmd)
+	sessionID, _ := cmd.Flags().GetString("session")
+	continueLast, _ := cmd.Flags().GetBool("continue")
+
+	ws, cleanup, err := setupWorkspaceWithProgressBar(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if sessionID != "" {
+		sess, err := resolveWorkspaceSessionID(cmd.Context(), ws, sessionID)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
+		sessionID = sess.ID
+	}
 
-		if sessionID != "" {
-			sess, err := resolveWorkspaceSessionID(cmd.Context(), ws, sessionID)
-			if err != nil {
-				return err
-			}
-			sessionID = sess.ID
-		}
+	com := common.DefaultCommon(ws)
+	model := ui.New(com, sessionID, continueLast)
+	model.SetResumeCommand(resumeCommand(cmd))
 
-		com := common.DefaultCommon(ws)
-		model := ui.New(com, sessionID, continueLast)
-		model.SetResumeCommand(resumeCommand(cmd))
+	inputFilter := ui.NewFilter()
+	var env uv.Environ = os.Environ()
+	if resumeToken != "" {
+		env = append(env, ansi.ProgramResumeTokenEnv+"="+resumeToken)
+	}
+	// Don't leak the errors to the TUI
+	browser.Stderr = nil
+	browser.Stdout = nil
+	program := tea.NewProgram(
+		model,
+		tea.WithEnvironment(env),
+		tea.WithContext(cmd.Context()),
+		tea.WithFilter(inputFilter.Filter),
+	)
+	model.SetProgram(program)
+	go ws.Subscribe(program)
 
-		inputFilter := ui.NewFilter()
-		var env uv.Environ = os.Environ()
-		if resumeToken != "" {
-			env = append(env, ansi.ProgramResumeTokenEnv+"="+resumeToken)
-		}
-		// Don't leak the errors to the TUI
-		browser.Stderr = nil
-		browser.Stdout = nil
-		program := tea.NewProgram(
-			model,
-			tea.WithEnvironment(env),
-			tea.WithContext(cmd.Context()),
-			tea.WithFilter(inputFilter.Filter),
-		)
-		model.SetProgram(program)
-		go ws.Subscribe(program)
-
-		restoreStderr, err := detachStderr()
-		if err != nil {
-			slog.Warn("Failed to detach stderr from the terminal", "error", err)
-		}
-		_, err = program.Run()
-		restoreStderr()
-		if err != nil {
-			slog.Error("TUI run error", "error", err)
-			return errors.New("Crush crashed. If metrics are enabled, we were notified about it. If you'd like to report it, please copy the stacktrace above and open an issue at https://github.com/charmbracelet/crush/issues/new?template=bug.yml") //nolint:staticcheck
-		}
-		var banner config.ExitBanner
-		if cfg := com.Config(); cfg != nil {
-			banner = cfg.Options.TUI.ExitBanner
-		}
-		printSessionResume(model, com.Styles, banner)
-		return nil
-	},
+	restoreStderr, err := detachStderr()
+	if err != nil {
+		slog.Warn("Failed to detach stderr from the terminal", "error", err)
+	}
+	_, err = program.Run()
+	restoreStderr()
+	if err != nil {
+		slog.Error("TUI run error", "error", err)
+		return errors.New("Crush crashed. If metrics are enabled, we were notified about it. If you'd like to report it, please copy the stacktrace above and open an issue at https://github.com/charmbracelet/crush/issues/new?template=bug.yml") //nolint:staticcheck
+	}
+	var banner config.ExitBanner
+	if cfg := com.Config(); cfg != nil {
+		banner = cfg.Options.TUI.ExitBanner
+	}
+	printSessionResume(model, com.Styles, banner)
+	return nil
 }
 
 var heartbit = lipgloss.NewStyle().Foreground(tone.Dolly).SetString(`
@@ -204,6 +216,9 @@ func resumeCommand(cmd *cobra.Command) []string {
 			dataDir = abs
 		}
 		args = append(args, "--data-dir", dataDir)
+	}
+	if cwd, _ := cmd.Flags().GetString("cwd"); cwd != "" {
+		args = append(args, "--cwd", cwd)
 	}
 	// A resumed TUI must keep running against the same external agent;
 	// without this the relaunch falls back to Crush's own local runtime.
@@ -358,6 +373,12 @@ func setupWorkspace(cmd *cobra.Command) (workspace.Workspace, func(), error) {
 // argument source wins too, with --acp-agent-arg and CRUSH_ACP_AGENT_ARGS
 // able to override the configured arguments.
 func resolveACPAgent(cmd *cobra.Command, store *config.ConfigStore) (string, []string, error) {
+	// `crush acp <command>` names the agent positionally; that is more
+	// explicit than any flag, environment variable or config file.
+	if acpLaunchAgent.set {
+		return acpLaunchAgent.path, acpLaunchAgent.args, nil
+	}
+
 	flagAgent, _ := cmd.Flags().GetString("acp-agent")
 	flagArgs, _ := cmd.Flags().GetStringSlice("acp-agent-arg")
 	envAgent := strings.TrimSpace(os.Getenv(envACPAgent))
@@ -384,7 +405,7 @@ func resolveACPAgent(cmd *cobra.Command, store *config.ConfigStore) (string, []s
 	case len(envArgs) > 0:
 		args = envArgs
 	}
-	return agentPath, args, nil
+	return agentPath, withAgentDefaults(agentPath, args), nil
 }
 
 // setupACPWorkspace runs the TUI against an external ACP agent instead of

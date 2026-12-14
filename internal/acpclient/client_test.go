@@ -370,3 +370,11 @@ func TestParseToolCall(t *testing.T) {
 		t.Fatal("expected false for nil tool call")
 	}
 }
+
+// TestNewClientReportsMissingAgent verifies that a bare command name is
+// resolved before a process is spawned, so `crush acp missing-agent` says the
+// binary was not found instead of failing later in the handshake.
+func TestNewClientReportsMissingAgent(t *testing.T) {
+	_, err := NewClient(context.Background(), "crush-agent-that-does-not-exist", nil)
+	require.ErrorContains(t, err, "find ACP agent")
+}

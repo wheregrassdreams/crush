@@ -47,7 +47,11 @@ var ErrACPUnsupported = errors.New("not supported by the connected ACP agent")
 // advertises during initialize. A feature the agent does not advertise must
 // not be called: it would fail with a method-not-found error.
 type Capabilities struct {
-	LoadSession   bool
+	LoadSession bool
+	// ResumeSession reports sessionCapabilities.resume: the agent can
+	// reattach to an existing session but does not replay its transcript.
+	// DSH advertises this instead of session/load.
+	ResumeSession bool
 	ListSessions  bool
 	DeleteSession bool
 	// SystemPrompt reports whether the agent accepts a client-provided
@@ -231,6 +235,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	}
 	w.caps = Capabilities{
 		LoadSession:   resp.AgentCapabilities.LoadSession,
+		ResumeSession: resp.AgentCapabilities.SessionCapabilities.Resume != nil,
 		ListSessions:  resp.AgentCapabilities.SessionCapabilities.List != nil,
 		DeleteSession: resp.AgentCapabilities.SessionCapabilities.Delete != nil,
 		// A non-nil pointer is the agent's "I accept systemPrompt" signal;
@@ -1893,9 +1898,10 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		w.mu.Unlock()
 		return
 	}
-	if !w.caps.LoadSession {
-		// The agent cannot replay history. Mark it loaded so the call is not
-		// repeated for every read; there is no transcript to show.
+	if !w.caps.LoadSession && !w.caps.ResumeSession {
+		// The agent can neither replay history nor reattach. Mark it loaded
+		// so the call is not repeated for every read; there is no
+		// transcript to show.
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		return
@@ -1911,6 +1917,42 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		return
 	}
 	w.logMCPWarnings(warnings)
+
+	if !w.caps.LoadSession {
+		// session/resume reattaches without replaying anything (DSH
+		// advertises this instead of session/load). The transcript cannot
+		// be rebuilt, so the session starts with no history.
+		req := acpsdk.ResumeSessionRequest{
+			SessionId:  acpsdk.SessionId(sessionID),
+			Cwd:        w.cwd,
+			McpServers: servers,
+		}
+		if prompt := w.systemPromptBlock(); prompt != "" && w.caps.SystemPrompt {
+			req.SystemPrompt = &acpsdk.SystemPrompt{
+				Mode:    acpsdk.SystemPromptModeAppend,
+				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
+			}
+		}
+		resp, err := w.client.ResumeSession(ctx, req)
+		if err != nil {
+			slog.Warn("ACP resume session failed; will retry", "error", err, "sessionId", sessionID)
+			return
+		}
+		w.mu.Lock()
+		w.messages[sessionID] = nil
+		delete(w.files, sessionID)
+		w.loaded[sessionID] = true
+		w.mu.Unlock()
+		w.applyConfigOptions(sessionID, resp.ConfigOptions)
+		if resp.Modes != nil {
+			w.mu.Lock()
+			w.modes[sessionID] = string(resp.Modes.CurrentModeId)
+			w.mu.Unlock()
+		}
+		go w.pump(sessionID)
+		return
+	}
+
 	_, updates, err := w.client.LoadSessionReplay(ctx, acpsdk.LoadSessionRequest{
 		SessionId:  acpsdk.SessionId(sessionID),
 		Cwd:        w.cwd,

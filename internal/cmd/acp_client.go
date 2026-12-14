@@ -15,9 +15,20 @@ import (
 )
 
 var acpCmd = &cobra.Command{
-	Use:   "acp",
-	Short: "Speak the Agent Client Protocol",
-	Long:  `Drive an external Agent Client Protocol agent over stdio.`,
+	Use:   "acp [agent-command] [workspace]",
+	Short: "Run the TUI against an ACP agent",
+	Long: `Run the TUI against an external Agent Client Protocol agent.
+
+With no arguments it runs "dsh --profile acp" in the current directory, the
+first agent this frontend targets. The agent command may be a quoted string,
+and the workspace defaults to the current directory.
+
+Examples:
+  crush acp
+  crush acp "dsh --profile acp" /path/to/workspace
+  crush acp /path/to/agent-binary /path/to/workspace`,
+	Args: cobra.MaximumNArgs(2),
+	RunE: runACPTUI,
 }
 
 var acpConnectSystemPrompt string

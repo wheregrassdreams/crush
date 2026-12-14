@@ -106,6 +106,48 @@ func TestACPWorkspaceResume(t *testing.T) {
 	require.Len(t, afterEcho, 2, "a live user_message_chunk must not duplicate the prompt")
 }
 
+// TestACPWorkspaceResumeOnlyAgent verifies the path DSH uses: the agent
+// advertises session/resume but not session/load, so reopening a session
+// reattaches without replaying a transcript.
+func TestACPWorkspaceResumeOnlyAgent(t *testing.T) {
+	t.Setenv("ACP_MOCK_RESUME_ONLY", "1")
+	t.Setenv("ACP_MOCK_META", "1")
+	w, ctx := startACPWorkspace(t)
+	require.False(t, w.caps.LoadSession, "the agent must not advertise session/load")
+	require.True(t, w.caps.ResumeSession, "the agent must advertise session/resume")
+
+	sess, err := w.CreateSession(ctx, "")
+	require.NoError(t, err)
+	require.NoError(t, w.SetCurrentSession(ctx, sess.ID))
+
+	require.NoError(t, w.AgentRun(ctx, sess.ID, "say one"))
+	waitIdle(t, w, sess.ID)
+	before, err := w.ListMessages(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, countMessages(before, message.User, "say one"))
+
+	// Simulate a fresh process opening the session: drop the local cache.
+	// The agent can reattach but cannot replay, so the transcript starts
+	// empty instead of being rebuilt.
+	w.mu.Lock()
+	w.loaded[sess.ID] = false
+	w.messages[sess.ID] = nil
+	w.mu.Unlock()
+
+	reopened, err := w.ListMessages(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Empty(t, reopened, "session/resume must not invent a transcript")
+
+	// A prompt after the resume works and proves the agent was reattached:
+	// the mock echoes [resumed=1] once session/resume reached it.
+	require.NoError(t, w.AgentRun(ctx, sess.ID, "say two"))
+	waitIdle(t, w, sess.ID)
+	after, err := w.ListMessages(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, countMessages(after, message.User, "say two"))
+	require.Equal(t, 1, countMessages(after, message.Assistant, "[resumed=1]"))
+}
+
 // TestACPWorkspaceSessionMetadata verifies that the agent's titles and
 // timestamps reach known sessions, in Unix seconds, newest first.
 func TestACPWorkspaceSessionMetadata(t *testing.T) {
