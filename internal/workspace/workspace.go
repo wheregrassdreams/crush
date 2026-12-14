@@ -6,6 +6,7 @@ package workspace
 import (
 	"context"
 	"errors"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/config"
@@ -25,6 +26,18 @@ type RunComplete struct {
 	Text      string
 	Error     string
 	Cancelled bool
+}
+
+// TurnStalled reports that an in-flight prompt has not produced an agent
+// update for at least the configured idle window. It is advisory: the turn
+// stays in flight and the UI can show the elapsed silence and offer a stop
+// action. Only an explicit cancel force-retires a stalled turn.
+type TurnStalled struct {
+	SessionID string
+	// Elapsed is how long the turn has been silent since its last update.
+	Elapsed time.Duration
+	// IdleTimeout is the idle window that triggered this event.
+	IdleTimeout time.Duration
 }
 
 // Reasons the coder agent may be unavailable, returned by

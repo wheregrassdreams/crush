@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,6 +102,24 @@ type activeTurn struct {
 	assistantID string
 	// id is the deterministic turn identity item updates attach to.
 	id string
+}
+
+// turnWatcher watches one in-flight session/prompt for idle stalls and for
+// the grace period after an explicit cancel. It never fails a working turn:
+// a stall only emits TurnStalled, while a cancel that the agent ignores
+// force-retires the turn once the grace period expires.
+type turnWatcher struct {
+	// lastActivity is the UnixNano of the last agent update for the turn.
+	lastActivity atomic.Int64
+	// activity wakes the watcher when an update arrives.
+	activity chan struct{}
+	// cancelCh is closed once an explicit cancel is requested.
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
+	// forceRetire is closed when the cancel grace period expires.
+	forceRetire chan struct{}
+	// done is closed when the prompt returns normally or is force-retired.
+	done chan struct{}
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
@@ -258,6 +277,11 @@ type ACPWorkspace struct {
 	// cacheSave overrides the snapshot write in tests; nil uses cache.Save.
 	cacheSave func(sessionID string, msgs []message.Message) error
 	busy      map[string]bool
+	// turnWatchers tracks in-flight prompt watchers per session. Guarded by
+	// mu. turnCancelPending remembers a cancel that arrived before the turn's
+	// watcher was registered, so an immediately-cancelled turn is never lost.
+	turnWatchers      map[string][]*turnWatcher
+	turnCancelPending map[string]time.Time
 	// queued holds client-held prompts submitted while a session was running
 	// a turn. It is the fallback when the agent did not negotiate the queue
 	// extension; a negotiated queue submits to the agent directly.
@@ -638,7 +662,9 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 	if !ok {
 		return session.Session{}, fmt.Errorf("session %s not found", sessionID)
 	}
-	w.ensureLoaded(ctx, sessionID)
+	if err := w.ensureLoaded(ctx, sessionID); err != nil {
+		return session.Session{}, err
+	}
 	// The replay may carry session_info_update, so read the session again
 	// instead of returning the pre-load snapshot.
 	w.mu.Lock()
@@ -709,6 +735,9 @@ func (w *ACPWorkspace) rememberPromptTitle(sessionID, prompt string) {
 	}
 	sess.Title = title
 	w.sessions[sessionID] = sess
+	if w.titleOverride == nil {
+		w.titleOverride = make(map[string]string)
+	}
 	w.titleOverride[sessionID] = title
 	titles := w.sessionTitlesLocked()
 	w.mu.Unlock()
@@ -907,7 +936,9 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 
 // ListMessages returns the messages accumulated for a session.
 func (w *ACPWorkspace) ListMessages(ctx context.Context, sessionID string) ([]message.Message, error) {
-	w.ensureLoaded(ctx, sessionID)
+	if err := w.ensureLoaded(ctx, sessionID); err != nil {
+		return nil, err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]message.Message(nil), w.messages[sessionID]...), nil
@@ -1077,7 +1108,6 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 		w.mu.Unlock()
 		return nil
 	}
-	w.busy[sessionID] = true
 	w.mu.Unlock()
 
 	w.rememberPromptTitle(sessionID, prompt)
@@ -1086,8 +1116,23 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	// submit while the session opens). beginTurn marks the session loaded,
 	// so loading here is the last chance to restore a resume-only agent's
 	// cached transcript; otherwise the next flush overwrites it with just
-	// this turn. ensureLoaded may call the agent, so it runs without w.mu.
-	w.ensureLoaded(ctx, sessionID)
+	// this turn. ensureLoaded may call the agent, so it runs without w.mu
+	// and without marking the session busy: a hung load is bounded by
+	// ensureLoaded's timeout and must not pin a turn or spinner in busy.
+	if err := w.ensureLoaded(ctx, sessionID); err != nil {
+		slog.Error("ACP session load failed before prompt", "error", err, "sessionId", sessionID)
+		summary := sanitizeTurnError(err)
+		complete := RunComplete{
+			SessionID: sessionID,
+			Error:     summary,
+			Cancelled: errors.Is(err, context.Canceled),
+		}
+		w.emit(pubsub.Event[RunComplete]{
+			Type:    pubsub.UpdatedEvent,
+			Payload: complete,
+		})
+		return &sanitizedError{msg: summary, err: err}
+	}
 
 	// Echo the first turn synchronously: callers expect the user message to
 	// exist as soon as AgentRun returns. Queued turns echo when they start.
@@ -1242,40 +1287,129 @@ func (w *ACPWorkspace) sendPrompt(ctx context.Context, req acpsdk.PromptRequest)
 // throws: a failed prompt still retires the turn so the next queued prompt
 // can run.
 func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
-	var complete RunComplete
 	ctx := w.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resp, err := w.sendPrompt(ctx, acpsdk.PromptRequest{
-		SessionId: acpsdk.SessionId(sessionID),
-		Prompt:    current.payload.Blocks,
-	})
-	w.mu.Lock()
-	if err == nil {
-		w.lastStop[sessionID] = string(resp.StopReason)
-	} else {
-		w.lastStop[sessionID] = "error"
-		complete.Error = err.Error()
-		complete.Cancelled = errors.Is(err, context.Canceled) || ctx.Err() != nil
+	promptCtx, promptCancel := context.WithCancel(ctx)
+	defer promptCancel()
+
+	// Watch for idle stalls and for an explicit cancel the agent ignores.
+	// The watcher only emits TurnStalled while the prompt is still running;
+	// it never aborts a legitimately working turn on its own.
+	idleTimeout := turnIdleTimeout()
+	watcher := newTurnWatcher()
+	w.registerTurnWatcher(sessionID, watcher)
+	go w.watchTurn(sessionID, watcher, idleTimeout)
+
+	type promptResult struct {
+		resp acpsdk.PromptResponse
+		err  error
 	}
+	resultCh := make(chan promptResult, 1)
+	go func() {
+		resp, err := w.sendPrompt(promptCtx, acpsdk.PromptRequest{
+			SessionId: acpsdk.SessionId(sessionID),
+			Prompt:    current.payload.Blocks,
+		})
+		resultCh <- promptResult{resp: resp, err: err}
+	}()
+
+	var (
+		resp         acpsdk.PromptResponse
+		err          error
+		forceRetired bool
+	)
+	select {
+	case result := <-resultCh:
+		resp, err = result.resp, result.err
+	case <-watcher.forceRetire:
+		forceRetired = true
+		promptCancel()
+	}
+	promptCancel()
+	// Retire the watcher before finalizing so no stall event can arrive after
+	// the Finish part and RunComplete.
+	w.unregisterTurnWatcher(sessionID, watcher)
+
+	var complete RunComplete
+	var finishReason message.FinishReason
+	var finishMessage, finishDetails string
+	var lastStop string
+	switch {
+	case forceRetired:
+		lastStop = "cancelled"
+		complete.Cancelled = true
+		finishReason = message.FinishReasonCanceled
+	case err != nil:
+		sanitized := sanitizeTurnError(err)
+		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())
+		if cancelled {
+			lastStop = "cancelled"
+			complete.Cancelled = true
+			finishReason = message.FinishReasonCanceled
+		} else {
+			lastStop = "error"
+			complete.Error = sanitized
+			finishReason = message.FinishReasonError
+			finishMessage = sanitized
+		}
+	case resp.StopReason == acpsdk.StopReasonCancelled:
+		lastStop = string(resp.StopReason)
+		complete.Cancelled = true
+		finishReason = message.FinishReasonCanceled
+	default:
+		lastStop = string(resp.StopReason)
+		finishReason = finishReasonForStop(resp.StopReason)
+	}
+
+	w.mu.Lock()
+	if w.lastStop == nil {
+		w.lastStop = make(map[string]string)
+	}
+	w.lastStop[sessionID] = lastStop
 	w.mu.Unlock()
-	if err != nil && ctx.Err() == nil {
-		slog.Error("ACP prompt failed", "error", err)
+	if err != nil {
+		// The raw error lives only in logs; events and the finish part carry
+		// the sanitized single-line summary.
+		slog.Error("ACP prompt failed", "error", err, "sessionId", sessionID)
+	}
+	if forceRetired {
+		slog.Warn("ACP prompt force-retired after cancel grace expired", "sessionId", sessionID)
 	}
 
 	// A thought block can end without answer content (canceled turn, a
 	// thinking-only reply). Stamp it so the footer stops ticking.
 	w.finishReasoning(sessionID)
 
-	w.emit(pubsub.Event[message.Message]{
-		Type:    pubsub.UpdatedEvent,
-		Payload: w.messageByID(sessionID, current.assistant.ID),
-	})
+	// Stamp the terminal Finish part on the turn's current assistant message
+	// before emitting anything: the UI derives the spinner, error/cancel
+	// banner and footer from it.
+	targetID := current.assistant.ID
+	if current.active != nil && current.active.assistantID != "" {
+		targetID = current.active.assistantID
+	}
+	stamped, ok := w.stampTurnFinish(sessionID, targetID, finishReason, finishMessage, finishDetails)
+	if ok {
+		w.markTranscriptDirty(sessionID)
+		w.emit(pubsub.Event[message.Message]{
+			Type:    pubsub.UpdatedEvent,
+			Payload: stamped,
+		})
+	}
 	complete.SessionID = sessionID
 	if complete.Text == "" {
 		complete.Text = w.turnAssistantText(sessionID, current.assistant.ID)
 	}
+	// When this is the session's last turn, clear busy before announcing the
+	// completion so a busy probe triggered by RunComplete cannot observe the
+	// retired turn as still running. Queued or concurrent native turns keep
+	// the session busy.
+	w.mu.Lock()
+	if len(w.activeTurns[sessionID]) <= 1 && len(w.queued[sessionID]) == 0 && w.busy != nil {
+		w.busy[sessionID] = false
+	}
+	w.mu.Unlock()
 	w.emit(pubsub.Event[RunComplete]{
 		Type:    pubsub.UpdatedEvent,
 		Payload: complete,
@@ -1283,6 +1417,196 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	// A completed turn is the most important write: the next process must
 	// see it even if it arrives before the next periodic flush.
 	w.flushTranscript(sessionID)
+}
+
+// finishReasonForStop maps a successful ACP stop reason to the domain finish
+// reason the TUI understands.
+func finishReasonForStop(stop acpsdk.StopReason) message.FinishReason {
+	switch stop {
+	case acpsdk.StopReasonMaxTokens:
+		return message.FinishReasonMaxTokens
+	case acpsdk.StopReasonRefusal:
+		return message.FinishReasonContentFilter
+	case acpsdk.StopReasonCancelled:
+		return message.FinishReasonCanceled
+	default:
+		return message.FinishReasonEndTurn
+	}
+}
+
+// stampTurnFinish replaces the finish part on the turn's current assistant
+// message and returns the updated snapshot. When targetID is missing it falls
+// back to the newest assistant message so a finished turn never leaves a
+// spinner behind.
+func (w *ACPWorkspace) stampTurnFinish(sessionID, targetID string, reason message.FinishReason, msg, details string) (message.Message, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	msgs := w.messages[sessionID]
+	idx := -1
+	for i := range msgs {
+		if msgs[i].Role == message.Assistant && msgs[i].ID == targetID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == message.Assistant {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return message.Message{}, false
+	}
+	target := &msgs[idx]
+	target.AddFinish(reason, msg, details)
+	target.UpdatedAt = time.Now().Unix()
+	return *target, true
+}
+
+// newTurnWatcher builds a watcher seeded with the current time.
+func newTurnWatcher() *turnWatcher {
+	tw := &turnWatcher{
+		activity:    make(chan struct{}, 1),
+		cancelCh:    make(chan struct{}),
+		forceRetire: make(chan struct{}),
+		done:        make(chan struct{}),
+	}
+	tw.lastActivity.Store(time.Now().UnixNano())
+	return tw
+}
+
+// registerTurnWatcher adds tw to the session's watchers and honours a cancel
+// that arrived before the watcher existed.
+func (w *ACPWorkspace) registerTurnWatcher(sessionID string, tw *turnWatcher) {
+	w.mu.Lock()
+	if w.turnWatchers == nil {
+		w.turnWatchers = make(map[string][]*turnWatcher)
+	}
+	w.turnWatchers[sessionID] = append(w.turnWatchers[sessionID], tw)
+	cancelled := !w.turnCancelPending[sessionID].IsZero()
+	if cancelled {
+		delete(w.turnCancelPending, sessionID)
+	}
+	w.mu.Unlock()
+	if cancelled {
+		tw.requestCancel()
+	}
+}
+
+// unregisterTurnWatcher removes tw and clears any pending cancel once no
+// watcher remains for the session.
+func (w *ACPWorkspace) unregisterTurnWatcher(sessionID string, tw *turnWatcher) {
+	close(tw.done)
+	w.mu.Lock()
+	list := w.turnWatchers[sessionID]
+	for i, entry := range list {
+		if entry == tw {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(w.turnWatchers, sessionID)
+		delete(w.turnCancelPending, sessionID)
+	} else {
+		w.turnWatchers[sessionID] = list
+	}
+	w.mu.Unlock()
+}
+
+// noteTurnActivity resets the idle timer of every watcher for sessionID.
+func (w *ACPWorkspace) noteTurnActivity(sessionID string) {
+	now := time.Now().UnixNano()
+	w.mu.Lock()
+	watchers := append([]*turnWatcher(nil), w.turnWatchers[sessionID]...)
+	w.mu.Unlock()
+	for _, tw := range watchers {
+		tw.touch(now)
+	}
+}
+
+// requestCancel arms the cancel grace period, once.
+func (tw *turnWatcher) requestCancel() {
+	tw.cancelOnce.Do(func() {
+		close(tw.cancelCh)
+	})
+}
+
+// touch records agent activity and wakes the watcher to reset its idle timer.
+func (tw *turnWatcher) touch(now int64) {
+	tw.lastActivity.Store(now)
+	select {
+	case tw.activity <- struct{}{}:
+	default:
+	}
+}
+
+// watchTurn emits TurnStalled after the configured idle window and force-
+// retires the prompt when a cancel is not honoured within the grace period.
+func (w *ACPWorkspace) watchTurn(sessionID string, tw *turnWatcher, idle time.Duration) {
+	cancelCh := tw.cancelCh
+	idleTimer := time.NewTimer(idle)
+	defer idleTimer.Stop()
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	stalled := false
+
+	stopTimer := func(t *time.Timer) {
+		if t == nil {
+			return
+		}
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+	}
+	resetIdle := func(d time.Duration) {
+		stopTimer(idleTimer)
+		idleTimer.Reset(d)
+	}
+	for {
+		select {
+		case <-tw.done:
+			stopTimer(graceTimer)
+			return
+		case <-tw.activity:
+			stalled = false
+			resetIdle(idle)
+		case <-idleTimer.C:
+			if stalled {
+				continue
+			}
+			elapsed := time.Since(time.Unix(0, tw.lastActivity.Load()))
+			if elapsed < idle {
+				idleTimer.Reset(idle - elapsed)
+				continue
+			}
+			stalled = true
+			w.emit(pubsub.Event[TurnStalled]{
+				Type: pubsub.UpdatedEvent,
+				Payload: TurnStalled{
+					SessionID:   sessionID,
+					Elapsed:     elapsed,
+					IdleTimeout: idle,
+				},
+			})
+		case <-cancelCh:
+			cancelCh = nil
+			if graceTimer == nil {
+				graceTimer = time.NewTimer(turnCancelGrace())
+				graceC = graceTimer.C
+			}
+		case <-graceC:
+			close(tw.forceRetire)
+			stopTimer(graceTimer)
+			return
+		}
+	}
 }
 
 // finishReasoning stamps FinishedAt on every assistant thought block that is
@@ -1455,6 +1779,10 @@ func (w *ACPWorkspace) warnResumeAsNew() {
 
 // AgentCancel asks the agent to stop the current turn.
 func (w *ACPWorkspace) AgentCancel(sessionID string) {
+	// Arm the cancel grace path immediately, independent of whether the wire
+	// notification succeeds: a hung agent that ignores session/cancel must
+	// still be force-retired after the grace period.
+	w.signalTurnCancel(sessionID)
 	strategy, err := w.Resolve(ActionCancel)
 	if err != nil {
 		slog.Warn("ACP cancel unavailable", "sessionId", sessionID, "error", err)
@@ -1474,6 +1802,24 @@ func (w *ACPWorkspace) AgentCancel(sessionID string) {
 	}
 	if err := cancel(w.ctx, acpsdk.CancelNotification{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
 		slog.Warn("ACP cancel failed", "sessionId", sessionID, "error", err)
+	}
+}
+
+// signalTurnCancel closes the cancel channel of every in-flight watcher for
+// sessionID and remembers the request in case a turn has begun but has not
+// registered its watcher yet.
+func (w *ACPWorkspace) signalTurnCancel(sessionID string) {
+	w.mu.Lock()
+	watchers := append([]*turnWatcher(nil), w.turnWatchers[sessionID]...)
+	if len(watchers) == 0 && (len(w.activeTurns[sessionID]) > 0 || w.busy[sessionID]) {
+		if w.turnCancelPending == nil {
+			w.turnCancelPending = make(map[string]time.Time)
+		}
+		w.turnCancelPending[sessionID] = time.Now()
+	}
+	w.mu.Unlock()
+	for _, tw := range watchers {
+		tw.requestCancel()
 	}
 }
 
@@ -1652,6 +1998,9 @@ func (w *ACPWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 // handlePermission bridges an ACP permission request to the TUI modal.
 func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestPermissionRequest) (acpsdk.RequestPermissionResponse, error) {
 	id := string(req.ToolCall.ToolCallId)
+	// A permission request is agent activity: the turn is waiting on the user,
+	// not stalled.
+	w.noteTurnActivity(string(req.SessionId))
 
 	p := &pendingPermission{options: req.Options, result: make(chan permissionResolution, 1)}
 	w.permMu.Lock()
@@ -2165,6 +2514,7 @@ func (w *ACPWorkspace) pump(sessionID string) {
 // emit is false the update is folded in silently, which is how a replayed
 // transcript is applied before the UI reads it as a snapshot.
 func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emit bool) {
+	w.noteTurnActivity(sessionID)
 	switch {
 	case u.AgentMessageChunk != nil:
 		w.appendTurnItem(sessionID, ItemAssistantChunk, messageIDKey(u.AgentMessageChunk.MessageId), rawUpdatePayload(u))
@@ -2709,7 +3059,14 @@ func (w *ACPWorkspace) isReplaying(sessionID string) bool {
 // no cache still opens empty, exactly as before. In both cases the session is
 // only marked loaded after a successful attach, so a failure is retried on
 // the next call instead of leaving an empty session behind.
-func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
+func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := sessionLoadTimeout()
+	loadCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	io := w.sessionIOClient()
 	w.mu.Lock()
 	lock, ok := w.loadLocks[sessionID]
@@ -2718,13 +3075,15 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		w.loadLocks[sessionID] = lock
 	}
 	w.mu.Unlock()
-	lock.Lock()
+	if err := lockWithContext(loadCtx, lock); err != nil {
+		return loadError("waiting to load session", timeout, err)
+	}
 	defer lock.Unlock()
 
 	w.mu.Lock()
 	if w.loaded[sessionID] {
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	resume, err := w.Resolve(ActionResume)
 	if err != nil {
@@ -2737,12 +3096,12 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		w.warnResumeAsNew()
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	if io == nil {
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	w.replay[sessionID] = false
 	w.mu.Unlock()
@@ -2752,7 +3111,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	// also means reopening a session re-applies it.
 	servers, warnings, err := w.mcpServers()
 	if err != nil {
-		return
+		return fmt.Errorf("load session mcp servers: %w", err)
 	}
 	w.logMCPWarnings(warnings)
 
@@ -2771,10 +3130,15 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 			McpServers: servers,
 		}
 		req.SystemPrompt, _ = w.buildSystemPrompt(sessionID)
-		resp, err := io.ResumeSession(ctx, req)
+		resp, err := resumeSessionBounded(loadCtx, io, req)
 		if err != nil {
 			slog.Warn("ACP resume session failed; will retry", "error", err, "sessionId", sessionID)
-			return
+			return loadError("resume session", timeout, err)
+		}
+		// A timeout may have raced a completed call: never apply a response
+		// after the operation was abandoned.
+		if err := loadCtx.Err(); err != nil {
+			return loadError("resume session", timeout, err)
 		}
 		// Read before swapping the slice in: a periodic cache flush of the
 		// in-memory transcript can then never delete the only copy first.
@@ -2794,17 +3158,20 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 			w.mu.Unlock()
 		}
 		go w.pump(sessionID)
-		return
+		return nil
 	}
 
-	_, updates, err := io.LoadSessionReplay(ctx, acpsdk.LoadSessionRequest{
+	_, updates, err := loadSessionBounded(loadCtx, io, acpsdk.LoadSessionRequest{
 		SessionId:  acpsdk.SessionId(sessionID),
 		Cwd:        w.cwd,
 		McpServers: servers,
 	})
 	if err != nil {
 		slog.Warn("ACP load session failed; will retry", "error", err, "sessionId", sessionID)
-		return
+		return loadError("load session", timeout, err)
+	}
+	if err := loadCtx.Err(); err != nil {
+		return loadError("load session", timeout, err)
 	}
 
 	// The replayed transcript is written to the cache as it is applied, so
@@ -2837,6 +3204,75 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	w.mu.Unlock()
 
 	go w.pump(sessionID)
+	return nil
+}
+
+// resumeSessionBounded runs session/resume off the caller goroutine so a hung
+// transport cannot outlive the load deadline, even if the implementation
+// ignores its context. The worker writes to a buffered channel exactly once.
+func resumeSessionBounded(ctx context.Context, io acpSessionIO, req acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error) {
+	type result struct {
+		resp acpsdk.ResumeSessionResponse
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := io.ResumeSession(ctx, req)
+		ch <- result{resp: resp, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.resp, r.err
+	case <-ctx.Done():
+		return acpsdk.ResumeSessionResponse{}, ctx.Err()
+	}
+}
+
+// loadSessionBounded is resumeSessionBounded for session/load.
+func loadSessionBounded(ctx context.Context, io acpSessionIO, req acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, []acpsdk.SessionUpdate, error) {
+	type result struct {
+		resp    acpsdk.LoadSessionResponse
+		updates []acpsdk.SessionUpdate
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, updates, err := io.LoadSessionReplay(ctx, req)
+		ch <- result{resp: resp, updates: updates, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.resp, r.updates, r.err
+	case <-ctx.Done():
+		return acpsdk.LoadSessionResponse{}, nil, ctx.Err()
+	}
+}
+
+// loadError adds the timeout/wrap context to a session load failure.
+func loadError(action string, timeout time.Duration, err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s timed out after %s: %w", action, timeout, err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s canceled: %w", action, err)
+	default:
+		return fmt.Errorf("%s: %w", action, err)
+	}
+}
+
+// lockWithContext acquires mu without blocking past ctx. It polls TryLock so
+// a caller whose load times out is not pinned behind another hung load.
+func lockWithContext(ctx context.Context, mu *sync.Mutex) error {
+	for {
+		if mu.TryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }
 
 // mergeAgentSessions folds the agent's session list into the local cache. It
@@ -2992,6 +3428,194 @@ func permissionTimeoutFromEnv() time.Duration {
 	}
 	return 2 * time.Minute
 }
+
+// Defaults for the turn watchdog and session load bound. The idle window is
+// generous because a legitimately working agent can be quiet for a while;
+// TurnStalled is advisory and never fails the turn.
+const (
+	defaultTurnIdleTimeout  = 2 * time.Minute
+	defaultTurnCancelGrace  = 10 * time.Second
+	defaultSessionLoadLimit = 30 * time.Second
+)
+
+// turnIdleTimeout is the idle window before TurnStalled is emitted.
+func turnIdleTimeout() time.Duration {
+	return durationFromEnv(defaultTurnIdleTimeout,
+		"ACP_TURN_IDLE_TIMEOUT",
+		"ACP_TURN_IDLE_TIMEOUT_SECONDS",
+		"ACP_PROMPT_IDLE_TIMEOUT",
+		"ACP_PROMPT_IDLE_TIMEOUT_SECONDS",
+		"ACP_STALL_TIMEOUT",
+		"ACP_STALL_TIMEOUT_SECONDS",
+		"ACP_TURN_STALL_TIMEOUT_SECONDS",
+		"ACP_IDLE_TIMEOUT_SECONDS",
+		"ACP_TURN_IDLE_TIMEOUT_MS",
+		"ACP_STALL_TIMEOUT_MS",
+		"ACP_IDLE_TIMEOUT_MS",
+	)
+}
+
+// turnCancelGrace is how long a cancelled prompt may take to return before
+// the turn is force-retired.
+func turnCancelGrace() time.Duration {
+	return durationFromEnv(defaultTurnCancelGrace,
+		"ACP_CANCEL_GRACE",
+		"ACP_CANCEL_GRACE_SECONDS",
+		"ACP_TURN_CANCEL_GRACE_SECONDS",
+		"ACP_CANCEL_FORCE_TIMEOUT_SECONDS",
+		"ACP_CANCEL_GRACE_MS",
+	)
+}
+
+// sessionLoadTimeout bounds session/load and session/resume.
+func sessionLoadTimeout() time.Duration {
+	return durationFromEnv(defaultSessionLoadLimit,
+		"ACP_SESSION_LOAD_TIMEOUT",
+		"ACP_SESSION_LOAD_TIMEOUT_SECONDS",
+		"ACP_LOAD_TIMEOUT",
+		"ACP_LOAD_TIMEOUT_SECONDS",
+		"ACP_RESUME_TIMEOUT_SECONDS",
+		"ACP_LOAD_TIMEOUT_MS",
+		"ACP_SESSION_LOAD_TIMEOUT_MS",
+	)
+}
+
+// durationFromEnv reads the first positive value among names. Values may be
+// Go durations ("2s", "150ms") or plain seconds ("2", "0.5").
+func durationFromEnv(fallback time.Duration, names ...string) time.Duration {
+	for _, name := range names {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+		if n, err := strconv.ParseFloat(raw, 64); err == nil && n > 0 {
+			if strings.HasSuffix(name, "_MS") {
+				return time.Duration(n * float64(time.Millisecond))
+			}
+			return time.Duration(n * float64(time.Second))
+		}
+	}
+	return fallback
+}
+
+var (
+	ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	turnErrorMax = 240
+)
+
+// sanitizeTurnError turns a raw error into one readable, control-free line.
+// JSON-RPC error blobs are reduced to their human message instead of being
+// copied verbatim into events or the Finish part.
+func sanitizeTurnError(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	if raw == "" {
+		return "request failed"
+	}
+	// Replace an embedded JSON error object with its extracted message.
+	if start := strings.Index(raw, "{"); start >= 0 {
+		if end := strings.LastIndex(raw, "}"); end > start {
+			candidate := raw[start : end+1]
+			var obj map[string]any
+			if json.Unmarshal([]byte(candidate), &obj) == nil {
+				if msg := jsonErrorMessage(obj); msg != "" {
+					raw = strings.TrimSpace(raw[:start] + msg + raw[end+1:])
+				} else {
+					raw = strings.TrimSpace(raw[:start] + raw[end+1:])
+				}
+			} else if strings.Contains(candidate, ":") {
+				// Unparseable JSON-looking blob: never leak it verbatim.
+				raw = strings.TrimSpace(raw[:start] + raw[end+1:])
+			}
+		}
+	}
+	// SDK errors that still carry a structured message.
+	if strings.TrimSpace(raw) == "" {
+		var reqErr *acpsdk.RequestError
+		if errors.As(err, &reqErr) && strings.TrimSpace(reqErr.Message) != "" {
+			raw = reqErr.Message
+		}
+	}
+	raw = ansiEscapeRE.ReplaceAllString(raw, "")
+	raw = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		default:
+			return r
+		}
+	}, raw)
+	raw = strings.Join(strings.Fields(raw), " ")
+	if raw == "" {
+		return "request failed"
+	}
+	runes := []rune(raw)
+	if len(runes) > turnErrorMax {
+		raw = string(runes[:turnErrorMax]) + "..."
+	}
+	return raw
+}
+
+// jsonErrorMessage extracts a human-readable message from a JSON error value,
+// keeping nested detail text when it adds information.
+func jsonErrorMessage(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		var parts []string
+		add := func(msg string) {
+			msg = strings.TrimSpace(msg)
+			if msg == "" {
+				return
+			}
+			for _, part := range parts {
+				if part == msg || strings.Contains(part, msg) {
+					return
+				}
+			}
+			parts = append(parts, msg)
+		}
+		for _, key := range []string{"message", "error", "detail", "details", "reason"} {
+			raw, ok := v[key]
+			if !ok {
+				continue
+			}
+			if msg := jsonErrorMessage(raw); msg != "" {
+				add(msg)
+				break
+			}
+		}
+		for _, key := range []string{"data", "details", "detail"} {
+			raw, ok := v[key]
+			if !ok {
+				continue
+			}
+			if msg := jsonErrorMessage(raw); msg != "" {
+				add(msg)
+			}
+		}
+		return strings.Join(parts, ": ")
+	}
+	return ""
+}
+
+// sanitizedError carries a user-visible sanitized summary while still
+// unwrapping to the raw error for errors.Is/As checks.
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedError) Error() string { return e.msg }
+func (e *sanitizedError) Unwrap() error { return e.err }
 
 // IsACPFrontend reports whether the workspace is driven by an external ACP
 // agent. Crush-local panels (LSP, MCP, skills) have no data in that mode, so
