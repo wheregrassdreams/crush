@@ -567,6 +567,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		com.Styles.Completions.Hovered,
 		com.Styles.Completions.Match,
 	)
+	comp.SetScrollbarStyles(com.Styles)
 
 	todoSpinner := spinner.New(
 		spinner.WithSpinner(spinner.MiniDot),
@@ -1239,6 +1240,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.completionsOpen && msg.Button == tea.MouseLeft && image.Pt(msg.X, msg.Y).In(m.completionsArea) {
 			localX := msg.X - m.completionsArea.Min.X
 			localY := msg.Y - m.completionsArea.Min.Y
+			if m.completions.HandleScrollbarPress(localX, localY) {
+				m.invalidateFrames()
+				return m, tea.Batch(cmds...)
+			}
 			if m.completions.SelectAt(localX, localY) {
 				m.invalidateFrames()
 			}
@@ -3735,9 +3740,22 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 				return m.completions.HoverAt(e.Point.X, e.Point.Y)
 			},
 			Press: func(e mouse.Event) tea.Cmd {
+				if m.completions.HandleScrollbarPress(e.Point.X, e.Point.Y) {
+					m.invalidateFrames()
+					return nil
+				}
 				if m.completions.SelectAt(e.Point.X, e.Point.Y) {
 					m.invalidateFrames()
 				}
+				return nil
+			},
+			Drag: func(e mouse.Event) {
+				if m.completions.HandleScrollbarDrag(e.Point.Y) {
+					m.invalidateFrames()
+				}
+			},
+			Release: func(mouse.Event) tea.Cmd {
+				m.completions.HandleScrollbarRelease()
 				return nil
 			},
 			Wheel: func(e mouse.Event) tea.Cmd {
@@ -5635,6 +5653,7 @@ func (m *UI) refreshStyles() {
 	}
 	m.textarea.SetStyles(t.Editor.Textarea)
 	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Hovered, t.Completions.Match)
+	m.completions.SetScrollbarStyles(t)
 	m.attachments.SetStyles(t.Attachments)
 	m.todoSpinner.Style = t.Pills.TodoSpinner
 	m.status.help.Styles = t.Help

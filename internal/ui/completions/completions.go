@@ -1,6 +1,7 @@
 package completions
 
 import (
+	"image"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,7 +11,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/ordered"
 )
@@ -61,6 +64,17 @@ type Completions struct {
 	focusedStyle lipgloss.Style
 	hoverStyle   lipgloss.Style
 	matchStyle   lipgloss.Style
+	// scrollbarStyles supplies the theme scrollbar styles. It is optional
+	// so callers that build a popup directly still get a readable bar; the
+	// UI replaces it on construction and every theme change.
+	scrollbarStyles *styles.Styles
+
+	// Scrollbar pointer interaction state. The geometry is derived from the
+	// painted list on every event/render so hit testing never uses a stale
+	// thumb after a scroll.
+	scrollbarHovered  bool
+	scrollbarDragging bool
+	scrollbarGrab     int
 
 	allItems []list.FilterableItem
 	filtered []list.FilterableItem
@@ -124,6 +138,21 @@ func (c *Completions) SetStyles(normalStyle, focusedStyle, hoverStyle, matchStyl
 	}
 }
 
+// SetScrollbarStyles sets the theme styles used to paint the scrollbar.
+func (c *Completions) SetScrollbarStyles(s *styles.Styles) {
+	c.scrollbarStyles = s
+}
+
+// scrollbarStyleSet returns the styles used to paint the bar, falling back
+// to the default theme when a test or caller built the popup directly.
+func (c *Completions) scrollbarStyleSet() *styles.Styles {
+	if c.scrollbarStyles == nil {
+		sty := styles.CharmtonePantera()
+		c.scrollbarStyles = &sty
+	}
+	return c.scrollbarStyles
+}
+
 // IsOpen returns whether the completions popup is open.
 func (c *Completions) IsOpen() bool {
 	return c.open
@@ -134,10 +163,57 @@ func (c *Completions) Query() string {
 	return c.query
 }
 
+// Offset returns the list's vertical scroll offset in lines.
+func (c *Completions) Offset() int {
+	return c.list.Offset()
+}
+
+// Selected returns the selected completion index, or -1 when none is
+// selected.
+func (c *Completions) Selected() int {
+	return c.list.Selected()
+}
+
 // Size returns the visible size of the popup.
 func (c *Completions) Size() (width, height int) {
 	visible := len(c.filtered)
-	return c.width, min(visible, c.height)
+	width = c.width
+	if c.scrollbarGeometry().Visible() {
+		width += 1
+	}
+	return width, min(visible, c.height)
+}
+
+// scrollbarGeometry returns the geometry of the painted scrollbar. The popup
+// is reversed, so visually rows are flipped, but Offset stays in content
+// order: offset 0 is the first completion and the maximum offset is the
+// last one. All completion rows are single lines, so len(filtered) is the
+// exact content height without rendering the list.
+func (c *Completions) scrollbarGeometry() common.ScrollbarGeometry {
+	if !c.open || len(c.filtered) == 0 {
+		return common.ScrollbarGeometry{}
+	}
+	height := min(len(c.filtered), c.height)
+	return common.NewScrollbarGeometry(height, len(c.filtered), height, c.list.Offset())
+}
+
+// scrollbarHit classifies a popup-local pointer cell. The bar occupies the
+// extra column to the right of the list when it is visible.
+func (c *Completions) scrollbarHit(x, y int) common.ScrollbarHit {
+	geo := c.scrollbarGeometry()
+	if !geo.Visible() {
+		return common.ScrollbarHitNone
+	}
+	return geo.HitTest(x-c.width, y)
+}
+
+// ScrollbarRect returns the screen rectangle of the painted scrollbar
+// column within area, or the zero rectangle when no bar is shown.
+func (c *Completions) ScrollbarRect(area image.Rectangle) image.Rectangle {
+	if area.Empty() || !c.scrollbarGeometry().Visible() {
+		return image.Rectangle{}
+	}
+	return c.scrollbarGeometry().Rect(image.Pt(area.Max.X-1, area.Min.Y))
 }
 
 // KeyMap returns the key bindings.
@@ -186,6 +262,9 @@ func (c *Completions) SetItems(files []FileCompletionValue) {
 	c.list.SetItems(c.filtered...)
 	c.list.SetFilter("")
 	c.list.Focus()
+	c.scrollbarHovered = false
+	c.scrollbarDragging = false
+	c.scrollbarGrab = 0
 
 	c.width = maxWidth
 	c.height = ordered.Clamp(len(items), int(minHeight), int(maxHeight))
@@ -199,6 +278,9 @@ func (c *Completions) SetItems(files []FileCompletionValue) {
 // Close closes the completions popup.
 func (c *Completions) Close() {
 	c.open = false
+	c.scrollbarHovered = false
+	c.scrollbarDragging = false
+	c.scrollbarGrab = 0
 }
 
 // Filter filters the completions with the given query.
@@ -266,19 +348,95 @@ func hasPathSegment(pathLower, queryLower string) bool {
 	}), queryLower)
 }
 
-// HoverAt moves the pointer highlight to the row at viewport cell (x, y).
-// It reports whether the highlighted row changed.
+// HoverAt moves the pointer highlight to the row at viewport cell (x, y),
+// or raises the scrollbar affordance when the pointer is on the bar. It
+// reports whether the highlight changed.
 func (c *Completions) HoverAt(x, y int) bool {
 	if !c.open {
 		return false
 	}
-	return c.list.HoverAt(x, y)
+	changed := false
+	if c.scrollbarHit(x, y) != common.ScrollbarHitNone {
+		if c.list.ClearHover() {
+			changed = true
+		}
+		if !c.scrollbarHovered {
+			c.scrollbarHovered = true
+			changed = true
+		}
+		return changed
+	}
+	if c.scrollbarHovered {
+		c.scrollbarHovered = false
+		changed = true
+	}
+	if c.list.HoverAt(x, y) {
+		changed = true
+	}
+	return changed
 }
 
-// ClearHover removes the pointer highlight from the list. It reports whether
-// anything was highlighted.
+// ClearHover removes the pointer highlight from the list and scrollbar. It
+// reports whether anything was highlighted.
 func (c *Completions) ClearHover() bool {
-	return c.list.ClearHover()
+	changed := c.list.ClearHover()
+	if c.scrollbarHovered {
+		c.scrollbarHovered = false
+		changed = true
+	}
+	return changed
+}
+
+// HandleScrollbarPress consumes a press at popup-local cell (x, y) when it
+// lands on the scrollbar. Pressing the thumb starts a drag; pressing the
+// track pages toward the pointer. It reports whether the press hit the bar
+// so the caller must not select the row beside it.
+func (c *Completions) HandleScrollbarPress(x, y int) bool {
+	hit := c.scrollbarHit(x, y)
+	if hit == common.ScrollbarHitNone {
+		return false
+	}
+	geo := c.scrollbarGeometry()
+	c.scrollbarHovered = true
+	switch hit {
+	case common.ScrollbarHitThumb:
+		c.scrollbarDragging = true
+		c.scrollbarGrab = y - geo.ThumbTop
+	case common.ScrollbarHitTrack:
+		c.scrollbarDragging = false
+		if direction := geo.PageDirection(y); direction != 0 {
+			c.ScrollBy(direction * max(1, geo.ViewportSize))
+		}
+	}
+	return true
+}
+
+// HandleScrollbarDrag moves a captured thumb to popup-local row y,
+// scrolling proportionally through the content. It reports whether a drag
+// was active.
+func (c *Completions) HandleScrollbarDrag(y int) bool {
+	if !c.scrollbarDragging {
+		return false
+	}
+	geo := c.scrollbarGeometry()
+	if !geo.Visible() {
+		c.scrollbarDragging = false
+		return true
+	}
+	target := geo.OffsetForThumbTop(y - c.scrollbarGrab)
+	if delta := target - c.list.Offset(); delta != 0 {
+		c.ScrollBy(delta)
+	}
+	return true
+}
+
+// HandleScrollbarRelease ends a captured scrollbar drag. It reports whether
+// a drag was active.
+func (c *Completions) HandleScrollbarRelease() bool {
+	wasDragging := c.scrollbarDragging
+	c.scrollbarDragging = false
+	c.scrollbarGrab = 0
+	return wasDragging
 }
 
 // ScrollBy moves the visible window by lines without moving the selected
@@ -324,6 +482,11 @@ func (c *Completions) updateSize() {
 	c.list.SetSize(c.width, c.height)
 	c.list.SelectFirst()
 	c.list.ScrollToSelected()
+	if !c.scrollbarGeometry().Visible() {
+		c.scrollbarHovered = false
+		c.scrollbarDragging = false
+		c.scrollbarGrab = 0
+	}
 }
 
 // HasItems returns whether there are visible items.
@@ -409,7 +572,8 @@ func (c *Completions) selectCurrent() tea.Msg {
 	}
 }
 
-// Render renders the completions popup.
+// Render renders the completions popup, including its interactive
+// scrollbar when the list overflows.
 func (c *Completions) Render() string {
 	if !c.open {
 		return ""
@@ -420,7 +584,16 @@ func (c *Completions) Render() string {
 		return ""
 	}
 
-	return c.list.List.Render()
+	view := c.list.List.Render()
+	geo := c.scrollbarGeometry()
+	if sb := common.ScrollbarGeometryRows(
+		c.scrollbarStyleSet(),
+		geo,
+		common.ScrollbarStateFor(c.scrollbarHovered, c.scrollbarDragging),
+	); sb != "" {
+		return lipgloss.JoinHorizontal(lipgloss.Top, view, sb)
+	}
+	return view
 }
 
 // loadFiles lists the files under the working directory, with the open ones

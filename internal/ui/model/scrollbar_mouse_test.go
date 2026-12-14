@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/completions"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/stretchr/testify/require"
@@ -297,4 +298,91 @@ func TestSidebarScrollbarDragGlyph(t *testing.T) {
 	released := sidebarScrollbarThumbCell(t, u)
 	require.Equal(t, hover.Content, released.Content)
 	require.Equal(t, hover.Style, released.Style)
+}
+
+// newCompletionsScrollTestUI builds a UI with an overflowing @ popup placed
+// over the composer textarea, so a press on its scrollbar would start a text
+// selection if the popup region did not claim the pointer first.
+func newCompletionsScrollTestUI(t *testing.T) *UI {
+	t.Helper()
+
+	u := newFrameTestUI(t)
+	u.focus = uiFocusEditor
+	u.mouseHover = true
+	u.textarea.SetValue("hello world")
+	u.chat.SetSelected(0)
+	u.updateLayoutAndSize()
+
+	u.completions = completions.New(
+		u.com.Styles.Completions.Normal,
+		u.com.Styles.Completions.Focused,
+		u.com.Styles.Completions.Hovered,
+		u.com.Styles.Completions.Match,
+	)
+	u.completions.SetScrollbarStyles(u.com.Styles)
+	u.completionsOpen = true
+	items := make([]completions.FileCompletionValue, 20)
+	for i := range items {
+		items[i] = completions.FileCompletionValue{Path: fmt.Sprintf("file-%02d.go", i)}
+	}
+	u.completions.SetItems(items)
+
+	// The popup height is ten rows; anchor its bottom so its first row lands
+	// on the first textarea row.
+	ta := u.composerTextareaRect()
+	require.False(t, ta.Empty())
+	u.completionsPositionStart = image.Pt(ta.Min.X, ta.Min.Y+9)
+	u.View()
+	require.False(t, u.completionsArea.Empty())
+	return u
+}
+
+func TestCompletionsScrollbarPointerIsInteractiveAndSuppressesSelection(t *testing.T) {
+	t.Parallel()
+
+	u := newCompletionsScrollTestUI(t)
+	area := u.completionsArea
+	require.Equal(t, 10, area.Dy(), "the popup shows ten rows")
+	barX := area.Max.X - 1
+	require.True(t, image.Pt(barX, area.Min.Y).In(u.composerTextareaRect()),
+		"the bar must overlap the textarea for this test to be meaningful")
+
+	selectedChat := u.chat.Selected()
+	require.Zero(t, u.completions.Offset())
+
+	// Hovering the bar highlights it without hovering a completion row.
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: barX, Y: area.Min.Y}))
+	require.Equal(t, "completions", u.router().Hovered())
+
+	// Dragging the thumb from the top row to the bottom row scrolls to the
+	// end and never starts a textarea or chat selection.
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: barX, Y: area.Min.Y, Button: tea.MouseLeft}))
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: barX, Y: area.Max.Y - 1}))
+	require.Equal(t, 10, u.completions.Offset(), "dragging the thumb scrolls the popup")
+	require.Zero(t, u.completions.Selected(), "dragging must not select a completion")
+	require.False(t, u.composerMouse.dragging, "grabbing the bar must not start text selection")
+	require.False(t, u.textarea.HasSelection(), "grabbing the bar must not select textarea text")
+	require.False(t, u.chat.IsDragging(), "grabbing the bar must not start a chat selection")
+	require.False(t, u.chat.HasHighlight())
+	require.Equal(t, selectedChat, u.chat.Selected())
+
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: barX, Y: area.Max.Y - 1, Button: tea.MouseLeft}))
+	u.View()
+
+	// The thumb now sits at the bottom, so clicking the top row tracks
+	// pages back toward the start without selecting the row there.
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: barX, Y: area.Min.Y, Button: tea.MouseLeft}))
+	require.Zero(t, u.completions.Offset(), "clicking above the thumb pages up")
+	require.Zero(t, u.completions.Selected(), "a track click must not move the selection")
+	require.False(t, u.composerMouse.dragging)
+	require.False(t, u.textarea.HasSelection())
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: barX, Y: area.Min.Y, Button: tea.MouseLeft}))
+
+	// The wheel over the bar still scrolls the popup.
+	u.Update(common.CoalescedWheelMsg{
+		Mouse:  tea.Mouse{X: barX, Y: area.Min.Y},
+		DeltaY: 2,
+	})
+	require.Greater(t, u.completions.Offset(), 0, "the wheel over the bar still scrolls")
+	require.Zero(t, u.completions.Selected())
 }
