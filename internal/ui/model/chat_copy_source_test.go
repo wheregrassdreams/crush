@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/chat"
@@ -234,4 +235,111 @@ func TestChatHighlightContentPartialShellItemUnchanged(t *testing.T) {
 		0, 0, last-1, c.list.Width()-1,
 	))
 	require.Equal(t, want, c.HighlightContent())
+}
+
+// TestChatHighlightContentPartialColumnAcrossWrappedRows verifies a selection
+// that starts and ends mid-row maps both columns to the same source flow, so
+// the renderer's wrap stays a space.
+func TestChatHighlightContentPartialColumnAcrossWrappedRows(t *testing.T) {
+	t.Parallel()
+
+	source := strings.Repeat("alpha beta gamma delta ", 5)
+	item := assistantItem(t, source)
+	c := newCopyChat(t, item, 30, 40)
+	rows := renderedRows(item, c.list.Width())
+	first, last := contentBounds(rows)
+	require.Greater(t, last, first, "paragraph must wrap")
+
+	const startCol, endCol = 3, 6
+	selectContentRange(t, c, item, first, startCol, first+1, endCol)
+	copied := c.HighlightContent()
+
+	want := strings.TrimSpace(rows[first][startCol:] + " " + rows[first+1][:endCol])
+	require.Equal(t, want, copied)
+	require.NotContains(t, copied, "\n", "a wrap inside one source line must not become a newline")
+}
+
+// TestChatHighlightContentUserHardNewline verifies a user message's real
+// newline survives a partial selection.
+func TestChatHighlightContentUserHardNewline(t *testing.T) {
+	t.Parallel()
+
+	source := "first line of the prompt\nsecond line of the prompt\nthird line of the prompt"
+	item := userItem(t, source)
+	c := newCopyChat(t, item, 40, 20)
+	rows := renderedRows(item, c.list.Width())
+	first, _ := contentBounds(rows)
+
+	// Stop before the last line so this is a partial selection, not the
+	// whole-item source copy path.
+	selectContentRange(t, c, item, first, 0, first+1, c.list.Width()-1)
+	require.Equal(t,
+		"first line of the prompt\nsecond line of the prompt",
+		c.HighlightContent(),
+	)
+}
+
+// TestChatHighlightContentListMappingExact verifies list items stay on their
+// own lines while an item's renderer wraps are joined.
+func TestChatHighlightContentListMappingExact(t *testing.T) {
+	t.Parallel()
+
+	source := "- first item that is long enough to wrap at this width\n- second item\n- third item"
+	item := assistantItem(t, source)
+	c := newCopyChat(t, item, 30, 30)
+	rows := renderedRows(item, c.list.Width())
+	first, last := contentBounds(rows)
+
+	// Select up to the row before the last item so the selection is partial.
+	selectContentRange(t, c, item, first, 0, last-1, c.list.Width()-1)
+	copied := c.HighlightContent()
+
+	require.Equal(t,
+		"• first item that is long enough to wrap at this width\n• second item",
+		copied,
+	)
+}
+
+// TestChatHighlightContentTableFallsBack verifies a renderer-rewritten table
+// keeps the rendered-row heuristic instead of fabricating source spans.
+func TestChatHighlightContentTableFallsBack(t *testing.T) {
+	t.Parallel()
+
+	item := assistantItem(t, "| a | b |\n|---|---|\n| 1 | 2 |")
+	c := newCopyChat(t, item, 40, 20)
+	rows := renderedRows(item, c.list.Width())
+	first, last := contentBounds(rows)
+	require.Greater(t, last, first, "table must have several rows")
+
+	selectContentRange(t, c, item, first, 0, last-1, c.list.Width()-1)
+	copied := c.HighlightContent()
+	require.Contains(t, copied, "│", "table rows keep their rendered shape")
+
+	rendered := item.RawRender(c.list.Width())
+	hi := item.(list.Highlightable)
+	startLine, startCol, endLine, endCol := hi.Highlight()
+	want := strings.TrimSpace(list.HighlightContent(
+		rendered,
+		uv.Rect(0, 0, c.list.Width(), lipgloss.Height(rendered)),
+		startLine, startCol, endLine, endCol,
+	))
+	require.Equal(t, want, copied)
+}
+
+// TestChatHighlightContentNoANSIOrCorruption verifies a mapped partial copy
+// never leaks escape sequences, codespan sentinels, or renderer padding.
+func TestChatHighlightContentNoANSIOrCorruption(t *testing.T) {
+	t.Parallel()
+
+	source := "# Heading\n\nA paragraph with **bold** and `code` that wraps over a few rows.\n\n```go\nfunc main() {}\n```"
+	item := assistantItem(t, source)
+	c := newCopyChat(t, item, 30, 40)
+	rows := renderedRows(item, c.list.Width())
+	first, last := contentBounds(rows)
+
+	selectContentRange(t, c, item, first, 0, last-1, c.list.Width()-1)
+	copied := c.HighlightContent()
+	require.NotContains(t, copied, "\x1b")
+	require.NotContains(t, copied, "︎")
+	require.NotContains(t, copied, "\u00a0")
 }

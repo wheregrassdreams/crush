@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -227,6 +228,20 @@ type AssistantMessageItem struct {
 	thinkingSec assistantSection
 	contentSec  assistantSection
 	errorSec    assistantSection
+
+	// contentMap* describe the content section's last render so a
+	// selection copy can map its rows back to the message source. The map
+	// itself is built lazily: partial copy is rare and the streaming path
+	// must not pay for it on every delta. contentMapLine is the row the
+	// content section starts on in the assembled message.
+	contentMapOut   string
+	contentMapSrc   string
+	contentMapWidth int
+	contentMapLine  int
+	contentPlain    bool
+	contentMap      *sourcemap.Map
+	contentMapFor   sourceMapKey
+	sourceMapLine   int
 
 	// streamingContent caches a "stable prefix" glamour render of
 	// the assistant content body so each streaming flush only
@@ -514,11 +529,19 @@ func (a *AssistantMessageItem) renderMessageContent(width int) (string, int) {
 	}
 	a.setImageRegionOffset(imageOffset)
 
+	a.contentMapLine = 0
 	if content != "" {
 		if len(messageParts) > 0 {
 			messageParts = append(messageParts, "")
+			// The source map is built for the content section alone, so
+			// record the row it starts on to shift the map into message
+			// coordinates.
+			a.contentMapLine = lipgloss.Height(strings.Join(messageParts, "\n"))
 		}
 		messageParts = append(messageParts, a.cachedContent(width))
+	} else {
+		a.contentMapOut = ""
+		a.contentPlain = false
 	}
 
 	if a.message.IsFinished() {
@@ -691,21 +714,31 @@ func (a *AssistantMessageItem) cachedContent(width int) string {
 	// Hide the end plan marker and wrap the message in a background "card" so
 	// the plan stands out from regular assistant replies. Mirrors the
 	// ThinkingBox treatment.
+	stripped := common.StripPlanMarkers(text)
 	var out string
+	plain := true
 	switch {
 	case common.PlanReadyMarkerPresent(text):
-		out = a.renderPlanCard(common.StripPlanMarkers(text), width)
+		out = a.renderPlanCard(stripped, width)
+		plain = false
 	case a.planStreaming() && common.PlanStartMarkerPresent(text):
 		// While the plan streams, draw the card as an open box: top
 		// and side borders only. The bottom border closes once the
 		// plan-ready marker arrives. The plan-start marker gates the
 		// card so intermediate exploratory replies in plan mode never
 		// grow a border.
-		out = a.renderPlanCardStreaming(common.StripPlanMarkers(text), width)
+		out = a.renderPlanCardStreaming(stripped, width)
+		plain = false
 	default:
-		out = a.renderMarkdown(common.StripPlanMarkers(text), width)
+		out = a.renderMarkdown(stripped, width)
 	}
 	a.contentSec.store(width, srcHash, extra, out, 0)
+	a.contentMapOut = out
+	a.contentMapSrc = stripped
+	a.contentMapWidth = width
+	a.contentPlain = plain
+	a.contentMap = nil
+	a.contentMapFor = sourceMapKey{}
 	return out
 }
 
@@ -1014,14 +1047,36 @@ func (a *AssistantMessageItem) Message() *message.Message {
 	return a.message
 }
 
-// SourceText implements [SelectionSource] with the response body: the
-// rendered rows are a wrap of this Markdown, so a partial selection can use it
-// to recover the source's real newlines.
-func (a *AssistantMessageItem) SourceText() string {
-	if a.message == nil {
-		return ""
+// SelectionSourceMap implements [SelectionSourceMapper] for the response
+// body. The map is built lazily from the cached content render; thinking
+// boxes, image sections, error banners, and plan cards have no mapping and
+// fall back to the rendered-row heuristic.
+func (a *AssistantMessageItem) SelectionSourceMap() *sourcemap.Map {
+	if a.message == nil || !a.contentPlain || a.contentMapOut == "" ||
+		a.contentMapSrc == "" || a.contentMapWidth <= 0 {
+		return nil
 	}
-	return strings.TrimSpace(a.message.Content().Text)
+	key := sourceMapKey{
+		out:   a.contentMapOut,
+		src:   a.contentMapSrc,
+		width: a.contentMapWidth,
+	}
+	if a.contentMap != nil && a.contentMapFor == key && a.sourceMapLine == a.contentMapLine {
+		return a.contentMap
+	}
+	renderer := common.MarkdownRenderer(a.sty, key.width)
+	mu := common.LockMarkdownRenderer(renderer)
+	mu.Lock()
+	mapped := common.BuildMarkdownSourceMap(renderer, key.src, key.out, false)
+	mu.Unlock()
+	if mapped == nil {
+		return nil
+	}
+	mapped = mapped.WithOffset(a.contentMapLine)
+	a.contentMap = mapped
+	a.contentMapFor = key
+	a.sourceMapLine = a.contentMapLine
+	return mapped
 }
 
 // BlockText implements [BlockCopyable]. The response body wins; a
@@ -1109,6 +1164,14 @@ func (a *AssistantMessageItem) clearCache() {
 	a.thinkingHash = 0
 	a.thinkingHashLen = 0
 	a.thinkingHashSample = ""
+	a.contentMapOut = ""
+	a.contentMapSrc = ""
+	a.contentMapWidth = 0
+	a.contentMapLine = 0
+	a.contentPlain = false
+	a.contentMap = nil
+	a.contentMapFor = sourceMapKey{}
+	a.sourceMapLine = 0
 }
 
 // ToggleExpanded advances the F5 thinking view-mode cycle and returns
