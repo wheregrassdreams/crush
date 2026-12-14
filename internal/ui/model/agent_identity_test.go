@@ -84,8 +84,15 @@ func TestOpenCommandsDialogShowsAgentEntry(t *testing.T) {
 	d := u.dialog.Dialog(dialog.CommandsID)
 	require.NotNil(t, d)
 
+	area := image.Rect(0, 0, 120, 40)
 	scr := uv.NewScreenBuffer(120, 40)
-	d.Draw(scr, image.Rect(0, 0, 120, 40))
+	// Draw once so the list learns its viewport height, then scroll to the
+	// end: the client command list outgrew the palette, so the identity
+	// entry starts below the fold.
+	d.Draw(scr, area)
+	d.HandleMsg(common.CoalescedWheelMsg{DeltaY: 1 << 10})
+	scr = uv.NewScreenBuffer(120, 40)
+	d.Draw(scr, area)
 	require.Contains(t, screenBufferText(scr), "Agent")
 }
 
