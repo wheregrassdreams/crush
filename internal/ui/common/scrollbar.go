@@ -153,9 +153,10 @@ func ScrollbarStateFor(hovered, dragging bool) ScrollbarState {
 }
 
 // glyph returns the block element that fills the thumb cell for this state.
-// Idle draws a thin centre line; hover and drag share a slightly wider
-// centred block, so the affordance grows symmetrically on both sides while
-// staying inside the same terminal cell.
+// Idle draws a thin centre line; hover and drag share U+2588 FULL BLOCK,
+// which inks the whole cell. Block elements span the full cell height, so a
+// multi-row thumb has no vertical padding and its rows join into one
+// continuous bar.
 func (st ScrollbarState) glyph() string {
 	if st == ScrollbarIdle {
 		return styles.ScrollbarThumb

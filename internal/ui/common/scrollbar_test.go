@@ -165,9 +165,9 @@ func TestScrollbar_StableRendering(t *testing.T) {
 	}
 }
 
-// TestScrollbarStateGlyphs pins the thumb glyphs: each must occupy exactly
-// one terminal cell, hover must differ from idle, and drag must reuse the
-// hover glyph.
+// TestScrollbarStateGlyphs pins the thumb glyphs: idle is the thin centre
+// line, hover and drag share U+2588 FULL BLOCK, and every glyph occupies
+// exactly one terminal cell.
 func TestScrollbarStateGlyphs(t *testing.T) {
 	t.Parallel()
 
@@ -175,14 +175,47 @@ func TestScrollbarStateGlyphs(t *testing.T) {
 	hover := ScrollbarHover.glyph()
 	drag := ScrollbarDrag.glyph()
 
+	require.Equal(t, "┃", idle)
+	require.Equal(t, "█", hover)
 	require.Equal(t, styles.ScrollbarThumb, idle)
 	require.Equal(t, styles.ScrollbarThumbHover, hover)
-	require.NotEqual(t, idle, hover, "hover must widen the thumb")
+	require.NotEqual(t, idle, hover, "hover must thicken the thumb")
 	require.Equal(t, hover, drag, "drag must keep the hover glyph")
 
 	for _, glyph := range []string{idle, hover, drag} {
 		require.Equal(t, 1, ansi.StringWidth(glyph),
 			"scrollbar glyph %q must stay one column wide", glyph)
+	}
+
+	// U+2588 FULL BLOCK is a block element: its ink covers the whole
+	// cell, top to bottom, by definition. Assert the code point directly
+	// so a future glyph swap cannot silently reintroduce the vertical
+	// padding that made U+25AE look dashed.
+	require.Equal(t, []rune{'\u2588'}, []rune(hover))
+}
+
+// TestScrollbarThumbFillHasNoVerticalGaps pins why the hover thumb is
+// continuous by construction: every thumb row paints the same full-block
+// cell, so rows join edge to edge with no blank space or vertical padding
+// inside a row. A glyph like U+25AE would leave gaps even though the row
+// count stayed correct.
+func TestScrollbarThumbFillHasNoVerticalGaps(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	g := NewScrollbarGeometry(10, 40, 10, 0) // Thumb rows 0 and 1.
+	require.Greater(t, g.ThumbSize, 1, "need a multi-row thumb to test continuity")
+
+	lines := strings.Split(ScrollbarGeometryRows(&sty, g, ScrollbarHover), "\n")
+	require.Len(t, lines, g.Height)
+
+	thumbRows := lines[g.ThumbTop : g.ThumbTop+g.ThumbSize]
+	require.Len(t, thumbRows, g.ThumbSize)
+	for i, line := range thumbRows {
+		require.Equal(t, styles.ScrollbarThumbHover, ansi.Strip(line),
+			"thumb row %d must be inked by the full block", i)
+		require.Equal(t, thumbRows[0], line,
+			"thumb row %d must render identically to its neighbour so the rows join", i)
 	}
 }
 

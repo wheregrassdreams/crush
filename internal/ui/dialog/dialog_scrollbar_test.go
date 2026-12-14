@@ -140,13 +140,15 @@ func TestSessionScrollbarDragGlyph(t *testing.T) {
 	idle := sessionScrollbarThumbCell(t, dialog)
 	require.Equal(t, styles.ScrollbarThumb, idle.Content,
 		"the resting thumb is a thin centre line")
+	require.Equal(t, "┃", idle.Content)
 	require.Equal(t, 1, idle.Width)
 
 	dialog.HandleMsg(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
 	require.True(t, dialog.scrollbar.hovered)
 	hover := sessionScrollbarThumbCell(t, dialog)
 	require.Equal(t, styles.ScrollbarThumbHover, hover.Content,
-		"hovering widens the thumb symmetrically")
+		"hovering fills the thumb cell with a full block")
+	require.Equal(t, "█", hover.Content)
 	require.NotEqual(t, idle.Content, hover.Content)
 	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
 		"hovering must keep the idle thumb colour")

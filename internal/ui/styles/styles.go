@@ -77,10 +77,15 @@ const (
 	// Scrollbar thumb glyphs. Every state occupies exactly one terminal
 	// cell, so changing state never changes the scrollbar width or
 	// reflows the layout: idle is a thin centre line, while hover and
-	// drag share a slightly wider centred block that grows on both sides
-	// of the bar without spilling into a neighbouring cell.
+	// drag share a full block that inks the whole cell.
+	//
+	// U+2588 FULL BLOCK is a block element, defined to fill the entire
+	// cell height, so vertically adjacent thumb rows meet edge to edge
+	// and read as one continuous bar. Non-block glyphs such as U+25AE
+	// BLACK VERTICAL RECTANGLE are drawn with padding above and below by
+	// many fonts, which leaves visible gaps between rows.
 	ScrollbarThumb      string = "┃"
-	ScrollbarThumbHover string = "▮"
+	ScrollbarThumbHover string = "█"
 	ScrollbarTrack      string = "│"
 
 	// Severity icons are Nerd Font glyphs, shown only when the terminal

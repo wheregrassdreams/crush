@@ -222,7 +222,7 @@ func TestChatScrollbarDragGlyph(t *testing.T) {
 	require.True(t, u.chat.scrollbarHovered)
 	hover := chatScrollbarThumbCell(t, u)
 	require.Equal(t, styles.ScrollbarThumbHover, hover.Content,
-		"hovering widens the thumb symmetrically without moving it")
+		"hovering fills the thumb cell without moving it")
 	require.NotEqual(t, idle.Content, hover.Content)
 	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
 		"hovering must keep the idle thumb colour")
@@ -278,7 +278,7 @@ func TestSidebarScrollbarDragGlyph(t *testing.T) {
 	hover := sidebarScrollbarThumbCell(t, u)
 	require.Equal(t, styles.ScrollbarThumbHover, hover.Content)
 	require.NotEqual(t, idle.Content, hover.Content,
-		"hovering must widen the thumb symmetrically")
+		"hovering must fill the thumb cell")
 	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
 		"hovering must keep the idle thumb colour")
 	require.Equal(t, 1, hover.Width)
