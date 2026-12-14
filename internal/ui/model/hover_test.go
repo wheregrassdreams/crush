@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/chat"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
@@ -183,6 +184,83 @@ func TestHoverTooltipHidesOnLeaveOrKeypress(t *testing.T) {
 	u.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
 	_, ok = u.chat.HoverTooltip(u.layout.main.Dx())
 	require.False(t, ok, "any keypress must hide the tooltip")
+}
+
+// TestHoverTooltipDisabledDrawsNothing checks the feature flag keeps the
+// floating tooltip off even while a tool card is hovered. The content
+// builder is untouched, so re-enabling only needs to flip
+// hoverTooltipEnabled back to true.
+func TestHoverTooltipDisabledDrawsNothing(t *testing.T) {
+	t.Parallel()
+	if hoverTooltipEnabled {
+		t.Skip("hover tooltip is enabled; this test covers the disabled path")
+	}
+
+	u := newFrameTestUI(t)
+	u.mouseHover = true
+	u.chat.SetMessages(newHoverTestTool(t, u, "tool-1", "a.go"))
+	u.chat.ScrollToBottom()
+	u.updateLayoutAndSize()
+
+	inside := tea.MouseMotionMsg{X: u.layout.main.Min.X + 2, Y: u.layout.main.Min.Y}
+	u.Update(inside)
+	require.Equal(t, "tool-1", u.chat.HoverTargetID(),
+		"the pointer must hover the tool card")
+	pt, hovered := u.chat.HoverPoint()
+	require.True(t, hovered, "the pointer must be over the chat viewport")
+
+	// The tooltip content still resolves for the hovered card; only the
+	// paint path is disabled.
+	area := u.layout.main
+	tip, ok := u.chat.HoverTooltip(area.Dx())
+	require.True(t, ok, "tooltip content must remain available at the unit level")
+	require.Contains(t, ansi.Strip(tip), "View")
+
+	// The draw path is a no-op on an empty screen: if the flag failed to
+	// short-circuit, the box would paint into this buffer.
+	scr := uv.NewScreenBuffer(area.Dx(), area.Dy())
+	blank := scr.Render()
+	u.drawHoverTooltip(scr, image.Rect(0, 0, area.Dx(), area.Dy()))
+	require.Equal(t, blank, scr.Render(),
+		"the disabled tooltip must not paint any cell")
+
+	// View runs the same path; the tooltip's rounded top-left corner
+	// must not appear where it would have been placed.
+	w, h := lipgloss.Width(tip), lipgloss.Height(tip)
+	origin := tooltipOrigin(image.Pt(area.Min.X+pt.X, area.Min.Y+pt.Y), w, h, area)
+	lines := strings.Split(ansi.Strip(u.View().Content), "\n")
+	require.Greater(t, len(lines), origin.Y)
+	if row := []rune(lines[origin.Y]); origin.X < len(row) {
+		require.NotEqual(t, "╭", string(row[origin.X]),
+			"View must not paint the tooltip's top-left corner")
+	}
+}
+
+// TestHoverAccentSurvivesDisabledTooltip checks that turning the floating
+// tooltip off leaves the hover affordances intact: motion tracking is still
+// requested and the hovered tool card still draws its accent and hint.
+func TestHoverAccentSurvivesDisabledTooltip(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.mouseHover = true
+	item := newHoverTestTool(t, u, "tool-1", "a.go")
+	u.chat.SetMessages(item)
+	u.chat.ScrollToBottom()
+	u.updateLayoutAndSize()
+
+	require.True(t, u.mouseHover, "mouse hover must stay enabled")
+	require.True(t, u.wantsChatHover(),
+		"motion reporting must stay on for hover affordances")
+
+	inside := tea.MouseMotionMsg{X: u.layout.main.Min.X + 2, Y: u.layout.main.Min.Y}
+	u.Update(inside)
+	require.Equal(t, "tool-1", u.chat.HoverTargetID())
+
+	rendered := item.Render(u.chat.list.Width())
+	require.Contains(t, rendered, "▌", "the hovered card must still draw the accent")
+	require.Contains(t, rendered, "click to expand",
+		"the hovered card must still show its expansion hint")
 }
 
 // TestHoverMotionFrameReuse checks the two halves of the repaint contract:

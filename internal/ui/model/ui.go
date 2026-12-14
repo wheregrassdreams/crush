@@ -4156,10 +4156,22 @@ func (m *UI) backToBottomHit(x, y int) bool {
 	return m.backToBottomVisible() && image.Pt(x, y).In(m.backToBottomArea)
 }
 
+// hoverTooltipEnabled gates the floating tooltip painted near the pointer
+// over hoverable tool cards and images. It is off while the tooltip design
+// is under revision. Hover tracking, hover accents, and the tooltip content
+// builders (Chat.HoverTooltip, HoverInfo, ImageHoverInfo) stay in place, so
+// setting it back to true restores the tooltip without any other change.
+const hoverTooltipEnabled = false
+
 // drawHoverTooltip paints the hover tooltip over the chat area, near the
 // pointer and clamped inside the viewport. It draws above the transcript
-// but below dialogs, which are painted later.
+// but below dialogs, which are painted later. Painting is skipped entirely
+// while hoverTooltipEnabled is false; hover accents are unaffected because
+// they are rendered by the chat items themselves.
 func (m *UI) drawHoverTooltip(scr uv.Screen, area image.Rectangle) {
+	if !hoverTooltipEnabled {
+		return
+	}
 	if !m.mouseHover || m.chat == nil || m.dialog.HasDialogs() {
 		return
 	}
