@@ -1342,6 +1342,11 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Pills.TodoLabel = lipgloss.NewStyle().Foreground(o.fgBase)
 	s.Pills.TodoProgress = lipgloss.NewStyle().Foreground(o.fgMoreSubtle)
 	s.Pills.TodoCurrentTask = lipgloss.NewStyle().Foreground(o.fgMostSubtle)
+	// Priority badges share one narrow cell so switching between H, M and L
+	// never reflows the pill; only the semantic hue changes.
+	s.Pills.TodoPriorityHigh = lipgloss.NewStyle().Bold(true).Foreground(o.destructive)
+	s.Pills.TodoPriorityMedium = lipgloss.NewStyle().Bold(true).Foreground(o.warning)
+	s.Pills.TodoPriorityLow = lipgloss.NewStyle().Bold(true).Foreground(o.success)
 	s.Pills.TodoSpinner = lipgloss.NewStyle().Foreground(o.successMostSubtle)
 	s.Pills.HelpKey = lipgloss.NewStyle().Foreground(o.fgMoreSubtle)
 	s.Pills.HelpText = lipgloss.NewStyle().Foreground(o.fgMostSubtle)

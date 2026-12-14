@@ -701,6 +701,9 @@ type Styles struct {
 		TodoLabel          lipgloss.Style // "To-Do" label
 		TodoProgress       lipgloss.Style // Todo ratio (e.g. "2/5")
 		TodoCurrentTask    lipgloss.Style // Current in-progress task name
+		TodoPriorityHigh   lipgloss.Style // "H" badge for high-priority tasks
+		TodoPriorityMedium lipgloss.Style // "M" badge for medium-priority tasks
+		TodoPriorityLow    lipgloss.Style // "L" badge for low-priority tasks
 		TodoSpinner        lipgloss.Style // Todo spinner style
 		HelpKey            lipgloss.Style // Keystroke hint style
 		HelpText           lipgloss.Style // Help action text style

@@ -135,6 +135,22 @@ func (t *TodosToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 	return joinToolParts(header, sty.Tool.Body.Render(body))
 }
 
+// TodoPriorityBadge returns the compact, semantically styled priority badge
+// (H, M or L) for a todo. Empty or unknown priorities return "", so callers
+// add no text and keep their existing layout.
+func TodoPriorityBadge(sty *styles.Styles, priority string) string {
+	switch strings.ToLower(strings.TrimSpace(priority)) {
+	case "high":
+		return sty.Pills.TodoPriorityHigh.Render("H")
+	case "medium":
+		return sty.Pills.TodoPriorityMedium.Render("M")
+	case "low":
+		return sty.Pills.TodoPriorityLow.Render("L")
+	default:
+		return ""
+	}
+}
+
 // FormatTodosList formats a list of todos for display.
 func FormatTodosList(sty *styles.Styles, todos []session.Todo, inProgressIcon string, width int) string {
 	if len(todos) == 0 {
@@ -157,6 +173,10 @@ func FormatTodosList(sty *styles.Styles, todos []session.Todo, inProgressIcon st
 			prefix = sty.Tool.TodoInProgressIcon.Render(inProgressIcon + " ")
 		default:
 			prefix = sty.Tool.TodoPendingIcon.Render(styles.TodoPendingIcon) + " "
+		}
+
+		if badge := TodoPriorityBadge(sty, todo.Priority); badge != "" {
+			prefix += badge + " "
 		}
 
 		text := todo.Content

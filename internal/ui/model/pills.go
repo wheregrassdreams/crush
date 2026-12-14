@@ -61,8 +61,19 @@ func queuePill(queue int, t *styles.Styles) string {
 	return t.Pills.Focused.Render(content)
 }
 
+// todoPillTaskBudget returns how many columns the current task text may use
+// so the pill never outgrows width. A wide panel does not grow the task
+// beyond the fixed cap, and a narrow panel truncates instead of overflowing.
+func todoPillTaskBudget(width int, meta string, frame lipgloss.Style) int {
+	budget := maxTaskDisplayLength
+	if width > 0 {
+		budget = min(budget, width-frame.GetHorizontalFrameSize()-ansi.StringWidth(meta)-2)
+	}
+	return budget
+}
+
 // todoPill renders the todo progress pill with optional spinner and task name.
-func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *styles.Styles) string {
+func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *styles.Styles, width int) string {
 	if !hasIncompleteTodos(todos) {
 		return ""
 	}
@@ -93,11 +104,22 @@ func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *st
 		if currentTodo.ActiveForm != "" {
 			taskText = currentTodo.ActiveForm
 		}
-		if ansi.StringWidth(taskText) > maxTaskDisplayLength {
-			taskText = ansi.Truncate(taskText, maxTaskDisplayLength-1, "…")
+		meta := fmt.Sprintf("%s %s %s", spinnerView, label, progress)
+		if badge := chat.TodoPriorityBadge(t, currentTodo.Priority); badge != "" {
+			meta = fmt.Sprintf("%s %s", meta, badge)
 		}
-		task := t.Pills.TodoCurrentTask.Render(taskText)
-		content = fmt.Sprintf("%s %s %s  %s", spinnerView, label, progress, task)
+		if budget := todoPillTaskBudget(width, meta, t.Pills.Focused); budget > 0 {
+			if ansi.StringWidth(taskText) > budget {
+				taskText = ansi.Truncate(taskText, budget, "…")
+			}
+			content = fmt.Sprintf("%s  %s", meta, t.Pills.TodoCurrentTask.Render(taskText))
+		} else {
+			// Even the metadata no longer fits: keep the pill inside the
+			// panel rather than letting the area clip it.
+			if inner := width - t.Pills.Focused.GetHorizontalFrameSize(); inner > 0 {
+				content = ansi.Truncate(meta, inner, "…")
+			}
+		}
 	} else {
 		content = fmt.Sprintf("%s %s", label, progress)
 	}
@@ -361,7 +383,7 @@ func (m *UI) renderPills() {
 
 	var pills []string
 	if hasIncomplete {
-		pills = append(pills, todoPill(m.session.Todos, inProgressIcon, m.pillsExpanded, t))
+		pills = append(pills, todoPill(m.session.Todos, inProgressIcon, m.pillsExpanded, t, contentWidth))
 	}
 	if hasQueue {
 		pills = append(pills, queuePill(m.promptQueue.Shown(), t))

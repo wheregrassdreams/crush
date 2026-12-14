@@ -31,8 +31,8 @@ type Todo struct {
 	Status     TodoStatus `json:"status"`
 	ActiveForm string     `json:"active_form"`
 	// Priority is the agent's ordering hint (high, medium, low). The pills
-	// render content and status only; it is kept so a richer renderer does
-	// not have to ask the agent again.
+	// render it as a compact semantic badge; empty or unknown values add
+	// nothing.
 	Priority string `json:"priority,omitempty"`
 }
 
