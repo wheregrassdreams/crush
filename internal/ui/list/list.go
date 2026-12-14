@@ -904,6 +904,29 @@ func (l *List) SelectLastInView() {
 	l.selectedIdx = endIdx
 }
 
+// ItemViewportBounds returns the top row and height of the item at index in
+// viewport coordinates. It reports false when the item is not visible.
+func (l *List) ItemViewportBounds(index int) (top, height int, ok bool) {
+	if index < l.offsetIdx || index >= len(l.items) {
+		return 0, 0, false
+	}
+	currentLine := -l.offsetLine
+	for i := l.offsetIdx; i <= index && currentLine < l.height; i++ {
+		itemHeight := l.itemHeight(i)
+		if i == index {
+			if currentLine+itemHeight <= 0 {
+				return 0, 0, false
+			}
+			return currentLine, itemHeight, true
+		}
+		currentLine += itemHeight
+		if l.gap > 0 {
+			currentLine += l.gap
+		}
+	}
+	return 0, 0, false
+}
+
 // ItemAt returns the item at the given index.
 func (l *List) ItemAt(index int) Item {
 	if index < 0 || index >= len(l.items) {

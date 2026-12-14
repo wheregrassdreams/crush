@@ -933,6 +933,19 @@ func (m *Chat) MessageItemAt(i int) chat.MessageItem {
 	return item
 }
 
+// MessageItemAtPosition returns the message item under a viewport cell, or
+// nil when the cell is over a gap or outside the visible items.
+func (m *Chat) MessageItemAtPosition(x, y int) chat.MessageItem {
+	idx, _ := m.list.ItemIndexAtPosition(x, y)
+	return m.MessageItemAt(idx)
+}
+
+// ItemViewportBounds returns the top row and height of the item at index in
+// viewport coordinates, or ok false when the item is not visible.
+func (m *Chat) ItemViewportBounds(index int) (top, height int, ok bool) {
+	return m.list.ItemViewportBounds(index)
+}
+
 // LastAssistantMessage returns the most recent assistant message that has
 // text, or nil when no assistant has replied yet. Empty streaming messages
 // are skipped so copying the last response never grabs a blank placeholder.
@@ -1019,6 +1032,25 @@ func (m *Chat) ClearMessageFocusIfHoveredElsewhere() {
 	if selected := m.list.Selected(); selected >= 0 && selected != m.hoverItem {
 		m.list.SetSelected(-1)
 	}
+}
+
+// ToggleExpandedMessage toggles the expandable item with the given ID. It
+// returns whether an item was found and toggled.
+func (m *Chat) ToggleExpandedMessage(id string) bool {
+	item := m.MessageItem(id)
+	if item == nil {
+		return false
+	}
+	expandable, ok := item.(chat.Expandable)
+	if !ok {
+		return false
+	}
+	wasFollowing := m.follow
+	expandable.ToggleExpanded()
+	if wasFollowing {
+		m.ScrollToBottom()
+	}
+	return true
 }
 
 // ToggleFocusedToolExpanded toggles the focused tool card, the same

@@ -1005,6 +1005,30 @@ func (a *AssistantMessageItem) Message() *message.Message {
 	return a.message
 }
 
+// BlockText implements [BlockCopyable]. The response body wins; a
+// thinking-only turn falls back to its reasoning so the block is not
+// silently uncopyable.
+func (a *AssistantMessageItem) BlockText() string {
+	if a.message == nil {
+		return ""
+	}
+	if text := strings.TrimSpace(a.message.Content().Text); text != "" {
+		return text
+	}
+	return a.message.ReasoningContent().Thinking
+}
+
+// CanExpand implements [BlockExpandState]. Only a turn with thinking has
+// something to expand; the toggle is a no-op otherwise.
+func (a *AssistantMessageItem) CanExpand() bool {
+	return a.message != nil && strings.TrimSpace(a.message.ReasoningContent().Thinking) != ""
+}
+
+// Expanded implements [BlockExpandState].
+func (a *AssistantMessageItem) Expanded() bool {
+	return a.thinkingViewMode != thinkingCollapsed
+}
+
 // SetMessage is used to update the underlying message. Only the
 // sub-section caches whose source text or extras changed are
 // invalidated; the others survive and serve cache hits on the next

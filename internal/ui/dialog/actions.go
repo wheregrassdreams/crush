@@ -132,6 +132,13 @@ type (
 	// ActionShowAgentIdentity asks the frontend to show the connected
 	// agent's negotiated identity as a local, non-destructive note.
 	ActionShowAgentIdentity struct{}
+	// ActionMessageAction carries a choice from the transcript block action
+	// menu. ItemID identifies the block; the frontend re-reads its state.
+	ActionMessageAction struct {
+		ItemID string
+		Kind   MessageActionKind
+		Text   string
+	}
 )
 
 // MCP session-config editor actions. They only touch the config store: the

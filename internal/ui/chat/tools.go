@@ -711,6 +711,27 @@ func addFooterHint(sty *styles.Styles, rendered string, width int, text string) 
 	return strings.Join(lines, "\n")
 }
 
+// BlockText implements [BlockCopyable] using the same formatted call and
+// result content the c/y copy shortcut uses.
+func (t *baseToolMessageItem) BlockText() string {
+	if t == nil {
+		return ""
+	}
+	return t.formatToolForCopy()
+}
+
+// CanExpand implements [BlockExpandState]. A tool card always toggles, even
+// when its current output fits: the extra state is harmless and the action
+// is consistent across cards.
+func (t *baseToolMessageItem) CanExpand() bool {
+	return true
+}
+
+// Expanded implements [BlockExpandState].
+func (t *baseToolMessageItem) Expanded() bool {
+	return t.expandedContent
+}
+
 // HandleKeyEvent implements KeyEventHandler.
 func (t *baseToolMessageItem) HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd) {
 	if k := key.String(); k == "c" || k == "y" {

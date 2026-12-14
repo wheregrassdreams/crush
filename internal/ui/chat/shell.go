@@ -166,6 +166,26 @@ func (s *ShellItem) HandleMouseClick(btn ansi.MouseButton, x, y int) bool {
 	return btn == ansi.MouseLeft
 }
 
+// BlockText implements [BlockCopyable] with the command and its plain-text
+// output, matching the c/y copy shortcut.
+func (s *ShellItem) BlockText() string {
+	text := "$ " + s.command
+	if output := ansi.Strip(s.output.String()); strings.TrimSpace(output) != "" {
+		text += "\n" + output
+	}
+	return text
+}
+
+// CanExpand implements [BlockExpandState].
+func (s *ShellItem) CanExpand() bool {
+	return true
+}
+
+// Expanded implements [BlockExpandState].
+func (s *ShellItem) Expanded() bool {
+	return s.expandedContent
+}
+
 // HandleKeyEvent implements KeyEventHandler for copy and horizontal scrolling.
 func (s *ShellItem) HandleKeyEvent(key tea.KeyMsg) (bool, tea.Cmd) {
 	switch k := key.String(); k {

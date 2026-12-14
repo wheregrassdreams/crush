@@ -1155,6 +1155,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		// A right click on a transcript block opens its action menu at the
+		// pointer. It deliberately does not select or focus the block.
+		if msg.Button == tea.MouseRight && m.openMessageActionsAtPointer(msg.X, msg.Y) {
+			return m, tea.Batch(cmds...)
+		}
+
 		// A click starts a selection/focus interaction; it is not hover.
 		// Drop the keyboard message cursor first: a click on a message
 		// re-establishes it on that item, a click elsewhere leaves none.
@@ -2093,6 +2099,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 
 	switch msg := action.(type) {
 	// Generic dialog messages
+	case dialog.ActionMessageAction:
+		if cmd := m.handleMessageAction(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionClose:
 		if m.dialog.ContainsDialog(dialog.FilePickerID) {
 			defer fimage.ResetCache()
@@ -3046,6 +3056,8 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Chat.Activate):
 				m.chat.ToggleFocusedToolExpanded()
+			case key.Matches(msg, m.keyMap.Chat.Actions):
+				m.openMessageActionsForFocused()
 			case key.Matches(msg, m.keyMap.ShiftTab):
 				if cmd := m.toggleInputMode(); cmd != nil {
 					cmds = append(cmds, cmd)
@@ -3694,6 +3706,7 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.PageDown,
 				k.Chat.FocusMessage,
 				k.Chat.Activate,
+				k.Chat.Actions,
 				k.Chat.Copy,
 			)
 			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
@@ -3857,6 +3870,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 				[]key.Binding{
 					k.Chat.FocusMessage,
 					k.Chat.Activate,
+					k.Chat.Actions,
 					k.Chat.Copy,
 					k.Chat.ClearHighlight,
 				},

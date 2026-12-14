@@ -69,9 +69,11 @@ type KeyMap struct {
 		FocusChat      key.Binding
 		// FocusMessage moves the keyboard cursor between messages and
 		// Activate runs the focused item's default action (expand a tool
-		// card).
+		// card). Actions opens the contextual block menu for the focused
+		// message.
 		FocusMessage key.Binding
 		Activate     key.Binding
+		Actions      key.Binding
 	}
 
 	Initialize struct {
@@ -324,6 +326,13 @@ func DefaultKeyMap() KeyMap {
 	km.Chat.Activate = key.NewBinding(
 		key.WithKeys("enter"),
 		key.WithHelp("enter", "expand"),
+	)
+	km.Chat.Actions = key.NewBinding(
+		// ctrl+shift+a is free in the chat: its only use, select all, is
+		// bound to the composer. Alt+enter was rejected because many
+		// terminals cannot distinguish it from plain enter.
+		key.WithKeys("ctrl+shift+a"),
+		key.WithHelp("ctrl+shift+a", "actions"),
 	)
 	km.Initialize.Yes = key.NewBinding(
 		key.WithKeys("y", "Y"),

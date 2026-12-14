@@ -89,6 +89,16 @@ func (m *UserMessageItem) Message() *message.Message {
 	return m.message
 }
 
+// BlockText implements [BlockCopyable]. Attachments are not copied: their
+// binary payload has no useful text form, and an image-only prompt returns
+// an empty string so the menu omits copy actions.
+func (m *UserMessageItem) BlockText() string {
+	if m.message == nil {
+		return ""
+	}
+	return m.message.Content().Text
+}
+
 // RawRender implements [MessageItem].
 func (m *UserMessageItem) RawRender(width int) string {
 	cappedWidth := cappedMessageWidth(width)

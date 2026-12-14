@@ -1,0 +1,264 @@
+package model
+
+import (
+	"image"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/chat"
+	"github.com/charmbracelet/crush/internal/ui/dialog"
+	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/stretchr/testify/require"
+)
+
+// blockTestUser builds a real user message item with text.
+func blockTestUser(sty *styles.Styles, id, text string) chat.MessageItem {
+	return chat.NewUserMessageItem(sty, &message.Message{
+		ID:    id,
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: text}},
+	}, nil)
+}
+
+// blockTestAssistant builds a real assistant message item, optionally with
+// thinking so it is expandable.
+func blockTestAssistant(sty *styles.Styles, thinking string) chat.MessageItem {
+	parts := []message.ContentPart{message.TextContent{Text: "reply"}}
+	if thinking != "" {
+		parts = append(parts, message.ReasoningContent{Thinking: thinking})
+	}
+	return chat.NewAssistantMessageItem(sty, &message.Message{
+		ID:    "assistant-1",
+		Role:  message.Assistant,
+		Parts: parts,
+	})
+}
+
+// blockTestTool builds a tool card with copyable result content.
+func blockTestTool(sty *styles.Styles) chat.MessageItem {
+	return chat.NewToolMessageItem(sty, "msg-1", message.ToolCall{
+		ID:       "tool-1",
+		Name:     "view",
+		Input:    `{"file_path":"main.go"}`,
+		Finished: true,
+	}, &message.ToolResult{
+		ToolCallID: "tool-1",
+		Name:       "view",
+		Content:    "package main",
+	}, false, "/tmp")
+}
+
+func menuLabels(actions []dialog.MessageAction) []string {
+	labels := make([]string, len(actions))
+	for i, action := range actions {
+		labels[i] = action.Label
+	}
+	return labels
+}
+
+func TestBlockMenuActionsPerItemType(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	sty := u.com.Styles
+
+	t.Run("user message copies but does not expand", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(blockTestUser(sty, "user-1", "hello"))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+		require.Equal(t, "hello", actions[0].Text)
+		require.Equal(t, "hello", actions[1].Text)
+		require.Equal(t, dialog.MessageActionClose, actions[2].Kind)
+	})
+
+	t.Run("assistant with thinking adds expand", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(blockTestAssistant(sty, "reasoning"))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
+		require.Equal(t, dialog.MessageActionToggleExpand, actions[2].Kind)
+	})
+
+	t.Run("assistant without thinking has no expand row", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(blockTestAssistant(sty, ""))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+	})
+
+	t.Run("tool card copies and expands", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(blockTestTool(sty))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
+		require.Contains(t, actions[0].Text, "package main")
+	})
+
+	t.Run("expanded tool card labels collapse", func(t *testing.T) {
+		t.Parallel()
+		item := blockTestTool(sty)
+		item.(chat.Expandable).ToggleExpanded()
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, "Collapse", actions[2].Label)
+	})
+
+	t.Run("shell item copies and expands", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(chat.NewShellItem(sty, "echo hi", "hi", 0))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
+		require.Equal(t, "$ echo hi\nhi", actions[0].Text)
+	})
+
+	t.Run("notice copies without expand", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(chat.NewNoticeItem(sty, "local note"))
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+	})
+
+	t.Run("info footer has no menu", func(t *testing.T) {
+		t.Parallel()
+		item := chat.NewAssistantInfoItem(sty, &message.Message{ID: "m-1"}, &config.Config{}, time.Now())
+		_, ok := blockMenuActions(item)
+		require.False(t, ok)
+	})
+
+	t.Run("image-only message has no menu", func(t *testing.T) {
+		t.Parallel()
+		item := chat.NewUserMessageItem(sty, &message.Message{
+			ID:   "user-image",
+			Role: message.User,
+			Parts: []message.ContentPart{message.BinaryContent{
+				Path:     "cat.png",
+				MIMEType: "image/png",
+				Data:     []byte("not-an-image"),
+			}},
+		}, nil)
+		_, ok := blockMenuActions(item)
+		require.False(t, ok, "there is no text to copy and nothing to expand")
+	})
+
+	t.Run("pending spinner has no menu", func(t *testing.T) {
+		t.Parallel()
+		_, ok := blockMenuActions(chat.NewPendingAssistantItem(sty, "session-1"))
+		require.False(t, ok)
+	})
+}
+
+func TestMessageActionsKeyTrigger(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.chat.SetMessages(
+		blockTestUser(u.com.Styles, "user-1", "hello"),
+		blockTestUser(u.com.Styles, "user-2", "world"),
+	)
+	u.chat.ScrollToTop()
+	u.updateLayoutAndSize()
+	u.focus = uiFocusMain
+	u.chat.Focus()
+	u.chat.SetSelected(0)
+
+	u.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl | tea.ModShift})
+	require.True(t, u.dialog.ContainsDialog(dialog.MessageActionsID),
+		"ctrl+shift+a must open the focused block menu")
+
+	u.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID),
+		"escape must close the block menu")
+
+	// With no focused message the trigger is a no-op.
+	u.chat.SetSelected(-1)
+	u.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl | tea.ModShift})
+	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID))
+}
+
+func TestMessageActionsRightClickOpensAtPointer(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.chat.SetMessages(blockTestUser(u.com.Styles, "user-1", "hello"))
+	u.chat.ScrollToTop()
+	u.updateLayoutAndSize()
+	require.Equal(t, -1, u.chat.Selected())
+
+	point := image.Pt(u.layout.main.Min.X+2, u.layout.main.Min.Y)
+	u.Update(tea.MouseClickMsg(tea.Mouse{
+		X:      point.X,
+		Y:      point.Y,
+		Button: tea.MouseRight,
+	}))
+	require.True(t, u.dialog.ContainsDialog(dialog.MessageActionsID))
+	require.Equal(t, -1, u.chat.Selected(), "right click must not select the block")
+
+	// A left click outside the menu dismisses it.
+	u.Update(tea.MouseClickMsg(tea.Mouse{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseLeft,
+	}))
+	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID))
+}
+
+func TestMessageActionsCopyToPrompt(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.textarea.SetValue("draft")
+	u.focus = uiFocusMain
+	u.dialog.OpenDialog(dialog.NewMessageActions(u.com, image.Pt(5, 5), "item-1", []dialog.MessageAction{
+		{Kind: dialog.MessageActionCopyToPrompt, Label: "Copy to prompt", Text: "block text"},
+	}))
+
+	u.handleMessageAction(dialog.ActionMessageAction{
+		ItemID: "item-1",
+		Kind:   dialog.MessageActionCopyToPrompt,
+		Text:   "block text",
+	})
+	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID),
+		"the menu closes before the action runs")
+	require.Equal(t, "draft\nblock text", u.textarea.Value())
+	require.Equal(t, uiFocusEditor, u.focus)
+	require.True(t, u.textarea.Focused(), "copy to prompt must focus the composer")
+	require.False(t, u.chat.Focused())
+}
+
+func TestMessageActionsCopyLeavesComposerAlone(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.textarea.SetValue("draft")
+	u.focus = uiFocusMain
+
+	cmd := u.handleMessageAction(dialog.ActionMessageAction{
+		ItemID: "item-1",
+		Kind:   dialog.MessageActionCopy,
+		Text:   "block text",
+	})
+	require.NotNil(t, cmd, "copy must return the clipboard command")
+	require.Equal(t, "draft", u.textarea.Value())
+	require.Equal(t, uiFocusMain, u.focus, "copy must not move focus")
+}
+
+func TestMessageActionsToggleExpand(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	item := blockTestTool(u.com.Styles)
+	u.chat.SetMessages(item)
+	u.chat.ScrollToTop()
+	u.updateLayoutAndSize()
+
+	require.Nil(t, u.handleMessageAction(dialog.ActionMessageAction{
+		ItemID: item.ID(),
+		Kind:   dialog.MessageActionToggleExpand,
+	}))
+	_, expanded := chat.BlockExpandable(item)
+	require.True(t, expanded, "the action must toggle the block by ID")
+}

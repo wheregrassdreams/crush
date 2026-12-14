@@ -43,6 +43,12 @@ func NewNoticeItem(sty *styles.Styles, text string) *NoticeItem {
 // ID implements [MessageItem].
 func (n *NoticeItem) ID() string { return n.id }
 
+// BlockText implements [BlockCopyable]. A notice is local prose, so copying
+// it is useful.
+func (n *NoticeItem) BlockText() string {
+	return n.text
+}
+
 // RawRender implements [list.RawRenderable].
 func (n *NoticeItem) RawRender(width int) string {
 	innerWidth := max(0, width-MessageLeftPaddingTotal)
