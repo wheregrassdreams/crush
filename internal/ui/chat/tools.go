@@ -57,6 +57,7 @@ type ToolMessageItem interface {
 
 	ToolCall() message.ToolCall
 	SetToolCall(tc message.ToolCall)
+	Result() *message.ToolResult
 	SetResult(res *message.ToolResult)
 	MessageID() string
 	SetMessageID(id string)
@@ -509,6 +510,12 @@ func (t *baseToolMessageItem) spinnerTimer() string {
 	return common.CurrentElapsed()
 }
 
+// Result returns the tool result associated with this message item, or
+// nil while the tool is still running.
+func (t *baseToolMessageItem) Result() *message.ToolResult {
+	return t.result
+}
+
 // SetResult sets the tool result associated with this message item.
 func (t *baseToolMessageItem) SetResult(res *message.ToolResult) {
 	t.result = res
@@ -544,9 +551,10 @@ func (t *baseToolMessageItem) SetStatus(status ToolStatus) {
 	t.Bump()
 }
 
-// Status returns the current tool status.
+// Status returns the current tool status, accounting for a result that
+// has landed since the status was last set.
 func (t *baseToolMessageItem) Status() ToolStatus {
-	return t.status
+	return t.computeStatus()
 }
 
 // computeStatus computes the effective status considering the result.

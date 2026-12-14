@@ -2154,6 +2154,14 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 		m.chat.RemoveMessage(chat.AssistantInfoID(msg.ID))
 	}
 
+	// Index the results up front so a call created by this update can be
+	// born finished: parts may list the result before the call, and a
+	// result can land in the same update that first carries its call.
+	results := make(map[string]message.ToolResult, len(msg.ToolResults()))
+	for _, tr := range msg.ToolResults() {
+		results[tr.ToolCallID] = tr
+	}
+
 	m.chat.RemoveStaleToolCalls(msg.ID, msg.ToolCalls())
 
 	var items []chat.MessageItem
@@ -2166,13 +2174,34 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 			if (tc.Finished && !existingToolCall.Finished) || tc.Input != existingToolCall.Input {
 				toolItem.SetToolCall(tc)
 			}
+			continue
 		}
-		if existingToolItem == nil {
-			items = append(items, chat.NewToolMessageItem(m.com.Styles, msg.ID, tc, nil, false, m.com.Workspace.WorkingDir()))
+		var result *message.ToolResult
+		if tr, ok := results[tc.ID]; ok {
+			res := tr
+			result = &res
 		}
+		items = append(items, chat.NewToolMessageItem(m.com.Styles, msg.ID, tc, result, false, m.com.Workspace.WorkingDir()))
 	}
 
 	m.chat.AppendMessages(items...)
+
+	// The incremental path used to update tool calls only, so a streamed
+	// call never received its result and kept spinning after the tool
+	// finished. Apply every result to its card; SetResult takes a copy so
+	// the card does not alias the loop variable.
+	for _, tr := range msg.ToolResults() {
+		toolItem, ok := m.chat.MessageItem(tr.ToolCallID).(chat.ToolMessageItem)
+		if !ok {
+			continue
+		}
+		// A card created above already carries this result.
+		if existing := toolItem.Result(); existing != nil && *existing == tr {
+			continue
+		}
+		result := tr
+		toolItem.SetResult(&result)
+	}
 	if m.chat.Follow() {
 		m.chat.ScrollToBottom()
 		m.chat.SelectLast()

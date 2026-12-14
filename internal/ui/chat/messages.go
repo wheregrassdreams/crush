@@ -469,8 +469,10 @@ func formatHypercreditSavings(v float64) string {
 // ExtractMessageItems extracts [MessageItem]s from a [message.Message]. It
 // returns all parts of the message as [MessageItem]s.
 //
-// For assistant messages with tool calls, pass a toolResults map to link results.
-// Use BuildToolResultMap to create this map from all messages in a session.
+// For assistant messages with tool calls, pass a toolResults map to link
+// results stored as separate tool-role messages. Use BuildToolResultMap to
+// create this map from all messages in a session. Results carried inline on
+// the assistant message itself are linked as well.
 func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults map[string]message.ToolResult, workingDir string, opts ...ItemOptions) []MessageItem {
 	switch msg.Role {
 	case message.User:
@@ -496,9 +498,18 @@ func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults m
 		if ShouldRenderAssistantMessage(msg) {
 			items = append(items, NewAssistantMessageItem(sty, msg, opts...))
 		}
+		// Streamed turns append results to the assistant message itself,
+		// so a rebuilt transcript must link those too, or every finished
+		// tool renders as still waiting.
+		inlineResults := make(map[string]message.ToolResult, len(msg.ToolResults()))
+		for _, tr := range msg.ToolResults() {
+			inlineResults[tr.ToolCallID] = tr
+		}
 		for _, tc := range msg.ToolCalls() {
 			var result *message.ToolResult
 			if tr, ok := toolResults[tc.ID]; ok {
+				result = &tr
+			} else if tr, ok := inlineResults[tc.ID]; ok {
 				result = &tr
 			}
 			item := NewToolMessageItem(
