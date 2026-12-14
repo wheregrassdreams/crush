@@ -26,6 +26,7 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/crush/internal/bang"
 	"github.com/charmbracelet/crush/internal/clipboard"
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
@@ -53,6 +54,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
 	"github.com/charmbracelet/ultraviolet/screen"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/editor"
 	xstrings "github.com/charmbracelet/x/exp/strings"
 )
@@ -295,6 +297,11 @@ type UI struct {
 	// bangMode tracks whether the editor is in bang (!) shell mode.
 	bangMode     bool
 	bangWasEmpty bool // true when bang prompt became empty on last keystroke
+
+	// bangRisk is the advisory risk assessment of the current bang-mode
+	// command, recomputed at the end of every Update. Safe outside bang
+	// mode.
+	bangRisk bang.Assessment
 
 	// pendingBangCommand holds a shell command that was issued before
 	// the session finished loading. The loadSessionMsg handler creates
@@ -829,6 +836,9 @@ func (m *UI) applyChatScroll(lines int) {
 
 // Update handles updates to the UI model.
 func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Update has many early returns; a deferred refresh keeps the bang
+	// risk strip in step with the editor after every one of them.
+	defer m.refreshBangRisk()
 	var cmds []tea.Cmd
 	m.beginFrameUpdate()
 	// Update terminal capabilities
@@ -3446,7 +3456,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			x = screenW - w
 		}
 		x = max(0, x)
-		y = max(0, y+1) // Offset for attachments row
+		// Offset for the attachments row and the bang risk strip.
+		y = max(0, y+1+m.bangWarningHeight())
 
 		m.completionsArea = image.Rect(x, y, x+w, y+h)
 		completionsView := uv.NewStyledString(m.completions.Render())
@@ -3497,8 +3508,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 		if m.textarea.Focused() {
 			cur := m.textarea.Cursor()
-			cur.X++                            // Adjust for app margins
-			cur.Y += m.layout.editor.Min.Y + 1 // Offset for attachments row
+			cur.X++ // Adjust for app margins
+			// Offset for the attachments row and the bang risk strip.
+			cur.Y += m.layout.editor.Min.Y + m.bangWarningHeight() + 1
 			return cur
 		}
 	}
@@ -4699,7 +4711,8 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 	helpHeight := 1
 	// The editor height: textarea height + margin for attachments and bottom spacing.
 	// When an inline editor is active, use its height instead.
-	editorHeight := m.textarea.Height() + m.editorAttachmentsHeight() + 1
+	editorHeight := m.textarea.Height() + m.editorAttachmentsHeight() +
+		m.bangWarningHeight() + 1
 	if m.activeInline != nil {
 		// The editor content width depends only on terminal width
 		// and layout (not on editor height), so passing the current
@@ -5487,11 +5500,64 @@ func (m *UI) renderEditorView(width int) string {
 	if len(m.attachments.List()) > 0 {
 		attachmentsView = m.attachments.Render(width)
 	}
-	return strings.Join([]string{
-		attachmentsView,
-		m.textarea.View(),
-		"", // margin at bottom of editor
-	}, "\n")
+	lines := []string{attachmentsView}
+	if warning := m.bangWarningView(width); warning != "" {
+		lines = append(lines, warning)
+	}
+	lines = append(lines, m.textarea.View(), "")
+	return strings.Join(lines, "\n")
+}
+
+// bangWarningHeight reports the rows the bang risk strip occupies.
+func (m *UI) bangWarningHeight() int {
+	if m.bangRisk.Level == bang.RiskSafe || m.bangRisk.Reason == "" {
+		return 0
+	}
+	return 1
+}
+
+// bangWarningView renders the one-line risk strip for bang mode, using
+// the same warning chrome as status toasts. It returns "" when the
+// current command is not flagged.
+func (m *UI) bangWarningView(width int) string {
+	if m.bangRisk.Level == bang.RiskSafe || m.bangRisk.Reason == "" {
+		return ""
+	}
+	t := m.com.Styles
+	tag := t.Status.WarnIndicator
+	if m.bangRisk.Level == bang.RiskDangerous {
+		tag = tag.SetString("DANGER")
+	}
+	line := tag.Render() + t.Status.WarnMessage.Render(m.bangRisk.Reason)
+	return ansi.Truncate(line, width, "…")
+}
+
+// refreshBangRisk recomputes the advisory risk of the current bang-mode
+// command. The verdict does not block execution; it only drives the
+// warning strip. Recalculating on every update keeps the strip live as
+// the user types, on history recall, and on paste, and clears it when
+// bang mode ends.
+func (m *UI) refreshBangRisk() {
+	var next bang.Assessment
+	if m.bangMode {
+		next = bang.Assess(m.textarea.Value())
+	}
+	prev := m.bangRisk
+	if next == prev {
+		return
+	}
+	m.bangRisk = next
+	m.invalidateFrames()
+	// The strip adds a row to the editor, so the layout only needs to be
+	// recomputed when it appears or disappears, not when the reason
+	// changes.
+	if (prev.Level == bang.RiskSafe) != (next.Level == bang.RiskSafe) &&
+		m.status != nil && m.chat != nil {
+		m.updateLayoutAndSize()
+		if m.chat.Follow() {
+			m.chat.ScrollToBottom()
+		}
+	}
 }
 
 // cacheSidebarLogo renders and caches the sidebar logo at the specified width.

@@ -32,6 +32,14 @@
 // everything is also streamed through the caller's callback as it
 // arrives. A truncated result ends with a marker so the user knows why
 // the tail is missing.
+//
+// # Risk warning
+//
+// Because a `!` command bypasses the agent's permission checks, [Assess]
+// classifies the typed line as safe, a warning, or dangerous. The result
+// is advisory: the TUI shows a one-line strip above the editor while the
+// command is being typed, and Enter still runs it. Assessment is a token
+// scan rather than a shell parse; its limits are documented on [Assess].
 package bang
 
 import (

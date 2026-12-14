@@ -49,7 +49,8 @@ func (m *UI) composerTextareaRect() image.Rectangle {
 	if m.layout.editor.Empty() || m.textarea.Height() <= 0 {
 		return image.Rectangle{}
 	}
-	origin := image.Pt(m.layout.editor.Min.X, m.layout.editor.Min.Y+m.editorAttachmentsHeight())
+	origin := image.Pt(m.layout.editor.Min.X,
+		m.layout.editor.Min.Y+m.editorAttachmentsHeight()+m.bangWarningHeight())
 	return image.Rectangle{
 		Min: origin,
 		Max: image.Pt(m.layout.editor.Max.X, min(origin.Y+m.textarea.Height(), m.layout.editor.Max.Y)),
