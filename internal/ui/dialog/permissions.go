@@ -155,7 +155,10 @@ func defaultPermissionsKeyMap() permissionsKeyMap {
 			key.WithKeys("d", "D"),
 			key.WithHelp("d", "deny"),
 		),
-		Close: CloseKey,
+		Close: key.NewBinding(
+			key.WithKeys("esc", "alt+esc"),
+			key.WithHelp("esc", "deny"),
+		),
 		ToggleDiffMode: key.NewBinding(
 			key.WithKeys("t"),
 			key.WithHelp("t", "toggle diff view"),
@@ -423,6 +426,11 @@ func (p *Permissions) ToolCallID() string {
 // RequestID returns the ID of the permission request this dialog answers.
 func (p *Permissions) RequestID() string {
 	return p.permission.ID
+}
+
+// ToolName returns the name of the tool this dialog is asking about.
+func (p *Permissions) ToolName() string {
+	return p.permission.ToolName
 }
 
 // HandleMsg implements [Dialog].

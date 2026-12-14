@@ -2055,6 +2055,7 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 			ToolCallID: id,
 			Granted:    allow,
 			Denied:     !allow,
+			TimedOut:   timedOut,
 		},
 	})
 	return acpsdk.RequestPermissionResponse{

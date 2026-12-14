@@ -414,6 +414,10 @@ type UI struct {
 	// awaiting a decision, keyed like the permission dialog. The terminal
 	// title marks attention while the set is non-empty.
 	pendingPermissions map[string]struct{}
+	// permissionQueue holds requests that arrived while another permission
+	// modal was already open; they are shown in order as the active one
+	// resolves.
+	permissionQueue []permission.PermissionRequest
 	// custom commands
 	customCommands []commands.CustomCommand
 
@@ -1188,9 +1192,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pubsub.Event[permission.PermissionRequest]:
 		m.trackPermissionRequest(msg.Payload)
 		// The server re-sends a pending request whenever a client reports
-		// its session; keep the dialog already showing it, so its scroll,
-		// diff mode, and selected button survive, and don't notify again.
-		if d, ok := m.dialog.Dialog(dialog.PermissionsID).(*dialog.Permissions); ok && d.RequestID() == msg.Payload.ID {
+		// its session; keep the dialog or queue entry already holding it, so
+		// its scroll, diff mode, and selected button survive, and don't
+		// notify again.
+		if m.hasPermissionRequest(msg.Payload) {
 			break
 		}
 		if cmd := m.openPermissionsDialog(msg.Payload); cmd != nil {
@@ -1203,7 +1208,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	case pubsub.Event[permission.PermissionNotification]:
-		m.handlePermissionNotification(msg.Payload)
+		if cmd := m.handlePermissionNotification(msg.Payload); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case pubsub.Event[question.Request]:
 		// CRUSH_QUESTIONS_PIPED=1: another client (an editor Crush runs in)
 		// shows the questions and answers them, so this UI doesn't ask twice.
@@ -2696,21 +2703,26 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionCancelAuth:
 		cmds = append(cmds, m.cancelAuth())
 	case dialog.ActionPermissionResponse:
-		m.dialog.CloseDialog(dialog.PermissionsID)
+		resolved := true
 		if msg.OptionID != "" {
 			// The agent told us what its options mean; send its exact ID
 			// instead of collapsing the choice back to allow/deny.
-			m.com.Workspace.PermissionSelectOption(msg.Permission, msg.OptionID)
-			break
+			resolved = m.com.Workspace.PermissionSelectOption(msg.Permission, msg.OptionID)
+		} else {
+			switch msg.Action {
+			case dialog.PermissionAllow:
+				resolved = m.com.Workspace.PermissionGrant(msg.Permission)
+			case dialog.PermissionAllowForSession:
+				resolved = m.com.Workspace.PermissionGrantPersistent(msg.Permission)
+			case dialog.PermissionDeny:
+				resolved = m.com.Workspace.PermissionDeny(msg.Permission)
+			}
 		}
-		switch msg.Action {
-		case dialog.PermissionAllow:
-			m.com.Workspace.PermissionGrant(msg.Permission)
-		case dialog.PermissionAllowForSession:
-			m.com.Workspace.PermissionGrantPersistent(msg.Permission)
-		case dialog.PermissionDeny:
-			m.com.Workspace.PermissionDeny(msg.Permission)
+		m.dialog.CloseDialog(dialog.PermissionsID)
+		if !resolved {
+			cmds = append(cmds, util.ReportWarn("That permission request was already resolved or expired."))
 		}
+		m.showNextQueuedPermission()
 
 	case dialog.ActionFilePickerSelected:
 		cmds = append(cmds, tea.Sequence(
@@ -6316,25 +6328,107 @@ func (m *UI) openFilesDialog() tea.Cmd {
 	return cmd
 }
 
-// openPermissionsDialog opens the permissions dialog for a permission request.
+// openPermissionsDialog opens the permissions dialog for a permission request,
+// or queues it behind the one already showing instead of replacing it.
 func (m *UI) openPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
 	// CRUSH_PERMISSIONS_PIPED=1: another client (an editor Crush runs in)
 	// shows the prompts and answers them, so this UI doesn't ask twice.
 	if piped, _ := strconv.ParseBool(os.Getenv("CRUSH_PERMISSIONS_PIPED")); piped {
 		return nil
 	}
-	// Close any existing permissions dialog first.
-	m.dialog.CloseDialog(dialog.PermissionsID)
+	if m.hasPermissionRequest(perm) {
+		return nil
+	}
+	if d, ok := m.dialog.Dialog(dialog.PermissionsID).(*dialog.Permissions); ok && d != nil {
+		m.permissionQueue = append(m.permissionQueue, perm)
+		return util.ReportInfo(fmt.Sprintf("Permission request queued (%d waiting)", len(m.permissionQueue)))
+	}
+	return m.showPermissionsDialog(perm)
+}
 
+// showPermissionsDialog opens the modal for perm.
+func (m *UI) showPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
 	// Get diff mode from config.
 	var opts []dialog.PermissionsOption
-	if diffMode := m.com.Config().Options.TUI.DiffMode; diffMode != "" {
-		opts = append(opts, dialog.WithDiffMode(diffMode == "split"))
+	if cfg := m.com.Config(); cfg != nil && cfg.Options != nil && cfg.Options.TUI != nil {
+		if diffMode := cfg.Options.TUI.DiffMode; diffMode != "" {
+			opts = append(opts, dialog.WithDiffMode(diffMode == "split"))
+		}
 	}
 
 	permDialog := dialog.NewPermissions(m.com, perm, opts...)
 	m.dialog.OpenDialogWithGrace(permDialog)
 	return nil
+}
+
+// permissionKey identifies a permission request for dedupe and matching.
+func permissionKey(perm permission.PermissionRequest) string {
+	if perm.ID != "" {
+		return perm.ID
+	}
+	return perm.ToolCallID
+}
+
+// hasPermissionRequest reports whether perm is already the active modal or
+// waiting in the queue.
+func (m *UI) hasPermissionRequest(perm permission.PermissionRequest) bool {
+	if d, ok := m.dialog.Dialog(dialog.PermissionsID).(*dialog.Permissions); ok && d != nil {
+		if d.RequestID() == perm.ID && perm.ID != "" {
+			return true
+		}
+		if perm.ID == "" && d.ToolCallID() == perm.ToolCallID {
+			return true
+		}
+	}
+	key := permissionKey(perm)
+	if key == "" {
+		return false
+	}
+	for _, queued := range m.permissionQueue {
+		if permissionKey(queued) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// showNextQueuedPermission opens the oldest queued permission request, if any.
+func (m *UI) showNextQueuedPermission() tea.Cmd {
+	if len(m.permissionQueue) == 0 {
+		return nil
+	}
+	next := m.permissionQueue[0]
+	m.permissionQueue = m.permissionQueue[1:]
+	return m.showPermissionsDialog(next)
+}
+
+// dropQueuedPermission removes a resolved request from the queue.
+func (m *UI) dropQueuedPermission(notification permission.PermissionNotification) {
+	if len(m.permissionQueue) == 0 {
+		return
+	}
+	m.permissionQueue = slices.DeleteFunc(m.permissionQueue, func(perm permission.PermissionRequest) bool {
+		if notification.ToolCallID != "" {
+			return perm.ToolCallID == notification.ToolCallID
+		}
+		return false
+	})
+}
+
+// permissionToolName returns a readable tool name for a pending request, for
+// timeout notices.
+func (m *UI) permissionToolName(toolCallID string) string {
+	if d, ok := m.dialog.Dialog(dialog.PermissionsID).(*dialog.Permissions); ok && d != nil && d.ToolCallID() == toolCallID {
+		if name := d.ToolName(); name != "" {
+			return name
+		}
+	}
+	for _, perm := range m.permissionQueue {
+		if perm.ToolCallID == toolCallID && perm.ToolName != "" {
+			return perm.ToolName
+		}
+	}
+	return ""
 }
 
 // openBatchFormDialog activates a tabbed multi-question form in
@@ -6420,32 +6514,52 @@ func (m *UI) collapsedInlineEditor() (dialog.CollapsibleInlineEditor, bool) {
 	return collapsible, true
 }
 
-// handlePermissionNotification updates tool items when permission state changes.
-func (m *UI) handlePermissionNotification(notification permission.PermissionNotification) {
+// handlePermissionNotification updates tool items when permission state changes
+// and advances the dialog queue on a final resolution.
+func (m *UI) handlePermissionNotification(notification permission.PermissionNotification) tea.Cmd {
 	if notification.Granted || notification.Denied || notification.Cancelled {
 		m.resolvePermissionAttention(notification)
 	}
-	if toolItem := m.chat.MessageItem(notification.ToolCallID); toolItem != nil {
-		if permItem, ok := toolItem.(chat.ToolMessageItem); ok {
-			if notification.Granted {
-				permItem.SetStatus(chat.ToolStatusRunning)
-			} else if !notification.Cancelled {
-				permItem.SetStatus(chat.ToolStatusAwaitingPermission)
+	if m.chat != nil {
+		if toolItem := m.chat.MessageItem(notification.ToolCallID); toolItem != nil {
+			if permItem, ok := toolItem.(chat.ToolMessageItem); ok {
+				switch {
+				case notification.Granted:
+					permItem.SetStatus(chat.ToolStatusRunning)
+				case notification.Cancelled:
+					permItem.SetStatus(chat.ToolStatusCanceled)
+				case notification.Denied:
+					permItem.SetStatus(chat.ToolStatusError)
+				}
 			}
 		}
 	}
 
-	// If this notification reflects a final resolution (granted or denied),
-	// dismiss any open permissions dialog whose tool call ID matches. This
-	// covers the case where another client resolved the request remotely.
 	if !notification.Granted && !notification.Denied && !notification.Cancelled {
-		return
+		return nil
 	}
+
+	var cmds []tea.Cmd
+	if notification.TimedOut && notification.Denied && !notification.Granted {
+		msg := "Permission request timed out and was denied."
+		if name := m.permissionToolName(notification.ToolCallID); name != "" {
+			msg = fmt.Sprintf("Permission request for %s timed out and was denied.", name)
+		}
+		cmds = append(cmds, util.ReportWarn(msg))
+	}
+
+	// Remove the request from the queue and, if it is the active modal,
+	// close it and show the next queued request.
+	m.dropQueuedPermission(notification)
 	if d := m.dialog.Dialog(dialog.PermissionsID); d != nil {
 		if perm, ok := d.(*dialog.Permissions); ok && perm.ToolCallID() == notification.ToolCallID {
 			m.dialog.CloseDialog(dialog.PermissionsID)
+			if cmd := m.showNextQueuedPermission(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 	}
+	return tea.Batch(cmds...)
 }
 
 // handlePlanHandoff checks whether a completed run in plan mode contained the

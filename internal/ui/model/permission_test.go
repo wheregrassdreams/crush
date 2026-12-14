@@ -143,7 +143,21 @@ func TestPermissionRequestReplayKeepsDialog(t *testing.T) {
 	require.Same(t, dlg, u.dialog.Dialog(dialog.PermissionsID))
 	require.Len(t, notifier.sent, 1)
 
+	// A concurrent request queues behind the open modal instead of replacing
+	// it; the first request stays visible and no longer gets auto-denied.
 	_, _ = u.Update(permissionEvent("perm-2"))
-	require.NotSame(t, dlg, u.dialog.Dialog(dialog.PermissionsID))
+	require.Same(t, dlg, u.dialog.Dialog(dialog.PermissionsID))
 	require.Len(t, notifier.sent, 2)
+	require.Len(t, u.permissionQueue, 1)
+
+	// Resolving the first closes it and promotes the queued request.
+	u.handlePermissionNotification(permission.PermissionNotification{
+		ToolCallID: "tool-call-perm-1",
+		Granted:    true,
+	})
+	next := u.dialog.Dialog(dialog.PermissionsID)
+	require.NotNil(t, next)
+	require.NotSame(t, dlg, next)
+	require.Equal(t, "perm-2", next.(*dialog.Permissions).RequestID())
+	require.Empty(t, u.permissionQueue)
 }

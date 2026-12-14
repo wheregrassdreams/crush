@@ -80,6 +80,9 @@ type PermissionNotification struct {
 	// Cancelled is set when the request was abandoned before a decision
 	// (the turn was cancelled while the prompt was open).
 	Cancelled bool `json:"cancelled"`
+	// TimedOut is set when the request was auto-denied because nobody
+	// answered before the permission timeout.
+	TimedOut bool `json:"timed_out,omitempty"`
 }
 
 // Outcome is how a permission prompt the user saw was resolved.
