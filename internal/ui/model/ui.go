@@ -2181,6 +2181,14 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionToggleSysadminMode:
 		cmds = append(cmds, m.toggleModeAndReport(permission.PermissionModeSysadmin))
 		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionSetPermissionMode:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.setPermissionModeAndReport(msg.Mode))
+	case dialog.ActionOpenReasoningEffort:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.openReasoningEffortDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionSelectNotificationStyle:
 		cfg := m.com.Config()
 		if cfg != nil && cfg.Options != nil {
@@ -4550,6 +4558,24 @@ func (m *UI) toggleModeAndReport(target permission.PermissionMode) tea.Cmd {
 	}
 }
 
+// setPermissionModeAndReport sets an exact permission mode from the command
+// palette and announces where it landed, using the same banners as the
+// toggle path.
+func (m *UI) setPermissionModeAndReport(mode permission.PermissionMode) tea.Cmd {
+	if mode == permission.PermissionModeYolo && m.mode == uiInputModePlan {
+		return m.switchPlanToYolo()
+	}
+	m.setPermissionMode(mode)
+	switch mode {
+	case permission.PermissionModeSysadmin:
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeSysadmin, Msg: sysadminModeBannerMsg})
+	case permission.PermissionModeYolo:
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg})
+	default:
+		return util.ReportInfo("Permission mode: " + permissionModeName(mode))
+	}
+}
+
 // setEditorPrompt configures the textarea prompt function based on the current
 // permission mode, or whether plan or bang mode is enabled.
 func (m *UI) setEditorPrompt(mode permission.PermissionMode) {
@@ -5406,6 +5432,53 @@ func (m *UI) openModelsDialog() tea.Cmd {
 
 	m.dialog.OpenDialog(dialog.NewModels(m.com, option))
 	return nil
+}
+
+// openReasoningEffortDialog opens the picker for the agent's reasoning-effort
+// option. Like the model picker, a session must exist before the agent
+// advertises it, so opening it early creates the session the first prompt
+// would have created.
+func (m *UI) openReasoningEffortDialog() tea.Cmd {
+	host, ok := m.com.Workspace.(workspace.ConfigHost)
+	if !ok {
+		return util.ReportWarn("The connected agent does not support choosing reasoning effort.")
+	}
+	option, ok := effortConfigOption(host.ConfigOptions())
+	if !ok {
+		if m.hasSession() {
+			return util.ReportWarn("The connected agent does not advertise reasoning effort.")
+		}
+		loadCmd, err := m.ensureSession()
+		if err != nil {
+			return util.ReportError(err)
+		}
+		option, ok = effortConfigOption(host.ConfigOptions())
+		if !ok {
+			return util.ReportWarn("The connected agent does not advertise reasoning effort.")
+		}
+		m.dialog.OpenDialog(dialog.NewConfigOption(m.com, option))
+		return loadCmd
+	}
+	if id := dialog.ConfigOptionDialogID(option.ID); m.dialog.ContainsDialog(id) {
+		m.dialog.BringToFront(id)
+		return nil
+	}
+	m.dialog.OpenDialog(dialog.NewConfigOption(m.com, option))
+	return nil
+}
+
+// effortConfigOption finds the agent's reasoning-effort option by its
+// common protocol ID or its semantic category.
+func effortConfigOption(options []workspace.ConfigOption) (workspace.ConfigOption, bool) {
+	for _, option := range options {
+		if option.Boolean {
+			continue
+		}
+		if option.ID == "reasoning_effort" || option.Category == "thought_level" {
+			return option, true
+		}
+	}
+	return workspace.ConfigOption{}, false
 }
 
 // modelConfigOption returns the option the model picker should show: the

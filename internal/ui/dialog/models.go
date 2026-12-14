@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"image"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/help"
@@ -20,14 +21,23 @@ const ModelsID = "models"
 const (
 	defaultModelsDialogMaxWidth = 73
 	modelsInputPlaceholder      = "Choose a model"
+	configOptionDialogPrefix    = "config-option:"
 )
+
+// ConfigOptionDialogID returns the dialog ID for one config option picker.
+func ConfigOptionDialogID(optionID string) string {
+	return configOptionDialogPrefix + optionID
+}
 
 // Models is a picker for one configuration option the agent advertised,
 // normally the model. The option and its values belong to the session, so
 // the dialog never consults the local provider catalog.
 type Models struct {
-	com    *common.Common
-	option workspace.ConfigOption
+	com         *common.Common
+	option      workspace.ConfigOption
+	id          string
+	title       string
+	placeholder string
 
 	keyMap struct {
 		UpDown   key.Binding
@@ -49,8 +59,27 @@ var _ Dialog = (*Models)(nil)
 
 // NewModels creates a picker for an agent-advertised configuration option.
 func NewModels(com *common.Common, option workspace.ConfigOption) *Models {
+	return newModels(com, option, ModelsID, "Switch Model", modelsInputPlaceholder)
+}
+
+// NewConfigOption creates a picker for any agent-advertised configuration
+// option, such as reasoning effort. It has its own dialog ID so it cannot
+// displace an open model picker.
+func NewConfigOption(com *common.Common, option workspace.ConfigOption) *Models {
+	title := "Switch " + option.Name
+	placeholder := "Choose " + strings.ToLower(option.Name)
+	return newModels(com, option, ConfigOptionDialogID(option.ID), title, placeholder)
+}
+
+func newModels(com *common.Common, option workspace.ConfigOption, id, title, placeholder string) *Models {
 	t := com.Styles
-	m := &Models{com: com, option: option}
+	m := &Models{
+		com:         com,
+		option:      option,
+		id:          id,
+		title:       title,
+		placeholder: placeholder,
+	}
 
 	help := help.New()
 	help.Styles = t.DialogHelpStyles()
@@ -62,7 +91,7 @@ func NewModels(com *common.Common, option workspace.ConfigOption) *Models {
 
 	m.input = textinput.New()
 	m.input.SetVirtualCursor(false)
-	m.input.Placeholder = modelsInputPlaceholder
+	m.input.Placeholder = m.placeholder
 	m.input.SetStyles(com.Styles.TextInput)
 	m.input.Focus()
 
@@ -91,7 +120,7 @@ func NewModels(com *common.Common, option workspace.ConfigOption) *Models {
 
 // ID implements Dialog.
 func (m *Models) ID() string {
-	return ModelsID
+	return m.id
 }
 
 // HandleMsg implements Dialog.
@@ -221,7 +250,7 @@ func (m *Models) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	listHeight, listTotalHeight, _ := sizeDialogList(t, m.list, innerWidth, height)
 
 	rc := NewRenderContext(t, width)
-	rc.Title = "Switch Model"
+	rc.Title = m.title
 	rc.TitleInfo = m.option.Name
 	if m.option.Description != "" {
 		rc.AddPart(t.Dialog.PrimaryText.Render(m.option.Description))

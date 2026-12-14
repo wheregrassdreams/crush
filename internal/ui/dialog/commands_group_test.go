@@ -169,5 +169,18 @@ func TestCommandsPaletteNoToggleQueue(t *testing.T) {
 	t.Parallel()
 
 	d := newGroupedCommands(t, nil, true, true)
-	require.NotContains(t, dialogText(d), "Toggle Queue")
+	require.NotContains(t, commandTitles(d), "Toggle Queue")
+}
+
+// TestCommandsPaletteListsPermissionAndEffort proves the common controls are
+// reachable by name from the palette, not only through their key bindings.
+func TestCommandsPaletteListsPermissionAndEffort(t *testing.T) {
+	t.Parallel()
+
+	d := newGroupedCommands(t, nil, true, false)
+	titles := commandTitles(d)
+	require.Contains(t, titles, "Permission: Normal")
+	require.Contains(t, titles, "Permission: YOLO")
+	require.Contains(t, titles, "Permission: Sysadmin")
+	require.Contains(t, titles, "Reasoning Effort")
 }

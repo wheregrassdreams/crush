@@ -1069,3 +1069,28 @@ func screenBufferText(scr uv.ScreenBuffer) string {
 	}
 	return strings.Join(rows, "\n")
 }
+
+// TestOpenReasoningEffortDialogUsesAdvertisedOption checks the effort command
+// opens a picker from the agent's config options, with its own dialog ID so
+// it cannot displace the model picker.
+func TestOpenReasoningEffortDialogUsesAdvertisedOption(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newConfigHostUI(t)
+	ws.options = append(ws.options, workspace.ConfigOption{
+		ID:       "reasoning_effort",
+		Name:     "Reasoning effort",
+		Category: "thought_level",
+		Current:  "high",
+		Values: []workspace.ConfigOptionValue{
+			{Value: "off", Label: "Off"},
+			{Value: "high", Label: "High"},
+		},
+	})
+	u.session = &session.Session{ID: "sess-1"}
+
+	require.Nil(t, u.openReasoningEffortDialog())
+	d := u.dialog.Dialog(dialog.ConfigOptionDialogID("reasoning_effort"))
+	require.NotNil(t, d, "the effort picker must open")
+	require.Nil(t, u.dialog.Dialog(dialog.ModelsID), "it must not open as the model picker")
+}

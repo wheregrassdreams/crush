@@ -47,13 +47,17 @@ type ActionAuthenticate struct {
 
 // Messages for commands
 type (
-	ActionNewSession              struct{}
-	ActionToggleHelp              struct{}
-	ActionToggleCompactMode       struct{}
-	ActionTogglePills             struct{}
-	ActionExternalEditor          struct{}
-	ActionToggleYoloMode          struct{}
-	ActionToggleSysadminMode      struct{}
+	ActionNewSession         struct{}
+	ActionToggleHelp         struct{}
+	ActionToggleCompactMode  struct{}
+	ActionTogglePills        struct{}
+	ActionExternalEditor     struct{}
+	ActionToggleYoloMode     struct{}
+	ActionToggleSysadminMode struct{}
+	ActionSetPermissionMode  struct {
+		Mode permission.PermissionMode
+	}
+	ActionOpenReasoningEffort     struct{}
 	ActionToggleNotifications     struct{}
 	ActionSelectNotificationStyle struct {
 		Style string
