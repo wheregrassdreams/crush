@@ -59,7 +59,8 @@ type PermissionMode struct {
 	input textinput.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer events can be mapped back to a row.
-	listArea image.Rectangle
+	listArea  image.Rectangle
+	scrollbar ListRegion
 
 	keyMap struct {
 		Select   key.Binding
@@ -138,12 +139,17 @@ func (p *PermissionMode) ID() string {
 func (p *PermissionMode) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
 	case tea.MouseMotionMsg:
-		hoverListItem(p.list.List, p.listArea, msg)
+		p.scrollbar.HandleMotion(p.list.List, p.listArea, msg)
+	case tea.MouseReleaseMsg:
+		p.scrollbar.HandleRelease()
 	case common.CoalescedWheelMsg:
 		if image.Pt(msg.Mouse.X, msg.Mouse.Y).In(p.listArea) && msg.DeltaY != 0 {
 			p.list.ScrollBy(int(msg.DeltaY))
 		}
 	case tea.MouseClickMsg:
+		if p.scrollbar.HandleClick(p.list.List, p.listArea, msg) {
+			return nil
+		}
 		return clickListItem(p.list.List, p.listArea, msg, func(int) Action {
 			return p.activateSelected()
 		})
@@ -227,7 +233,7 @@ func (p *PermissionMode) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	listView := t.Dialog.List.Height(p.list.Height()).Render(p.list.Render())
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, p.list.Offset())
+	listView = p.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, p.list.Offset())
 	rc.AddPart(listView)
 	rc.Help = renderDialogHelp(t, &p.help, p, innerWidth)
 

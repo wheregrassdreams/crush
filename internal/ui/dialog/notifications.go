@@ -46,7 +46,8 @@ type Notifications struct {
 	input textinput.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer events can be mapped back to a row.
-	listArea image.Rectangle
+	listArea  image.Rectangle
+	scrollbar ListRegion
 
 	keyMap struct {
 		Select   key.Binding
@@ -122,8 +123,13 @@ func (n *Notifications) ID() string {
 func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
 	case tea.MouseMotionMsg:
-		hoverListItem(n.list.List, n.listArea, msg)
+		n.scrollbar.HandleMotion(n.list.List, n.listArea, msg)
+	case tea.MouseReleaseMsg:
+		n.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if n.scrollbar.HandleClick(n.list.List, n.listArea, msg) {
+			return nil
+		}
 		return clickListItem(n.list.List, n.listArea, msg, func(int) Action {
 			return n.activateSelected()
 		})
@@ -201,13 +207,9 @@ func (n *Notifications) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	width := max(0, min(notificationsDialogMaxWidth, area.Dx()-t.Dialog.View.GetHorizontalBorderSize()))
 	height := max(0, min(notificationsDialogMaxHeight, area.Dy()-t.Dialog.View.GetVerticalBorderSize()))
 	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
-	heightOffset := t.Dialog.Title.GetVerticalFrameSize() + titleContentHeight +
-		t.Dialog.InputPrompt.GetVerticalFrameSize() + inputContentHeight +
-		t.Dialog.HelpView.GetVerticalFrameSize() +
-		t.Dialog.View.GetVerticalFrameSize()
 
 	n.input.SetWidth(dialogInputTextWidth(t, n.input, innerWidth))
-	n.list.SetSize(innerWidth, max(0, height-heightOffset))
+	listHeight, listTotalHeight, _ := sizeDialogList(t, n.list, innerWidth, height)
 
 	rc := NewRenderContext(t, width)
 	rc.Title = "Notification Style"
@@ -222,6 +224,7 @@ func (n *Notifications) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	listView := t.Dialog.List.Height(n.list.Height()).Render(n.list.Render())
+	listView = n.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, n.list.Offset())
 	rc.AddPart(listView)
 	rc.Help = renderDialogHelp(t, &n.help, n, innerWidth)
 

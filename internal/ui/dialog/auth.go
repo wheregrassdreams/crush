@@ -38,7 +38,8 @@ type Auth struct {
 	input textinput.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer events can be mapped back to a row.
-	listArea image.Rectangle
+	listArea  image.Rectangle
+	scrollbar ListRegion
 
 	keyMap struct {
 		Select   key.Binding
@@ -118,8 +119,13 @@ func (a *Auth) ID() string {
 func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
 	case tea.MouseMotionMsg:
-		hoverListItem(a.list.List, a.listArea, msg)
+		a.scrollbar.HandleMotion(a.list.List, a.listArea, msg)
+	case tea.MouseReleaseMsg:
+		a.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if a.scrollbar.HandleClick(a.list.List, a.listArea, msg) {
+			return nil
+		}
 		return clickListItem(a.list.List, a.listArea, msg, func(int) Action {
 			return a.activateSelected()
 		})
@@ -217,7 +223,7 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		listView = t.Dialog.List.Height(a.list.Height()).Render(a.list.Render())
-		listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, a.list.Offset())
+		listView = a.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, a.list.Offset())
 		rc.AddPart(listView)
 	} else {
 		rc.AddPart(t.Dialog.SecondaryText.Render("The agent needs you to sign in before it can run."))

@@ -162,11 +162,107 @@ func sizeDialogList(t *styles.Styles, l sizer, innerWidth, dialogHeight int) (li
 // content overflows its viewport, and returns view unchanged otherwise.
 // contentSize is the total content height, viewportSize the visible height,
 // and offset the current scroll position.
+//
+// This is the non-interactive path. List dialogs use [ListRegion] instead;
+// the remaining viewport-based dialogs (arguments, permissions) still paint
+// through this helper and have no track-click or thumb-drag handling yet.
 func joinScrollbar(t *styles.Styles, view string, height, contentSize, viewportSize, offset int) string {
 	if sb := common.Scrollbar(t, height, contentSize, viewportSize, offset); sb != "" {
 		return lipgloss.JoinHorizontal(lipgloss.Top, view, sb)
 	}
 	return view
+}
+
+// ListRegion is the interactive scrollbar of one dialog list. It stores the
+// geometry painted by the last Draw, so track clicks and thumb drags use the
+// same rows that are on screen. The list's screen rectangle stays owned by
+// the dialog and is passed to every event, since hover, wheel, and clicks
+// already read that one rectangle.
+type ListRegion struct {
+	geo      common.ScrollbarGeometry
+	dragging bool
+	grab     int // rows from the thumb top where the drag started
+	hovered  bool
+}
+
+// JoinScrollbar paints the list view with this region's scrollbar and
+// records the geometry used, so the next pointer event hit-tests exactly the
+// painted rows. It is the interactive counterpart of [joinScrollbar].
+func (r *ListRegion) JoinScrollbar(t *styles.Styles, view string, height, contentSize, viewportSize, offset int) string {
+	r.geo = common.NewScrollbarGeometry(height, contentSize, viewportSize, offset)
+	if sb := common.ScrollbarGeometryRows(t, r.geo, r.hovered); sb != "" {
+		return lipgloss.JoinHorizontal(lipgloss.Top, view, sb)
+	}
+	return view
+}
+
+// ScrollbarRect returns the screen rectangle of the painted scrollbar column
+// within area, or the zero rectangle when no bar is shown.
+func (r *ListRegion) ScrollbarRect(area image.Rectangle) image.Rectangle {
+	if area.Empty() || !r.geo.Visible() {
+		return image.Rectangle{}
+	}
+	height := min(r.geo.Height, area.Dy())
+	return image.Rect(area.Max.X-1, area.Min.Y, area.Max.X, area.Min.Y+height)
+}
+
+// HandleClick consumes a click on the scrollbar: pressing the thumb starts a
+// drag, pressing the track pages toward the pointer. It reports whether the
+// click hit the bar, in which case the caller must not treat it as a row
+// click.
+func (r *ListRegion) HandleClick(l *list.List, area image.Rectangle, msg tea.MouseClickMsg) bool {
+	bar := r.ScrollbarRect(area)
+	if msg.Button != tea.MouseLeft || !image.Pt(msg.X, msg.Y).In(bar) {
+		return false
+	}
+	row := msg.Y - bar.Min.Y
+	if r.geo.ThumbContains(row) {
+		r.dragging = true
+		r.grab = row - r.geo.ThumbTop
+		return true
+	}
+	r.dragging = false
+	if direction := r.geo.PageDirection(row); direction != 0 {
+		l.ScrollBy(direction * max(1, r.geo.ViewportSize))
+	}
+	return true
+}
+
+// HandleMotion continues a captured thumb drag, or updates the row and
+// scrollbar hover states. It reports whether the scrollbar claimed the
+// motion.
+func (r *ListRegion) HandleMotion(l *list.List, area image.Rectangle, msg tea.MouseMotionMsg) bool {
+	if r.dragging {
+		target := r.geo.OffsetForThumbTop(msg.Y - area.Min.Y - r.grab)
+		if delta := target - l.Offset(); delta != 0 {
+			l.ScrollBy(delta)
+		}
+		return true
+	}
+
+	bar := r.ScrollbarRect(area)
+	r.hovered = !bar.Empty() && image.Pt(msg.X, msg.Y).In(bar)
+	if r.hovered {
+		l.ClearHover()
+		return true
+	}
+	hoverListItem(l, area, msg)
+	return false
+}
+
+// HandleRelease ends a captured thumb drag and reports whether one was
+// active. The router delivers the release even when the pointer left the
+// bar.
+func (r *ListRegion) HandleRelease() bool {
+	wasDragging := r.dragging
+	r.dragging = false
+	r.grab = 0
+	return wasDragging
+}
+
+// ClearHover drops the scrollbar hover affordance.
+func (r *ListRegion) ClearHover() {
+	r.hovered = false
 }
 
 // Maximum share of a list row width the secondary info column may take

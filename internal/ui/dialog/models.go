@@ -46,10 +46,11 @@ type Models struct {
 		Previous key.Binding
 		Close    key.Binding
 	}
-	list     *ModelsList
-	input    textinput.Model
-	help     help.Model
-	listArea image.Rectangle
+	list      *ModelsList
+	input     textinput.Model
+	help      help.Model
+	listArea  image.Rectangle
+	scrollbar ListRegion
 
 	lastClickTime time.Time
 	lastClickID   string
@@ -174,9 +175,15 @@ func (m *Models) HandleMsg(msg tea.Msg) Action {
 		}
 	case tea.MouseMotionMsg:
 		if !m.listArea.Empty() {
-			hoverListItem(m.list.List, m.listArea, msg)
+			m.scrollbar.HandleMotion(m.list.List, m.listArea, msg)
 		}
+	case tea.MouseReleaseMsg:
+		m.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if m.scrollbar.HandleClick(m.list.List, m.listArea, msg) {
+			m.resetMouseClick()
+			return nil
+		}
 		return m.handleMouseClick(msg)
 	}
 	return nil
@@ -260,7 +267,7 @@ func (m *Models) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.AddPart(inputView)
 
 	listView := t.Dialog.List.Height(m.list.Height()).Render(m.list.Render())
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, m.list.Offset())
+	listView = m.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, m.list.Offset())
 	rc.AddPart(listView)
 
 	rc.Help = renderDialogHelp(t, &m.help, m, innerWidth)

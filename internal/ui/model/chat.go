@@ -136,6 +136,15 @@ type Chat struct {
 	scrollbarVisible bool
 	scrollbarHideSeq int    // current sequence number for hide timer
 	scrollbarMode    string // "default", "always", or "never"
+
+	// Scrollbar pointer state. scrollbarArea is the screen rectangle painted
+	// this frame and scrollbarGeo the exact geometry used to paint it, so
+	// hit testing never re-derives the thumb from different inputs.
+	scrollbarArea     image.Rectangle
+	scrollbarGeo      common.ScrollbarGeometry
+	scrollbarHovered  bool
+	scrollbarDragging bool
+	scrollbarGrab     int // rows from the thumb top where the drag started
 	// scrollbarHideArmed is the hide timeout already scheduled, or zero when
 	// none is outstanding. The tick is armed from the UI's Update tail rather
 	// than returned by the scroll calls, so a caller ignoring a command can
@@ -257,15 +266,24 @@ func (m *Chat) Draw(scr uv.Screen, area uv.Rectangle) {
 	}
 
 	// Never drawn while resizing.
+	m.scrollbarArea = image.Rectangle{}
 	if showScrollbar {
-		scrollbar := common.Scrollbar(m.com.Styles, listHeight, m.list.TotalHeight()-1, listHeight, m.list.Offset())
-		if scrollbar != "" {
-			scrollbarArea := image.Rectangle{
+		geo := common.NewScrollbarGeometry(listHeight, m.list.TotalHeight()-1, listHeight, m.list.Offset())
+		if geo.Visible() {
+			m.scrollbarGeo = geo
+			m.scrollbarArea = image.Rectangle{
 				Min: image.Point{X: area.Max.X - m.scrollbarCols(), Y: area.Min.Y},
-				Max: image.Point{X: area.Max.X, Y: area.Max.Y},
+				Max: image.Point{X: area.Max.X, Y: area.Min.Y + geo.Height},
 			}
-			uv.NewStyledString(scrollbar).Draw(scr, scrollbarArea)
+			scrollbar := common.ScrollbarGeometryRows(m.com.Styles, geo, m.scrollbarHovered)
+			uv.NewStyledString(scrollbar).Draw(scr, m.scrollbarArea)
 		}
+	}
+	if m.scrollbarArea.Empty() {
+		// The bar stopped being painted; no press can still be captured.
+		m.scrollbarHovered = false
+		m.scrollbarDragging = false
+		m.scrollbarGrab = 0
 	}
 }
 
@@ -385,6 +403,70 @@ func (m *Chat) scrollbarCols() int {
 		return 0
 	}
 	return 1
+}
+
+// ScrollbarArea returns the screen rectangle of the scrollbar painted by the
+// last Draw, or the zero rectangle when no bar was drawn.
+func (m *Chat) ScrollbarArea() image.Rectangle {
+	return m.scrollbarArea
+}
+
+// SetScrollbarHover updates the pointer-hover affordance on the scrollbar
+// thumb and reports whether the rendered bar changed.
+func (m *Chat) SetScrollbarHover(hovered bool) bool {
+	if m.scrollbarHovered == hovered {
+		return false
+	}
+	m.scrollbarHovered = hovered
+	return true
+}
+
+// ScrollbarPress handles a press on the scrollbar at row y (0 is the top of
+// the painted bar). Pressing the thumb starts a drag; pressing the track
+// pages towards the pointer.
+func (m *Chat) ScrollbarPress(y int) {
+	if !m.scrollbarGeo.Visible() {
+		return
+	}
+	m.showScrollbar()
+	if m.scrollbarGeo.ThumbContains(y) {
+		m.scrollbarDragging = true
+		m.scrollbarGrab = y - m.scrollbarGeo.ThumbTop
+		return
+	}
+	m.scrollbarDragging = false
+	if direction := m.scrollbarGeo.PageDirection(y); direction != 0 {
+		m.ScrollBy(direction * m.scrollbarPage())
+	}
+}
+
+// ScrollbarDrag moves the captured thumb to row y, scrolling the list by the
+// difference from its current offset.
+func (m *Chat) ScrollbarDrag(y int) {
+	if !m.scrollbarDragging || !m.scrollbarGeo.Visible() {
+		return
+	}
+	target := m.scrollbarGeo.OffsetForThumbTop(y - m.scrollbarGrab)
+	if delta := target - m.list.Offset(); delta != 0 {
+		m.ScrollBy(delta)
+	} else {
+		// At a boundary the offset does not move, but the drag is still
+		// activity and must keep the auto-hiding bar on screen.
+		m.showScrollbar()
+	}
+}
+
+// ScrollbarRelease ends a scrollbar drag. The router routes releases here
+// even when the pointer has left the bar.
+func (m *Chat) ScrollbarRelease() {
+	m.scrollbarDragging = false
+	m.scrollbarGrab = 0
+}
+
+// scrollbarPage is the line delta for a track click: one viewport, so a
+// click advances the transcript by a screenful.
+func (m *Chat) scrollbarPage() int {
+	return max(1, m.scrollbarGeo.ViewportSize)
 }
 
 // Len returns the number of items in the chat list.
@@ -573,6 +655,7 @@ type RenderState struct {
 	Selected         int
 	Focused          bool
 	ScrollbarVisible bool
+	ScrollbarHovered bool
 	// ItemsVersion changes when any message mutates its rendered output.
 	ItemsVersion uint64
 	// HoverTool is the ID of the hovered tool card, empty when none. HoverX
@@ -594,6 +677,7 @@ func (m *Chat) RenderState() RenderState {
 		Selected:         m.Selected(),
 		Focused:          m.Focused(),
 		ScrollbarVisible: m.scrollbarVisible,
+		ScrollbarHovered: m.scrollbarHovered,
 		ItemsVersion:     m.list.ItemsVersion(),
 		HoverTool:        m.HoverTargetID(),
 		HoverX:           m.hoverX,
@@ -697,6 +781,9 @@ func (m *Chat) HideScrollbar(seq int) {
 func (m *Chat) resetScrollbar() {
 	m.scrollbarVisible = false
 	m.scrollbarHideArmed = 0
+	m.scrollbarHovered = false
+	m.scrollbarDragging = false
+	m.scrollbarGrab = 0
 }
 
 // ScrollToBottomAndSelectLast scrolls the chat view to the bottom and selects

@@ -376,6 +376,17 @@ type UI struct {
 	sidebarContentWidth     int    // available width for sidebar content
 	sidebarDrawLogo         string // logo to render (may differ from sidebarLogo for short heights)
 
+	// Sidebar scrollbar pointer geometry, captured by drawSidebar so
+	// registration and drag mapping use the exact painted rect.
+	sidebarScrollbarArea     image.Rectangle
+	sidebarScrollbarGeo      common.ScrollbarGeometry
+	sidebarScrollbarHovered  bool
+	sidebarScrollbarDragging bool
+	sidebarScrollbarGrab     int
+	// sidebarScrollbarHideArmed is the hide timeout already scheduled, or
+	// zero when none is outstanding.
+	sidebarScrollbarHideArmed int
+
 	// Sidebar file hover/click geometry. sidebarHoverFile is 1-based so the
 	// zero value means "none" even in minimally built test models.
 	sidebarHoverFile   int
@@ -1504,10 +1515,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.focus == uiFocusSidebar {
 				lines := int(msg.DeltaY)
 				if lines != 0 {
-					m.sidebarOffset = max(0, min(m.sidebarOffset+lines, m.sidebarMaxOffsetVal))
-					m.sidebarScrollbarSeq++
-					m.sidebarScrollbarVisible = true
-					cmds = append(cmds, sidebarScrollbarHideCmd(m.sidebarScrollbarSeq))
+					m.setSidebarScrollOffset(m.sidebarOffset + lines)
 				}
 				break
 			}
@@ -1545,6 +1553,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sidebarScrollbarHideMsg:
 		if msg.seq == m.sidebarScrollbarSeq && m.focus != uiFocusSidebar {
 			m.sidebarScrollbarVisible = false
+			m.sidebarScrollbarHideArmed = 0
 		}
 	case spinner.TickMsg:
 		if m.dialog.HasDialogs() {
@@ -1768,6 +1777,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// handed back to each call site to forward.
 		if cmd := m.chat.EnsureScrollbarHide(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		// Same for the sidebar bar: pointer drags bump the sequence
+		// without returning a command, so the deadline is armed here.
+		if m.sidebarScrollbarVisible && m.focus != uiFocusSidebar &&
+			m.sidebarScrollbarHideArmed != m.sidebarScrollbarSeq {
+			m.sidebarScrollbarHideArmed = m.sidebarScrollbarSeq
+			cmds = append(cmds, sidebarScrollbarHideCmd(m.sidebarScrollbarSeq))
 		}
 	}
 	if cmd := m.endFrameUpdate(); cmd != nil {
@@ -3536,6 +3552,7 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 	if m.state == uiChat && !m.isCompact && m.hasSession() {
 		m.registerSidebarMouseRegions(r)
 	}
+	m.registerChatScrollbarRegion(r)
 
 	if m.state == uiChat && m.chat != nil && m.backToBottomVisible() {
 		r.Push(mouse.Region{
@@ -3649,6 +3666,95 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 			},
 		})
 	}
+
+	// The scrollbar column sits on the right edge of the content rect and
+	// is pushed after the file rows so it wins where they overlap.
+	if !m.sidebarScrollbarArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "sidebar-scrollbar",
+			Rect: m.sidebarScrollbarArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				changed := m.SetSidebarScrollbarHover(!e.Leave)
+				if m.chat != nil && m.chat.ClearHover() {
+					changed = true
+				}
+				m.sidebarHoverFile = 0
+				m.lastHover = time.Time{}
+				if changed {
+					m.invalidateFrames()
+				}
+				return changed
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				m.clearChatHover()
+				if m.chat != nil {
+					m.chat.ClearMessageFocus()
+				}
+				m.SidebarScrollbarPress(e.Point.Y)
+				m.invalidateFrames()
+				return nil
+			},
+			Drag: func(e mouse.Event) {
+				m.SidebarScrollbarDrag(e.Point.Y)
+				m.invalidateFrames()
+			},
+			Release: func(mouse.Event) tea.Cmd {
+				m.SidebarScrollbarRelease()
+				return nil
+			},
+		})
+	}
+}
+
+// registerChatScrollbarRegion publishes the transcript scrollbar painted by
+// the last frame. Its rectangle comes from Chat.Draw, so hit testing covers
+// exactly the rows that were painted (including the layout.main origin).
+func (m *UI) registerChatScrollbarRegion(r *mouse.Router) {
+	if m.chat == nil || m.state != uiChat {
+		return
+	}
+	area := m.chat.ScrollbarArea()
+	if area.Empty() {
+		return
+	}
+	r.Push(mouse.Region{
+		ID:   "chat-scrollbar",
+		Rect: area,
+		Hover: func(e mouse.HoverEvent) bool {
+			changed := m.chat.SetScrollbarHover(!e.Leave)
+			if m.chat.ClearHover() {
+				changed = true
+			}
+			if m.sidebarHoverFile != 0 {
+				m.sidebarHoverFile = 0
+				changed = true
+			}
+			if m.backToBottomHovered {
+				m.backToBottomHovered = false
+				changed = true
+			}
+			m.lastHover = time.Time{}
+			if changed {
+				m.invalidateFrames()
+			}
+			return changed
+		},
+		Press: func(e mouse.Event) tea.Cmd {
+			m.clearChatHover()
+			m.chat.ClearMessageFocus()
+			m.chat.ScrollbarPress(e.Point.Y)
+			m.invalidateFrames()
+			return nil
+		},
+		Drag: func(e mouse.Event) {
+			m.chat.ScrollbarDrag(e.Point.Y)
+			m.invalidateFrames()
+		},
+		Release: func(mouse.Event) tea.Cmd {
+			m.chat.ScrollbarRelease()
+			return nil
+		},
+	})
 }
 
 // setBackToBottomHover updates the jump-to-end highlight, reporting whether

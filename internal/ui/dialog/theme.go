@@ -41,7 +41,8 @@ type Theme struct {
 	input textinput.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer motion can be mapped back to a row.
-	listArea image.Rectangle
+	listArea  image.Rectangle
+	scrollbar ListRegion
 
 	mode          themesMode
 	selectedIndex int
@@ -285,12 +286,18 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
 	case tea.MouseMotionMsg:
 		if th.mode == themesModeNormal && !th.listArea.Empty() {
-			hoverListItem(th.list.List, th.listArea, msg)
+			th.scrollbar.HandleMotion(th.list.List, th.listArea, msg)
 		} else {
 			th.list.ClearHover()
+			th.scrollbar.ClearHover()
 		}
+	case tea.MouseReleaseMsg:
+		th.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
 		if th.mode != themesModeNormal {
+			return nil
+		}
+		if th.scrollbar.HandleClick(th.list.List, th.listArea, msg) {
 			return nil
 		}
 		return clickListItem(th.list.List, th.listArea, msg, func(int) Action {
@@ -517,7 +524,7 @@ func (th *Theme) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	listView := t.Dialog.List.Height(th.list.Height()).Render(th.list.Render())
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, th.list.Offset())
+	listView = th.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, th.list.Offset())
 	rc.AddPart(listView)
 	rc.Help = renderDialogHelp(t, &th.help, th, innerWidth)
 

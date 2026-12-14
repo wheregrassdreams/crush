@@ -47,6 +47,7 @@ type Session struct {
 
 	sessionsMode        sessionsMode
 	bodyArea            image.Rectangle
+	scrollbar           ListRegion
 	scrolledToSelection bool
 	lastClickTime       time.Time
 	lastClickID         string
@@ -241,11 +242,18 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 		}
 	case tea.MouseMotionMsg:
 		if s.sessionsMode == sessionsModeNormal && !s.sessionListArea().Empty() {
-			hoverListItem(s.list.List, s.sessionListArea(), msg)
+			s.scrollbar.HandleMotion(s.list.List, s.sessionListArea(), msg)
 		} else {
 			s.list.ClearHover()
+			s.scrollbar.ClearHover()
 		}
+	case tea.MouseReleaseMsg:
+		s.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if s.scrollbar.HandleClick(s.list.List, s.sessionListArea(), msg) {
+			s.resetMouseClick()
+			return nil
+		}
 		return s.handleMouseClick(msg)
 	}
 	return nil
@@ -364,7 +372,7 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		empty := t.Dialog.Sessions.InfoBlurred.Render("No sessions yet")
 		listView = t.Dialog.List.Height(s.list.Height()).Render(empty)
 	}
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, s.list.Offset())
+	listView = s.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, s.list.Offset())
 	bodyView := listView
 	if banner != "" {
 		bodyView = lipgloss.JoinVertical(lipgloss.Left, banner, bodyView)

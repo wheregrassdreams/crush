@@ -68,6 +68,8 @@ type Commands struct {
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer motion can be mapped back to a row.
 	listArea image.Rectangle
+	// scrollbar is the interactive scrollbar painted beside the list.
+	scrollbar ListRegion
 
 	windowWidth int
 
@@ -177,7 +179,9 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			return ActionCmd{Cmd: cmd}
 		}
 	case tea.MouseMotionMsg:
-		hoverListItem(c.list.List, c.listArea, msg)
+		c.scrollbar.HandleMotion(c.list.List, c.listArea, msg)
+	case tea.MouseReleaseMsg:
+		c.scrollbar.HandleRelease()
 	case common.CoalescedWheelMsg:
 		// The palette can outgrow its viewport (agent commands plus the
 		// client set), so the wheel scrolls the list instead of the
@@ -189,6 +193,9 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			c.list.ScrollBy(int(msg.DeltaY))
 		}
 	case tea.MouseClickMsg:
+		if c.scrollbar.HandleClick(c.list.List, c.listArea, msg) {
+			return nil
+		}
 		return clickListItem(c.list.List, c.listArea, msg, func(int) Action {
 			return c.activateSelected()
 		})
@@ -338,17 +345,13 @@ func (c *Commands) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	innerWidth := width - c.com.Styles.Dialog.View.GetHorizontalFrameSize()
-	heightOffset := t.Dialog.Title.GetVerticalFrameSize() + titleContentHeight +
-		t.Dialog.InputPrompt.GetVerticalFrameSize() + inputContentHeight +
-		t.Dialog.HelpView.GetVerticalFrameSize() +
-		t.Dialog.View.GetVerticalFrameSize()
 
 	c.input.SetWidth(dialogInputTextWidth(t, c.input, innerWidth))
 
-	c.list.SetSize(innerWidth, max(0, height-heightOffset))
+	listHeight, listTotalHeight, listWidth := sizeDialogList(t, c.list, innerWidth, height)
 
 	// Hide the shortcut hints uniformly when the widest would crowd names.
-	applyInfoColumnVisibility(c.list.FilteredItems(), innerWidth, commandInfoMaxPercent)
+	applyInfoColumnVisibility(c.list.FilteredItems(), listWidth, commandInfoMaxPercent)
 
 	rc := NewRenderContext(t, width)
 	rc.Title = "Commands"
@@ -356,6 +359,7 @@ func (c *Commands) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	inputView := t.Dialog.InputPrompt.Render(c.input.View())
 	rc.AddPart(inputView)
 	listView := t.Dialog.List.Height(c.list.Height()).Render(c.list.Render())
+	listView = c.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, c.list.Offset())
 	rc.AddPart(listView)
 	rc.Help = renderDialogHelp(t, &c.help, c, innerWidth)
 

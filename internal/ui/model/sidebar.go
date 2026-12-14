@@ -173,15 +173,23 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	).Draw(scr, contentRect)
 
 	// Draw scrollbar in the reserved column.
+	m.sidebarScrollbarArea = image.Rectangle{}
 	if scrollbarVisible {
-		scrollbar := common.Scrollbar(m.com.Styles, contentHeight, totalLines, contentHeight, m.sidebarOffset)
-		if scrollbar != "" {
-			scrollbarArea := image.Rectangle{
+		geo := common.NewScrollbarGeometry(contentHeight, totalLines, contentHeight, m.sidebarOffset)
+		if geo.Visible() {
+			m.sidebarScrollbarGeo = geo
+			m.sidebarScrollbarArea = image.Rectangle{
 				Min: image.Point{X: area.Max.X - 1, Y: contentRect.Min.Y},
-				Max: image.Point{X: area.Max.X, Y: area.Max.Y},
+				Max: image.Point{X: area.Max.X, Y: contentRect.Min.Y + geo.Height},
 			}
-			uv.NewStyledString(scrollbar).Draw(scr, scrollbarArea)
+			scrollbar := common.ScrollbarGeometryRows(m.com.Styles, geo, m.sidebarScrollbarHovered)
+			uv.NewStyledString(scrollbar).Draw(scr, m.sidebarScrollbarArea)
 		}
+	}
+	if m.sidebarScrollbarArea.Empty() {
+		m.sidebarScrollbarHovered = false
+		m.sidebarScrollbarDragging = false
+		m.sidebarScrollbarGrab = 0
 	}
 }
 
@@ -189,4 +197,60 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 // without diff statistics still counts: the agent reported a real path.
 func fileChangeCount(files []SessionFile) int {
 	return len(files)
+}
+
+// SetSidebarScrollbarHover updates the sidebar scrollbar's pointer-hover
+// affordance and reports whether the painted bar changed.
+func (m *UI) SetSidebarScrollbarHover(hovered bool) bool {
+	if m.sidebarScrollbarHovered == hovered {
+		return false
+	}
+	m.sidebarScrollbarHovered = hovered
+	return true
+}
+
+// SidebarScrollbarPress handles a press at row y (0 is the top of the
+// painted bar). The thumb starts a drag; the track pages toward the pointer.
+func (m *UI) SidebarScrollbarPress(y int) {
+	if !m.sidebarScrollbarGeo.Visible() {
+		return
+	}
+	if m.sidebarScrollbarGeo.ThumbContains(y) {
+		m.sidebarScrollbarDragging = true
+		m.sidebarScrollbarGrab = y - m.sidebarScrollbarGeo.ThumbTop
+		return
+	}
+	m.sidebarScrollbarDragging = false
+	if direction := m.sidebarScrollbarGeo.PageDirection(y); direction != 0 {
+		m.setSidebarScrollOffset(m.sidebarOffset + direction*max(1, m.sidebarScrollbarGeo.ViewportSize))
+	}
+}
+
+// SidebarScrollbarDrag moves the captured thumb to row y, scrolling the
+// sidebar by the difference from its current offset.
+func (m *UI) SidebarScrollbarDrag(y int) {
+	if !m.sidebarScrollbarDragging || !m.sidebarScrollbarGeo.Visible() {
+		return
+	}
+	target := m.sidebarScrollbarGeo.OffsetForThumbTop(y - m.sidebarScrollbarGrab)
+	m.setSidebarScrollOffset(target)
+}
+
+// SidebarScrollbarRelease ends a sidebar scrollbar drag.
+func (m *UI) SidebarScrollbarRelease() {
+	m.sidebarScrollbarDragging = false
+	m.sidebarScrollbarGrab = 0
+}
+
+// setSidebarScrollOffset clamps offset and reveals the sidebar scrollbar,
+// restarting its auto-hide deadline. It reports whether the offset changed.
+func (m *UI) setSidebarScrollOffset(offset int) bool {
+	offset = max(0, min(offset, m.sidebarMaxOffsetVal))
+	changed := offset != m.sidebarOffset
+	m.sidebarOffset = offset
+	// Any interaction reveals the bar and restarts its deadline, even when
+	// the offset is already clamped at a boundary.
+	m.sidebarScrollbarSeq++
+	m.sidebarScrollbarVisible = true
+	return changed
 }
