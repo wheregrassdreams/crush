@@ -1,9 +1,11 @@
 package workspace
 
 import (
+	"errors"
 	"log/slog"
 	"time"
 
+	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -12,16 +14,101 @@ import (
 // and tool updates that arrive while the turn is still running.
 const transcriptFlushInterval = time.Second
 
+// ensureCacheWritable makes sure this workspace owns the per-session write
+// lock and reports whether it may write the transcript snapshot.
+//
+// A second frontend showing the same project must not overwrite the owner's
+// snapshot. On [lock.ErrContended] (or any other lock failure) the session is
+// pinned read-only: it can still Load the owner's snapshot for display, but
+// markTranscriptDirty and flushTranscript leave it alone. The warning is
+// emitted once per session (cacheWarned is the same one-shot set the flush
+// path uses; a pinned session never flushes successfully, so it stays
+// suppressed). cacheMu is held across the non-blocking flock so two
+// goroutines cannot both think they are the first to acquire it; w.mu is
+// never held here.
+func (w *ACPWorkspace) ensureCacheWritable(sessionID string) bool {
+	if w.cache == nil || sessionID == "" {
+		return false
+	}
+	w.cacheMu.Lock()
+	if w.cacheReadOnly[sessionID] {
+		w.cacheMu.Unlock()
+		return false
+	}
+	if _, ok := w.cacheLocks[sessionID]; ok {
+		w.cacheMu.Unlock()
+		return true
+	}
+
+	release, err := w.cache.TryLock(sessionID)
+	if err != nil {
+		if w.cacheReadOnly == nil {
+			w.cacheReadOnly = make(map[string]bool)
+		}
+		w.cacheReadOnly[sessionID] = true
+		if w.cacheWarned == nil {
+			w.cacheWarned = make(map[string]bool)
+		}
+		warn := !w.cacheWarned[sessionID]
+		w.cacheWarned[sessionID] = true
+		w.cacheMu.Unlock()
+
+		// Log outside the lock: a slow log sink must not stall the cache
+		// timer or the UI goroutine.
+		if warn {
+			if errors.Is(err, lock.ErrContended) {
+				slog.Warn("ACP: session is open in another process; transcript cache is read-only",
+					"sessionId", sessionID)
+			} else {
+				slog.Warn("ACP: could not lock session transcript cache; continuing read-only",
+					"sessionId", sessionID, "error", err)
+			}
+		}
+		return false
+	}
+
+	if w.cacheLocks == nil {
+		w.cacheLocks = make(map[string]func())
+	}
+	w.cacheLocks[sessionID] = release
+	w.cacheMu.Unlock()
+	return true
+}
+
+// releaseCacheLocks drops every per-session write lock this workspace holds.
+// Shutdown calls it after the final flush; the lock files stay behind. No lock
+// is released while cacheMu is held, because a release can close a descriptor.
+func (w *ACPWorkspace) releaseCacheLocks() {
+	w.cacheMu.Lock()
+	releases := make([]func(), 0, len(w.cacheLocks))
+	for id, release := range w.cacheLocks {
+		releases = append(releases, release)
+		delete(w.cacheLocks, id)
+	}
+	w.cacheMu.Unlock()
+
+	for _, release := range releases {
+		release()
+	}
+}
+
 // markTranscriptDirty records that a session's rendered transcript changed.
 // The actual snapshot and disk write happen on the cache goroutine or inside
 // a turn goroutine, never on the UI goroutine. The counter is a generation:
 // a flush only clears the marker it snapshotted, so a turn that arrives while
 // a write is in flight is not forgotten.
+//
+// A session pinned read-only never becomes dirty: another process owns its
+// snapshot and this workspace must not overwrite it.
 func (w *ACPWorkspace) markTranscriptDirty(sessionID string) {
 	if w.cache == nil || sessionID == "" {
 		return
 	}
 	w.cacheMu.Lock()
+	if w.cacheReadOnly[sessionID] {
+		w.cacheMu.Unlock()
+		return
+	}
 	if w.cacheDirty == nil {
 		w.cacheDirty = make(map[string]uint64)
 	}
@@ -40,6 +127,17 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 	}
 	w.cacheFlushMu.Lock()
 	defer w.cacheFlushMu.Unlock()
+
+	// Take the write lock lazily for sessions that got dirty before any
+	// load path had a chance to (for example a resumed session whose
+	// transcript was already in memory). A read-only session's marker is
+	// dropped: retrying would only contend again.
+	if !w.ensureCacheWritable(sessionID) {
+		w.cacheMu.Lock()
+		delete(w.cacheDirty, sessionID)
+		w.cacheMu.Unlock()
+		return
+	}
 
 	w.cacheMu.Lock()
 	gen := w.cacheDirty[sessionID]
@@ -166,6 +264,11 @@ func (w *ACPWorkspace) cachedTranscript(sessionID string) []message.Message {
 // deleteCachedTranscript removes a deleted session's snapshot and any pending
 // write. It shares cacheFlushMu with the writer so a late flush cannot
 // resurrect the file.
+//
+// A session pinned read-only belongs to another process: its snapshot is left
+// alone. A session this workspace never locked (for example a delete from the
+// session list) is deleted only if the lock is free, so a concurrent owner's
+// snapshot is never removed. Lock files themselves stay behind by design.
 func (w *ACPWorkspace) deleteCachedTranscript(sessionID string) {
 	if w.cache == nil || sessionID == "" {
 		return
@@ -176,9 +279,30 @@ func (w *ACPWorkspace) deleteCachedTranscript(sessionID string) {
 	w.cacheMu.Lock()
 	delete(w.cacheDirty, sessionID)
 	delete(w.cacheWarned, sessionID)
+	readOnly := w.cacheReadOnly[sessionID]
+	release := w.cacheLocks[sessionID]
+	delete(w.cacheLocks, sessionID)
+	delete(w.cacheReadOnly, sessionID)
 	w.cacheMu.Unlock()
+
+	if readOnly {
+		// Another process owns the snapshot; removing it would delete the
+		// only copy of its transcript.
+		return
+	}
+	if release == nil {
+		// No lock was ever taken for this session. Take it now so only a
+		// snapshot this process owns is deleted.
+		var err error
+		release, err = w.cache.TryLock(sessionID)
+		if err != nil {
+			// Contended or unwritable: leave the snapshot in place.
+			return
+		}
+	}
 
 	if err := w.cache.Delete(sessionID); err != nil {
 		slog.Warn("ACP: could not delete cached session transcript", "sessionId", sessionID, "error", err)
 	}
+	release()
 }

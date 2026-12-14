@@ -55,27 +55,42 @@ func (f *fakeSessionIO) CloseSession(context.Context, acpsdk.CloseSessionRequest
 func newHistoryTestWorkspace(t *testing.T, caps Capabilities, io acpSessionIO) (*ACPWorkspace, *sessioncache.Store) {
 	t.Helper()
 	cache := sessioncache.New(t.TempDir())
+	w := newHistoryTestWorkspaceWithCache(t, caps, io, cache)
+	return w, cache
+}
+
+// newHistoryTestWorkspaceWithCache is newHistoryTestWorkspace with a shared
+// cache directory, so two workspaces can model two frontends on one data
+// directory.
+func newHistoryTestWorkspaceWithCache(t *testing.T, caps Capabilities, io acpSessionIO, cache *sessioncache.Store) *ACPWorkspace {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return &ACPWorkspace{
-		ctx:         ctx,
-		cancel:      cancel,
-		cwd:         t.TempDir(),
-		caps:        caps,
-		cache:       cache,
-		cacheDirty:  make(map[string]uint64),
-		cacheWarned: make(map[string]bool),
-		sessionIO:   io,
-		options:     make(map[string][]acpsdk.SessionConfigOption),
-		modes:       make(map[string]string),
-		loaded:      make(map[string]bool),
-		replay:      make(map[string]bool),
-		sessions:    make(map[string]session.Session),
-		messages:    make(map[string][]message.Message),
-		files:       make(map[string]map[string]modifiedFile),
-		loadLocks:   make(map[string]*sync.Mutex),
-		events:      make(chan tea.Msg, 32),
-	}, cache
+	w := &ACPWorkspace{
+		ctx:           ctx,
+		cancel:        cancel,
+		cwd:           t.TempDir(),
+		caps:          caps,
+		cache:         cache,
+		cacheDirty:    make(map[string]uint64),
+		cacheWarned:   make(map[string]bool),
+		cacheLocks:    make(map[string]func()),
+		cacheReadOnly: make(map[string]bool),
+		sessionIO:     io,
+		options:       make(map[string][]acpsdk.SessionConfigOption),
+		modes:         make(map[string]string),
+		loaded:        make(map[string]bool),
+		replay:        make(map[string]bool),
+		sessions:      make(map[string]session.Session),
+		messages:      make(map[string][]message.Message),
+		files:         make(map[string]map[string]modifiedFile),
+		loadLocks:     make(map[string]*sync.Mutex),
+		events:        make(chan tea.Msg, 32),
+	}
+	// Release write locks when the test ends so a later test on the same
+	// directory (and the kernel) sees them free.
+	t.Cleanup(w.releaseCacheLocks)
+	return w
 }
 
 func TestACPWorkspaceResumeOnlyLoadsCachedTranscript(t *testing.T) {
@@ -138,6 +153,8 @@ func TestACPWorkspacePromptBeforeReadKeepsCachedTranscript(t *testing.T) {
 	w.cache = sessioncache.New(t.TempDir())
 	w.cacheDirty = make(map[string]uint64)
 	w.cacheWarned = make(map[string]bool)
+	w.cacheLocks = make(map[string]func())
+	w.cacheReadOnly = make(map[string]bool)
 	ctx := context.Background()
 
 	sess, err := w.CreateSession(ctx, "prompt before read")

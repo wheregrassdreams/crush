@@ -151,16 +151,20 @@ type ACPWorkspace struct {
 
 	// cache keeps the rendered transcript on disk so session/resume can
 	// restore it after a restart. It is nil when no data directory is
-	// configured. cacheMu guards the dirty set and the warning-dedupe set;
-	// cacheFlushMu serializes snapshotting and writing so an older snapshot
-	// can never win a race with a newer one.
-	cache        *sessioncache.Store
-	cacheMu      sync.Mutex
-	cacheDirty   map[string]uint64
-	cacheWarned  map[string]bool
-	cacheFlushMu sync.Mutex
-	cacheDone    chan struct{}
-	busy         map[string]bool
+	// configured. cacheMu guards the dirty set, the warning-dedupe set, the
+	// per-session write locks, and the read-only set; cacheFlushMu serializes
+	// snapshotting and writing so an older snapshot can never win a race with
+	// a newer one. A session listed in cacheReadOnly is owned by another
+	// process: it can be read but never written.
+	cache         *sessioncache.Store
+	cacheMu       sync.Mutex
+	cacheDirty    map[string]uint64
+	cacheWarned   map[string]bool
+	cacheLocks    map[string]func()
+	cacheReadOnly map[string]bool
+	cacheFlushMu  sync.Mutex
+	cacheDone     chan struct{}
+	busy          map[string]bool
 	// queued holds prompts submitted while a session was running a turn.
 	// ACP has no queue: the client starts the next session/prompt when the
 	// running one returns.
@@ -242,6 +246,8 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		w.cache = sessioncache.New(dataDir)
 		w.cacheDirty = make(map[string]uint64)
 		w.cacheWarned = make(map[string]bool)
+		w.cacheLocks = make(map[string]func())
+		w.cacheReadOnly = make(map[string]bool)
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	if w.cache != nil {
@@ -478,6 +484,10 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.loaded[id] = true
 	w.replay[id] = false
 	w.mu.Unlock()
+	// Take the transcript write lock before any update can arrive. A brand
+	// new ID is never contended in practice, but going through the same path
+	// keeps the ownership rules uniform.
+	w.ensureCacheWritable(id)
 	w.applyConfigOptions(id, resp.ConfigOptions)
 	if resp.Modes != nil {
 		w.mu.Lock()
@@ -1641,6 +1651,9 @@ func (w *ACPWorkspace) Shutdown() {
 			case <-time.After(2 * time.Second):
 			}
 		}
+		// Give up every per-session write lock so another frontend can take
+		// over immediately. Lock files themselves stay behind.
+		w.releaseCacheLocks()
 	})
 }
 
@@ -2115,6 +2128,10 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		// advertises this instead of session/load). Restore the rendered
 		// transcript this frontend persisted; with no cache the session
 		// stays empty.
+		//
+		// Ownership is decided before the read: a second frontend on the
+		// same project becomes read-only for this session and still shows
+		// the owner's snapshot, but never writes over it.
 		req := acpsdk.ResumeSessionRequest{
 			SessionId:  acpsdk.SessionId(sessionID),
 			Cwd:        w.cwd,
@@ -2133,6 +2150,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		}
 		// Read before swapping the slice in: a periodic cache flush of the
 		// in-memory transcript can then never delete the only copy first.
+		w.ensureCacheWritable(sessionID)
 		cached := w.cachedTranscript(sessionID)
 		w.mu.Lock()
 		w.messages[sessionID] = cached
@@ -2158,6 +2176,11 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		slog.Warn("ACP load session failed; will retry", "error", err, "sessionId", sessionID)
 		return
 	}
+
+	// The replayed transcript is written to the cache as it is applied, so
+	// take the write lock before the first update. A contended session still
+	// replays for display; it just never writes.
+	w.ensureCacheWritable(sessionID)
 
 	w.mu.Lock()
 	// The agent is the source of truth for a replayed transcript. Do not

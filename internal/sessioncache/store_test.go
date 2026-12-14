@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -237,4 +238,53 @@ func TestStoreSaveFailsAndRecovers(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, hashID("sess")+".json", entries[0].Name())
+}
+
+// TestTryLockIsPerSession checks the single-writer building block: a second
+// attempt on the same session contends, a different session is independent,
+// and releasing lets a later attempt through. Lock files persist by design.
+func TestTryLockIsPerSession(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+
+	release, err := store.TryLock("sess")
+	require.NoError(t, err)
+	require.NotNil(t, release)
+
+	_, err = store.TryLock("sess")
+	require.ErrorIs(t, err, lock.ErrContended)
+
+	// Different sessions use different lock files and do not contend.
+	otherRelease, err := store.TryLock("other")
+	require.NoError(t, err)
+	otherRelease()
+
+	lockPath := filepath.Join(store.dir, hashID("sess")+".lock")
+	require.FileExists(t, lockPath, "the lock file is created next to the snapshot")
+
+	release()
+	require.FileExists(t, lockPath, "lock files persist after release; they are never unlinked")
+
+	thirdRelease, err := store.TryLock("sess")
+	require.NoError(t, err, "release must let a later lock attempt succeed")
+	thirdRelease()
+	require.FileExists(t, lockPath)
+}
+
+// TestTryLockNilStore checks that a disabled store still yields a usable
+// no-op release, so callers never branch on cache presence.
+func TestTryLockNilStore(t *testing.T) {
+	t.Parallel()
+
+	var disabled *Store
+	release, err := disabled.TryLock("sess")
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
+
+	release, err = New("").TryLock("sess")
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
 }

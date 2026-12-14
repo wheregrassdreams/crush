@@ -22,6 +22,13 @@
 // at all. After a write, only the newest 100 snapshots are kept, so sessions
 // that are no longer opened eventually age out. Deleting a session removes
 // its snapshot immediately.
+//
+// A snapshot has at most one writer across processes. [Store.TryLock] takes
+// an exclusive advisory lock on a stable per-session lock file next to the
+// snapshot; a process that loses the race treats the session as read-only and
+// only reads the existing snapshot. The lock file is never unlinked: flock is
+// keyed by inode, so removing it could let two processes lock different inodes
+// at the same path. Lock files are tiny and persist by design.
 package sessioncache
 
 import (
@@ -39,6 +46,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -95,6 +103,43 @@ func hashID(sessionID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// lockPath returns the per-session lock file. It uses the same hash as the
+// snapshot so the pair is easy to correlate, and it sits next to the snapshot
+// so both live under the same private directory.
+func (s *Store) lockPath(sessionID string) string {
+	return filepath.Join(s.dir, hashID(sessionID)+".lock")
+}
+
+// TryLock takes this process's exclusive write lock for one session. It
+// returns [lock.ErrContended] unchanged when another process already holds
+// the lock, so callers can distinguish "someone else owns this session" from
+// a real I/O failure.
+//
+// The returned release function drops the lock and closes its file descriptor.
+// Callers must call it when they stop writing the session; the kernel also
+// drops the lock if the process exits or crashes, so a later process can take
+// over without any stale-lock recovery.
+//
+// The lock file is created if needed and is never unlinked, by design. See the
+// package documentation.
+func (s *Store) TryLock(sessionID string) (release func(), err error) {
+	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
+		return func() {}, nil
+	}
+	// The lock lives beside the snapshot, so the directory has to exist
+	// before it can be opened. Save does the same; TryLock often runs first.
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create session cache directory: %w", err)
+	}
+	release, err = lock.TryFile(s.lockPath(sessionID))
+	if err != nil {
+		// ErrContended is returned as-is so errors.Is works for callers that
+		// want to fall back to read-only instead of failing.
+		return nil, err
+	}
+	return release, nil
+}
+
 // Load returns the cached messages for a session in their original order. A
 // missing or empty cache is not an error and returns nil. A corrupt cache
 // returns [ErrCorrupt] so the caller can log it and fall back to an empty
@@ -145,6 +190,10 @@ func (s *Store) Load(sessionID string) ([]message.Message, error) {
 // when the transcript exceeds the per-session bounds. An empty transcript is
 // not written; use Delete when a session goes away. Save is atomic and safe to
 // call concurrently with Load.
+//
+// Save serializes writers inside this process but not across processes. A
+// caller that shares the data directory with another process must hold the
+// session's [Store.TryLock] first.
 func (s *Store) Save(sessionID string, msgs []message.Message) error {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
@@ -175,7 +224,9 @@ func (s *Store) Save(sessionID string, msgs []message.Message) error {
 }
 
 // Delete removes a session's cached transcript. A missing file is not an
-// error.
+// error. Callers that share the data directory across processes should hold
+// the session's [Store.TryLock] so they cannot delete a snapshot another
+// process is still writing.
 func (s *Store) Delete(sessionID string) error {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
