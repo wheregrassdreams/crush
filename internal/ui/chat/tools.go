@@ -51,6 +51,32 @@ const (
 	ToolStatusCanceled
 )
 
+// shouldAutoExpandTool reports whether a tool card should open on its own
+// when the call reaches status. A failed call expands so the output behind
+// its error tag is visible; successful and running calls stay collapsed.
+// Read-only calls (view, glob, grep, ls, sourcegraph) never expand by
+// themselves, even when they fail: a read that misses is routine while
+// exploring a codebase, and its error is short enough to read under the tag.
+// The user can always expand a card by hand.
+func shouldAutoExpandTool(name string, status ToolStatus) bool {
+	if status != ToolStatusError {
+		return false
+	}
+	return !isReadTool(name)
+}
+
+// isReadTool reports whether name is a read-only lookup tool, the calls the
+// transcript makes constantly while reading a codebase.
+func isReadTool(name string) bool {
+	switch name {
+	case tools.ViewToolName, tools.GlobToolName, tools.GrepToolName,
+		tools.LSToolName, tools.SourcegraphToolName:
+		return true
+	default:
+		return false
+	}
+}
+
 // ToolMessageItem represents a tool call message in the chat UI.
 type ToolMessageItem interface {
 	MessageItem
@@ -179,6 +205,9 @@ type baseToolMessageItem struct {
 	sty             *styles.Styles
 	anim            *anim.Anim
 	expandedContent bool
+	// userToggledExpand records that the user chose this card's expansion
+	// state. Once set, a later error result never expands it again.
+	userToggledExpand bool
 	// hovered marks the card under the pointer. It changes only the
 	// prefixed render, never the layout.
 	hovered bool
@@ -259,6 +288,10 @@ func newBaseToolMessageItem(
 		Suffix:      t.spinnerTimer,
 		SuffixColor: sty.WorkingTimerColor,
 	})
+
+	// A restored or injected failure opens like a live one; the policy does
+	// not depend on how the result arrived.
+	t.autoExpandOnError()
 
 	return t
 }
@@ -393,7 +426,7 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		if t.isCompact {
 			return header
 		}
-		return joinToolParts(header, toolErrorContent(t.sty, t.result, width))
+		return joinToolParts(header, toolErrorBlock(t.sty, t.result, width, t.expandedContent))
 	}
 	return t.toolRenderer.RenderTool(t.sty, width, &ToolRenderOpts{
 		ToolCall:        t.toolCall,
@@ -522,8 +555,21 @@ func (t *baseToolMessageItem) SetResult(res *message.ToolResult) {
 	if res != nil {
 		t.liveOutput = ""
 	}
+	t.autoExpandOnError()
 	t.clearCache()
 	t.Bump()
+}
+
+// autoExpandOnError opens the card when a terminal error result arrives,
+// unless the user already chose its expansion state. Successful, running,
+// and canceled calls stay collapsed, as do read-only tools.
+func (t *baseToolMessageItem) autoExpandOnError() {
+	if t.expandedContent || t.userToggledExpand || t.isCompact {
+		return
+	}
+	if shouldAutoExpandTool(t.toolCall.Name, t.computeStatus()) {
+		t.expandedContent = true
+	}
 }
 
 // MessageID returns the ID of the message containing this tool call.
@@ -588,8 +634,10 @@ func (t *baseToolMessageItem) SetSpinningFunc(fn SpinningFunc) {
 	t.spinningFunc = fn
 }
 
-// ToggleExpanded toggles the expanded state of the thinking box.
+// ToggleExpanded toggles the expanded state of the thinking box. Toggling is
+// an explicit user choice, so auto-expansion never overrides it afterwards.
 func (t *baseToolMessageItem) ToggleExpanded() bool {
+	t.userToggledExpand = true
 	t.expandedContent = !t.expandedContent
 	t.clearCache()
 	t.Bump()
@@ -868,7 +916,7 @@ func toolEarlyStateContent(sty *styles.Styles, opts *ToolRenderOpts, width int) 
 	var msg string
 	switch opts.Status {
 	case ToolStatusError:
-		msg = toolErrorContent(sty, opts.Result, width)
+		msg = toolErrorBlock(sty, opts.Result, width, opts.ExpandedContent)
 	case ToolStatusCanceled:
 		msg = sty.Tool.StateCancelled.Render("Canceled.")
 	case ToolStatusAwaitingPermission:
@@ -909,6 +957,41 @@ func toolErrorContent(sty *styles.Styles, result *message.ToolResult, width int)
 	tagWidth := lipgloss.Width(errTag)
 	errContent = ansi.Truncate(errContent, width-tagWidth-3, "…")
 	return fmt.Sprintf("%s %s", errTag, sty.Tool.ErrorMessage.Render(errContent))
+}
+
+// toolErrorBlock formats a tool error under its ERROR or WARN tag. When
+// expanded the whole message wraps with a hanging indent under the tag;
+// collapsed it keeps to one line and says how much it hid.
+func toolErrorBlock(sty *styles.Styles, result *message.ToolResult, width int, expanded bool) string {
+	if result == nil {
+		return ""
+	}
+	tag, msgStyle := sty.Tool.ErrorTag.Render("ERROR"), sty.Tool.ErrorMessage
+	if strings.Contains(result.Content, "User denied permission") ||
+		strings.Contains(result.Content, "User cancelled") {
+		tag, msgStyle = sty.Tool.WarnTag.Render("WARN"), sty.Tool.WarnMessage
+	}
+	indent := lipgloss.Width(tag) + 1
+	textWidth := max(1, width-indent-2)
+	var lines []string
+	for _, para := range strings.Split(strings.TrimSpace(result.Content), "\n") {
+		lines = append(lines, strings.Split(ansi.Wrap(strings.TrimRight(para, " \t"), textWidth, ""), "\n")...)
+	}
+	if !expanded && len(lines) > 1 {
+		return toolErrorContent(sty, result, width) + "\n" + sty.Tool.ContentTruncation.
+			Width(max(1, width)).
+			Render(ansi.Truncate(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-1), max(1, width), "…"))
+	}
+	pad := strings.Repeat(" ", indent)
+	out := make([]string, len(lines))
+	for i, ln := range lines {
+		lead := pad
+		if i == 0 {
+			lead = tag + " "
+		}
+		out[i] = lead + msgStyle.Render(ln)
+	}
+	return strings.Join(out, "\n")
 }
 
 // toolIcon returns the status icon for a tool call.
