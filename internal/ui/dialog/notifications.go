@@ -48,6 +48,8 @@ type Notifications struct {
 	// pointer events can be mapped back to a row.
 	listArea  image.Rectangle
 	scrollbar ListRegion
+	// backdrop publishes the painted frame for outside-click dismissal.
+	backdrop
 
 	keyMap struct {
 		Select   key.Binding
@@ -119,6 +121,8 @@ func (n *Notifications) ID() string {
 	return NotificationsID
 }
 
+var _ BackdropCloser = (*Notifications)(nil)
+
 // HandleMsg implements [Dialog].
 func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -127,6 +131,9 @@ func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 	case tea.MouseReleaseMsg:
 		n.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if n.backdrop.clickedOutside(msg) {
+			return ActionClose{}
+		}
 		if n.scrollbar.HandleClick(n.list.List, n.listArea, msg) {
 			return nil
 		}
@@ -233,6 +240,7 @@ func (n *Notifications) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &n.help, n, innerWidth)
 
 	view := rc.Render()
+	n.backdrop.setFrame(area, view)
 
 	n.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, n.list.Height())
 

@@ -63,9 +63,15 @@ type Arguments struct {
 	fieldsArea image.Rectangle
 	fieldRects []image.Rectangle
 	inputRects []image.Rectangle
+
+	// backdrop publishes the painted frame for outside-click dismissal.
+	backdrop
 }
 
-var _ Dialog = (*Arguments)(nil)
+var (
+	_ Dialog         = (*Arguments)(nil)
+	_ BackdropCloser = (*Arguments)(nil)
+)
 
 // NewArguments creates a new arguments dialog.
 func NewArguments(com *common.Common, title, description string, arguments []commands.Argument, resultAction Action) *Arguments {
@@ -223,11 +229,20 @@ func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 			return ActionCmd{Cmd: cmd}
 		}
 	case tea.MouseClickMsg:
+		if a.backdrop.clickedOutside(msg) {
+			// Never dismiss while the dialog is submitting/generating; the
+			// result is still on its way to the caller.
+			if a.loading {
+				return nil
+			}
+			return ActionClose{}
+		}
 		a.handleClick(msg)
 	case common.CoalescedWheelMsg:
 		// The wheel scrolls the viewport without moving focus: a wheel
-		// tick must not change which field Enter submits or advances.
-		if msg.DeltaY != 0 {
+		// tick must not change which field Enter submits or advances. Like
+		// the other list dialogs, only the rendered field viewport responds.
+		if msg.DeltaY != 0 && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(a.fieldsArea) {
 			a.viewport.SetYOffset(a.viewport.YOffset() + common.WheelLines(msg.DeltaY))
 		}
 	case tea.PasteMsg:
@@ -396,6 +411,7 @@ func (a *Arguments) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	if a.description != "" {
 		descriptionHeight = lipgloss.Height(description)
 	}
+	a.backdrop.setFrame(area, dialog)
 	bodyRect := dialogListArea(area, dialog, contentBlock, helpView, s.Dialog.View, dialogContentStyle, width, lipgloss.Height(innerBody))
 	a.publishFieldRects(bodyRect, descriptionHeight, width, viewportHeight)
 

@@ -43,6 +43,8 @@ type Theme struct {
 	// pointer motion can be mapped back to a row.
 	listArea  image.Rectangle
 	scrollbar ListRegion
+	// backdrop publishes the painted frame for outside-click dismissal.
+	backdrop
 
 	mode          themesMode
 	selectedIndex int
@@ -187,6 +189,8 @@ func (th *Theme) ID() string {
 	return ThemeID
 }
 
+var _ BackdropCloser = (*Theme)(nil)
+
 // RefreshThemes rebuilds the theme list after on-disk changes (e.g. the
 // theme editor saved an override), so labels like "(overridden)" and the
 // revert keybind update immediately. The selection moves to selectName
@@ -294,6 +298,11 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 	case tea.MouseReleaseMsg:
 		th.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if th.mode == themesModeNormal && th.backdrop.clickedOutside(msg) {
+			// Closing previews a theme, so it must revert through the same
+			// action Esc uses instead of leaving the preview applied.
+			return ActionRevertThemePreview{}
+		}
 		if th.mode != themesModeNormal {
 			return nil
 		}
@@ -535,6 +544,7 @@ func (th *Theme) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &th.help, th, innerWidth)
 
 	view := rc.Render()
+	th.backdrop.setFrame(area, view)
 
 	th.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
 

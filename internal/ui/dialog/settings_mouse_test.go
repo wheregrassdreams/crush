@@ -161,6 +161,11 @@ func TestArgumentsWheelScrollsWithoutMovingFocus(t *testing.T) {
 	drawHoverDialog(a)
 	require.Equal(t, 10, a.viewport.YOffset())
 	require.Zero(t, a.focused)
+
+	// The wheel outside the rendered viewport is ignored, matching the
+	// other settings list dialogs.
+	wheelDialog(a, 0, 0, 1)
+	require.Equal(t, 10, a.viewport.YOffset())
 }
 
 // findScreenText returns the screen cell where needle starts.
@@ -259,6 +264,81 @@ func TestLightweightDialogsCloseOnBackdropClick(t *testing.T) {
 			require.Nil(t, tc.d.HandleMsg(rightClick), "only the left button enacts the backdrop policy")
 		})
 	}
+}
+
+func TestSettingsDialogsCloseOnBackdropClick(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		d    Dialog
+		want Action
+	}{
+		{"notifications", NewNotifications(newHoverCommon()), ActionClose{}},
+		{"auth", NewAuth(newHoverCommon(), []workspace.AuthMethod{
+			{ID: "one", Name: "First"},
+			{ID: "two", Name: "Second"},
+		}), ActionClose{}},
+		{"arguments", argumentsForTest(t, 2), ActionClose{}},
+		{"theme", NewTheme(newHoverCommon()), ActionRevertThemePreview{}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			drawHoverDialog(tc.d)
+			require.Implements(t, (*BackdropCloser)(nil), tc.d)
+
+			var frame image.Rectangle
+			switch d := tc.d.(type) {
+			case *Notifications:
+				frame = d.backdrop.frame
+			case *Auth:
+				frame = d.backdrop.frame
+			case *Arguments:
+				frame = d.backdrop.frame
+			case *Theme:
+				frame = d.backdrop.frame
+			}
+			require.False(t, frame.Empty(), "the dialog must publish its frame")
+
+			// A click inside the dialog frame (on its border) is not a
+			// backdrop click.
+			inside := tea.MouseClickMsg(tea.Mouse{
+				X:      frame.Min.X,
+				Y:      frame.Min.Y,
+				Button: tea.MouseLeft,
+			})
+			require.Nil(t, tc.d.HandleMsg(inside), "a click inside the frame must not close")
+
+			outside := tea.MouseClickMsg(tea.Mouse{X: 0, Y: 0, Button: tea.MouseLeft})
+			action := tc.d.HandleMsg(outside)
+			require.IsType(t, tc.want, action, "a backdrop click must close")
+
+			overlay := NewOverlay(tc.d)
+			require.IsType(t, tc.want, overlay.Update(outside),
+				"the overlay must forward the backdrop click")
+
+			rightClick := tea.MouseClickMsg(tea.Mouse{X: 0, Y: 0, Button: tea.MouseRight})
+			require.Nil(t, tc.d.HandleMsg(rightClick), "only the left button enacts the backdrop policy")
+		})
+	}
+}
+
+func TestArgumentsBackdropClickDoesNotCloseWhileLoading(t *testing.T) {
+	t.Parallel()
+
+	a := argumentsForTest(t, 2)
+	drawHoverDialog(a)
+	require.Implements(t, (*BackdropCloser)(nil), a)
+
+	a.StartLoading()
+	outside := tea.MouseClickMsg(tea.Mouse{X: 0, Y: 0, Button: tea.MouseLeft})
+	require.Nil(t, a.HandleMsg(outside), "a backdrop click must not dismiss mid-submit")
+
+	a.StopLoading()
+	require.IsType(t, ActionClose{}, a.HandleMsg(outside),
+		"once loading finishes, a backdrop click closes")
 }
 
 func TestThemeEditorBackdropClickRevertsPreview(t *testing.T) {

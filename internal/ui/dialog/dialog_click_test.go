@@ -72,7 +72,9 @@ func TestAuthClickActivatesRow(t *testing.T) {
 	require.Equal(t, "two", authenticate.MethodID)
 	require.Equal(t, 1, auth.list.Selected())
 
-	require.Nil(t, clickAt(auth, 0, 0))
+	// A click inside the dialog frame but outside the list is a no-op.
+	frame := auth.backdrop.frame.Min
+	require.Nil(t, clickAt(auth, frame.X, frame.Y))
 	require.Equal(t, 1, auth.list.Selected())
 }
 
@@ -90,7 +92,9 @@ func TestNotificationsClickAppliesStyle(t *testing.T) {
 	require.Equal(t, item.style.ID, selected.Style)
 	require.Equal(t, 1, notifications.list.Selected())
 
-	require.Nil(t, clickAt(notifications, 0, 0))
+	// A click inside the dialog frame but outside the list is a no-op.
+	frame := notifications.backdrop.frame.Min
+	require.Nil(t, clickAt(notifications, frame.X, frame.Y))
 	require.Equal(t, 1, notifications.list.Selected())
 }
 
@@ -108,7 +112,9 @@ func TestThemeClickSwitchesTheme(t *testing.T) {
 	require.Equal(t, name, switched.Theme)
 	require.Equal(t, index, theme.list.Selected())
 
-	require.Nil(t, clickAt(theme, 0, 0))
+	// A click inside the dialog frame but outside the list is a no-op.
+	frame := theme.backdrop.frame.Min
+	require.Nil(t, clickAt(theme, frame.X, frame.Y))
 	require.Equal(t, index, theme.list.Selected())
 }
 

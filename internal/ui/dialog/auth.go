@@ -40,6 +40,8 @@ type Auth struct {
 	// pointer events can be mapped back to a row.
 	listArea  image.Rectangle
 	scrollbar ListRegion
+	// backdrop publishes the painted frame for outside-click dismissal.
+	backdrop
 
 	keyMap struct {
 		Select   key.Binding
@@ -115,6 +117,8 @@ func (a *Auth) ID() string {
 	return AuthID
 }
 
+var _ BackdropCloser = (*Auth)(nil)
+
 // HandleMsg implements [Dialog].
 func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -123,6 +127,9 @@ func (a *Auth) HandleMsg(msg tea.Msg) Action {
 	case tea.MouseReleaseMsg:
 		a.scrollbar.HandleRelease()
 	case tea.MouseClickMsg:
+		if a.backdrop.clickedOutside(msg) {
+			return ActionClose{}
+		}
 		if a.scrollbar.HandleClick(a.list.List, a.listArea, msg) {
 			return nil
 		}
@@ -241,6 +248,7 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &a.help, a, innerWidth)
 
 	view := rc.Render()
+	a.backdrop.setFrame(area, view)
 
 	if listView != "" {
 		// The terminal hint follows the list, so include it in the measured
