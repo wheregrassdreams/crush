@@ -27,20 +27,20 @@ func TestACPWorkspaceAgentIdentity(t *testing.T) {
 			Version: "1.2.3",
 			Meta:    meta,
 		},
-		agentProfile:    agents.Detect(&acpsdk.Implementation{Name: "dsh"}, rawMeta),
+		agentFlavor:     agents.Detect(&acpsdk.Implementation{Name: "dsh"}, rawMeta),
 		agentExtensions: agents.Extensions(rawMeta),
 	}
 	w.capSet = capabilitySetFromInitialize(w.agentInfo, acpsdk.AgentCapabilities{}, rawMeta)
 	w.caps = capabilitiesFromSet(w.capSet)
 
-	host, ok := any(w).(AgentProfileHost)
-	require.True(t, ok, "ACPWorkspace must advertise the agent profile capability")
+	host, ok := any(w).(AgentFlavorHost)
+	require.True(t, ok, "ACPWorkspace must advertise the agent flavor capability")
 
-	name, title, version, profileID, nativeQueue := host.AgentIdentity()
+	name, title, version, flavorID, nativeQueue := host.AgentIdentity()
 	require.Equal(t, "dsh", name)
 	require.Equal(t, "DeepSeek Harness", title)
 	require.Equal(t, "1.2.3", version)
-	require.Equal(t, agents.DSHID, profileID)
+	require.Equal(t, agents.DSHID, flavorID)
 	require.Equal(t, "skill:", host.AgentSkillPrefix())
 	require.True(t, nativeQueue)
 	require.Equal(t, []string{agents.ExtensionQueue}, host.AgentExtensions())
@@ -57,15 +57,15 @@ func TestACPWorkspaceAgentIdentityNoEcho(t *testing.T) {
 	t.Parallel()
 
 	w := &ACPWorkspace{
-		agentInfo:    AgentInfo{Name: "claude"},
-		agentProfile: agents.Detect(&acpsdk.Implementation{Name: "claude"}, nil),
+		agentInfo:   AgentInfo{Name: "claude"},
+		agentFlavor: agents.Detect(&acpsdk.Implementation{Name: "claude"}, nil),
 	}
 
-	name, title, version, profileID, nativeQueue := w.AgentIdentity()
+	name, title, version, flavorID, nativeQueue := w.AgentIdentity()
 	require.Equal(t, "claude", name)
 	require.Empty(t, title)
 	require.Empty(t, version)
-	require.Equal(t, agents.ClaudeCodeID, profileID)
+	require.Equal(t, agents.ClaudeCodeID, flavorID)
 	require.False(t, nativeQueue)
 	require.Empty(t, w.AgentExtensions())
 }
@@ -76,8 +76,8 @@ func TestAgentInfoNilSafe(t *testing.T) {
 	t.Parallel()
 
 	w := &ACPWorkspace{}
-	_, _, _, profileID, nativeQueue := w.AgentIdentity()
-	require.Equal(t, agents.GenericID, profileID)
+	_, _, _, flavorID, nativeQueue := w.AgentIdentity()
+	require.Equal(t, agents.GenericID, flavorID)
 	require.False(t, nativeQueue)
 	require.Empty(t, w.AgentSkillPrefix())
 	require.Nil(t, w.AgentReportedInfo().Meta)

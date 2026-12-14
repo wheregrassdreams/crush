@@ -20,52 +20,52 @@ type AgentInfo struct {
 	CapabilitiesMeta acpsdk.Meta
 }
 
-// AgentProfileHost is the optional capability for workspaces whose agent
+// AgentFlavorHost is the optional capability for workspaces whose agent
 // reported an identity during the handshake. A frontend type-asserts for it
 // and hides the identity affordance when the workspace does not implement it.
-type AgentProfileHost interface {
+type AgentFlavorHost interface {
 	// AgentIdentity returns the agent's advertised name, title and
-	// version, the detected presentation profile ID, and whether native
+	// version, the detected presentation flavor ID, and whether native
 	// prompt queueing was negotiated.
-	AgentIdentity() (name, title, version, profileID string, nativeQueue bool)
+	AgentIdentity() (name, title, version, flavorID string, nativeQueue bool)
 	// AgentExtensions returns the extensions the agent echoed under
 	// _meta.crush.extensions, intersected with the ones the client
 	// declared.
 	AgentExtensions() []string
-	// AgentSkillPrefix returns the command prefix the detected profile
+	// AgentSkillPrefix returns the command prefix the detected flavor
 	// uses for skills, or an empty string when it has none.
 	AgentSkillPrefix() string
 }
 
-// AgentIdentity implements [AgentProfileHost]. The fields are written once
+// AgentIdentity implements [AgentFlavorHost]. The fields are written once
 // during initialize and read-only afterwards, so no lock is needed. The
 // native-queue flag comes from the negotiated capability set, never from the
-// profile's name match.
-func (w *ACPWorkspace) AgentIdentity() (name, title, version, profileID string, nativeQueue bool) {
-	profileID = agents.GenericID
-	if w.agentProfile != nil {
-		profileID = w.agentProfile.ID
+// flavor's name match.
+func (w *ACPWorkspace) AgentIdentity() (name, title, version, flavorID string, nativeQueue bool) {
+	flavorID = agents.GenericID
+	if w.agentFlavor != nil {
+		flavorID = w.agentFlavor.ID
 	}
 	nativeQueue = w.capabilitySet().Bool(capability.Queue)
-	return w.agentInfo.Name, w.agentInfo.Title, w.agentInfo.Version, profileID, nativeQueue
+	return w.agentInfo.Name, w.agentInfo.Title, w.agentInfo.Version, flavorID, nativeQueue
 }
 
-// AgentExtensions implements [AgentProfileHost].
+// AgentExtensions implements [AgentFlavorHost].
 func (w *ACPWorkspace) AgentExtensions() []string {
 	return append([]string(nil), w.agentExtensions...)
 }
 
-// AgentSkillPrefix implements [AgentProfileHost].
+// AgentSkillPrefix implements [AgentFlavorHost].
 func (w *ACPWorkspace) AgentSkillPrefix() string {
-	if w.agentProfile == nil {
+	if w.agentFlavor == nil {
 		return ""
 	}
-	return w.agentProfile.SkillPrefix
+	return w.agentFlavor.SkillPrefix
 }
 
 // AgentReportedInfo returns the full identity captured during initialize,
 // including both raw _meta maps. It is exposed for diagnostics and tests; the
-// frontend reads the narrower [AgentProfileHost] surface.
+// frontend reads the narrower [AgentFlavorHost] surface.
 func (w *ACPWorkspace) AgentReportedInfo() AgentInfo {
 	info := w.agentInfo
 	info.Meta = cloneMeta(info.Meta)

@@ -44,7 +44,7 @@ func capabilitiesFromSet(set capability.Set) Capabilities {
 // capabilitySetFromInitialize records every capability observed in the
 // initialize response plus the extension negotiation. The agent identity is
 // used only for the provenance scope; its name, version and presentation
-// profile can never change a value.
+// flavor can never change a value.
 //
 // Negative (Denied) observations are runtime-only: they live in this
 // in-memory set and sessionCaps, are never written to config or disk, and

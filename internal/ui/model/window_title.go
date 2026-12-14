@@ -44,7 +44,7 @@ func (m *UI) agentDisplayName() string {
 	if m.com == nil || m.com.Workspace == nil {
 		return ""
 	}
-	host, ok := m.com.Workspace.(workspace.AgentProfileHost)
+	host, ok := m.com.Workspace.(workspace.AgentFlavorHost)
 	if !ok {
 		return ""
 	}

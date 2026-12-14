@@ -190,9 +190,10 @@ type ACPWorkspace struct {
 	// initialize response. It is written once during the handshake,
 	// before the workspace is shared, and read-only afterwards.
 	agentInfo AgentInfo
-	// agentProfile is the presentation profile detected from the reported
-	// name. NativeQueue on it is set only from the negotiated extensions.
-	agentProfile *agents.Profile
+	// agentFlavor is the presentation flavor detected from the reported
+	// name. It carries only presentation hints; capability values come
+	// solely from the capability set.
+	agentFlavor *agents.Flavor
 	// agentExtensions holds the extension names the agent echoed in
 	// _meta.crush.extensions and the client declared.
 	agentExtensions []string
@@ -399,15 +400,14 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	}
 	metaJSON := agents.MetaJSON(w.agentInfo.Meta)
 	// Capabilities come only from observations: the initialize response and
-	// the extension echo. Identity (name, version, profile) contributes only
+	// the extension echo. Identity (name, version, flavor) contributes only
 	// the provenance scope, never a value.
 	w.agentExtensions = agents.Extensions(metaJSON)
 	w.capSet = capabilitySetFromInitialize(w.agentInfo, resp.AgentCapabilities, metaJSON)
 	w.caps = capabilitiesFromSet(w.capSet)
-	// Identity only selects presentation hints; NativeQueue mirrors the
-	// negotiated observation for compatibility and is never an input to it.
-	w.agentProfile = agents.Detect(resp.AgentInfo, metaJSON)
-	w.agentProfile.NativeQueue = w.capSet.Bool(capability.Queue)
+	// Identity only selects presentation hints; it is never an input to
+	// the capability set.
+	w.agentFlavor = agents.Detect(resp.AgentInfo, metaJSON)
 	w.auth = authMethodsFromACP(resp.AuthMethods)
 	// A local model router (magpie) is wired in as a custom gateway: the
 	// agent only advertises the "gateway" method when the client declares

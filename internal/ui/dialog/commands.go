@@ -77,8 +77,8 @@ type Commands struct {
 	// agentCommands are the slash commands the connected agent advertises
 	// for the session shown here.
 	agentCommands []workspace.AgentCommand
-	// skillPrefix is the profile's command prefix for skills, empty when
-	// the profile has none. It only changes display; insertion always
+	// skillPrefix is the flavor's command prefix for skills, empty when
+	// the flavor has none. It only changes display; insertion always
 	// uses the advertised name.
 	skillPrefix string
 }
@@ -93,8 +93,8 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 	if host, ok := com.Workspace.(workspace.CommandHost); ok {
 		agentCommands = host.Commands(sessionID)
 	}
-	if profile, ok := com.Workspace.(workspace.AgentProfileHost); ok {
-		skillPrefix = profile.AgentSkillPrefix()
+	if flavor, ok := com.Workspace.(workspace.AgentFlavorHost); ok {
+		skillPrefix = flavor.AgentSkillPrefix()
 	}
 
 	c := &Commands{
@@ -490,7 +490,7 @@ func (c *Commands) defaultCommands() []ListItem {
 	// The identity entry only appears when the workspace captured an
 	// initialize handshake to report. It is a local note: nothing is sent
 	// to the agent.
-	if _, ok := c.com.Workspace.(workspace.AgentProfileHost); ok {
+	if _, ok := c.com.Workspace.(workspace.AgentFlavorHost); ok {
 		commands = append(commands, NewCommandItem(c.com.Styles, "show_agent_identity", "Agent", "", ActionShowAgentIdentity{}))
 	}
 
@@ -582,7 +582,7 @@ func (c *Commands) defaultCommands() []ListItem {
 }
 
 // agentCommandItems builds the palette rows for the agent-advertised
-// commands. They are grouped by kind: skills (a profile-declared prefix) and
+// commands. They are grouped by kind: skills (a flavor-declared prefix) and
 // plain agent commands. Only the display name loses the prefix; the inserted
 // text keeps the exact advertised name, because the agent executes it.
 func (c *Commands) agentCommandItems() []*CommandItem {

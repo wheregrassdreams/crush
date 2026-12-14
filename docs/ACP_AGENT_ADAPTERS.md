@@ -140,7 +140,7 @@ Names may select a row of *hints*; they must never answer a capability.
 
 ### D3. A flavor layer with a written job description
 
-`internal/agents.Profile` becomes the flavor (Orca's `AcpDialect` is the same
+`internal/agents.Flavor` is the flavor layer (Orca's `AcpDialect` is the same
 idea **(reported)**). Allowed: display name/title fallbacks, skill command
 prefix, `_meta` namespaces to inspect, preferred renderers for known tool names
 (presentation only), context-file conventions that only affect what we append

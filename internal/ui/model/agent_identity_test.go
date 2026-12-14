@@ -15,34 +15,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// agentProfileWorkspace adds the negotiated agent-profile capability to the
+// agentFlavorWorkspace adds the negotiated agent-flavor capability to the
 // minimal test workspace.
-type agentProfileWorkspace struct {
+type agentFlavorWorkspace struct {
 	testWorkspace
 	name        string
 	title       string
 	version     string
-	profileID   string
+	flavorID    string
 	nativeQueue bool
 	extensions  []string
 	skillPrefix string
 }
 
-func (w *agentProfileWorkspace) AgentIdentity() (string, string, string, string, bool) {
-	return w.name, w.title, w.version, w.profileID, w.nativeQueue
+func (w *agentFlavorWorkspace) AgentIdentity() (string, string, string, string, bool) {
+	return w.name, w.title, w.version, w.flavorID, w.nativeQueue
 }
 
-func (w *agentProfileWorkspace) AgentExtensions() []string { return w.extensions }
+func (w *agentFlavorWorkspace) AgentExtensions() []string { return w.extensions }
 
-func (w *agentProfileWorkspace) AgentSkillPrefix() string { return w.skillPrefix }
+func (w *agentFlavorWorkspace) AgentSkillPrefix() string { return w.skillPrefix }
 
-func newAgentProfileWorkspace() *agentProfileWorkspace {
-	return &agentProfileWorkspace{
+func newAgentFlavorWorkspace() *agentFlavorWorkspace {
+	return &agentFlavorWorkspace{
 		testWorkspace: testWorkspace{cfg: &config.Config{}},
 		name:          "Claude Code",
 		title:         "Claude Code",
 		version:       "1.2.3",
-		profileID:     "claude-code",
+		flavorID:      "claude-code",
 		nativeQueue:   false,
 		extensions:    []string{"steer"},
 		skillPrefix:   "skill:",
@@ -56,7 +56,7 @@ func TestFormatAgentIdentity(t *testing.T) {
 	require.Contains(t, out, "Name:       Claude Code")
 	require.Contains(t, out, "Title:      Claude Code")
 	require.Contains(t, out, "Version:    1.2.3")
-	require.Contains(t, out, "Profile:    claude-code")
+	require.Contains(t, out, "Flavor:     claude-code")
 	require.Contains(t, out, "Extensions: queue, steer")
 	require.Contains(t, out, "Native queue: on")
 
@@ -74,7 +74,7 @@ func TestOpenCommandsDialogShowsAgentEntry(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	ws := newAgentProfileWorkspace()
+	ws := newAgentFlavorWorkspace()
 	u := &UI{
 		com:    &common.Common{Workspace: ws, Styles: &sty},
 		dialog: dialog.NewOverlay(),
@@ -102,7 +102,7 @@ func TestShowAgentIdentityRendersLocalNote(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	ws := newAgentProfileWorkspace()
+	ws := newAgentFlavorWorkspace()
 	ws.nativeQueue = true
 	ws.extensions = []string{"queue", "steer"}
 	com := &common.Common{Workspace: ws, Styles: &sty}
@@ -119,7 +119,7 @@ func TestShowAgentIdentityRendersLocalNote(t *testing.T) {
 	require.True(t, ok, "the report is a local notice item")
 	rendered := item.RawRender(100)
 	require.Contains(t, rendered, "Name:       Claude Code")
-	require.Contains(t, rendered, "Profile:    claude-code")
+	require.Contains(t, rendered, "Flavor:     claude-code")
 	require.Contains(t, rendered, "Extensions: queue, steer")
 	require.Contains(t, rendered, "Native queue: on")
 	require.Empty(t, ws.runPrompts, "identity never reaches the agent")
@@ -129,7 +129,7 @@ func TestHandleAgentCommand(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	ws := newAgentProfileWorkspace()
+	ws := newAgentFlavorWorkspace()
 	com := &common.Common{Workspace: ws, Styles: &sty}
 	u := &UI{com: com, chat: NewChat(com, ""), session: &session.Session{ID: "sess-1"}}
 

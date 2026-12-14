@@ -30,13 +30,13 @@ func TestACPWorkspaceAgentNegotiation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(w.Shutdown)
 
-	host, ok := any(w).(AgentProfileHost)
-	require.True(t, ok, "ACPWorkspace must advertise the agent profile capability")
+	host, ok := any(w).(AgentFlavorHost)
+	require.True(t, ok, "ACPWorkspace must advertise the agent flavor capability")
 
-	name, _, version, profileID, nativeQueue := host.AgentIdentity()
+	name, _, version, flavorID, nativeQueue := host.AgentIdentity()
 	require.Equal(t, "dsh", name)
 	require.Equal(t, "0.1.0", version)
-	require.Equal(t, agents.DSHID, profileID)
+	require.Equal(t, agents.DSHID, flavorID)
 	require.Equal(t, "skill:", host.AgentSkillPrefix())
 	require.Equal(t, []string{agents.ExtensionQueue}, host.AgentExtensions())
 	require.True(t, nativeQueue, "the queue extension was echoed")

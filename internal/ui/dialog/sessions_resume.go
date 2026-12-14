@@ -27,7 +27,7 @@ func sessionResumeFromWorkspace(ws workspace.Workspace) sessionResumeState {
 	if ws == nil {
 		return state
 	}
-	if host, ok := ws.(workspace.AgentProfileHost); ok {
+	if host, ok := ws.(workspace.AgentFlavorHost); ok {
 		name, title, _, _, _ := host.AgentIdentity()
 		state.agent = strings.TrimSpace(title)
 		if state.agent == "" {

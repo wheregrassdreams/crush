@@ -30,7 +30,7 @@ func (w *resumeTestWorkspace) ListSessions(context.Context) ([]session.Session, 
 
 func (w *resumeTestWorkspace) AgentIsReady() bool { return false }
 
-func (w *resumeTestWorkspace) AgentIdentity() (name, title, version, profileID string, nativeQueue bool) {
+func (w *resumeTestWorkspace) AgentIdentity() (name, title, version, flavorID string, nativeQueue bool) {
 	return "dsh", "DSH", "1.0.0", "generic", false
 }
 
@@ -44,7 +44,7 @@ func (w *resumeTestWorkspace) SessionResumeCapabilities() (load, resume bool) {
 
 var (
 	_ workspace.Workspace         = (*resumeTestWorkspace)(nil)
-	_ workspace.AgentProfileHost  = (*resumeTestWorkspace)(nil)
+	_ workspace.AgentFlavorHost   = (*resumeTestWorkspace)(nil)
 	_ workspace.SessionResumeHost = (*resumeTestWorkspace)(nil)
 )
 

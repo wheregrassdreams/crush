@@ -45,7 +45,7 @@ func agentPaletteItems(t *testing.T, c *Commands) []*CommandItem {
 	return items
 }
 
-// TestAgentCommandsSkillPrefixDisplay proves a profile's skill prefix is
+// TestAgentCommandsSkillPrefixDisplay proves a flavor's skill prefix is
 // stripped for display and badged, while insertion keeps the advertised name.
 func TestAgentCommandsSkillPrefixDisplay(t *testing.T) {
 	t.Parallel()
@@ -82,7 +82,7 @@ func TestAgentCommandsSkillPrefixDisplay(t *testing.T) {
 	require.Equal(t, "/test ", insert.Text)
 }
 
-// TestAgentCommandsWithoutSkillPrefix proves a profile without a prefix shows
+// TestAgentCommandsWithoutSkillPrefix proves a flavor without a prefix shows
 // the advertised names unchanged.
 func TestAgentCommandsWithoutSkillPrefix(t *testing.T) {
 	t.Parallel()

@@ -190,10 +190,10 @@ func TestCapabilitiesDeriveAndLegacyFallback(t *testing.T) {
 	require.True(t, w.Capabilities().Set.Bool(capability.PromptImages))
 }
 
-// TestNameAndProfileCannotChangeCapabilities is the hard rule for P0-6: an
-// agent's name or presentation profile can never change a capability value;
-// only an observation can.
-func TestNameAndProfileCannotChangeCapabilities(t *testing.T) {
+// TestNameAndFlavorCannotChangeCapabilities is the hard rule for P0-6 and
+// P1-9: an agent's name or presentation flavor can never change a capability
+// value; only an observation can.
+func TestNameAndFlavorCannotChangeCapabilities(t *testing.T) {
 	t.Parallel()
 
 	agentCaps := fullAgentCapabilities()
@@ -224,14 +224,8 @@ func TestNameAndProfileCannotChangeCapabilities(t *testing.T) {
 		require.Equal(t, "claude-code-acp@9.9.9", b.Scope.String(), name)
 	}
 
-	// A profile detected from a name never advertises queue.
-	for _, name := range []string{"dsh", "deepseek", "claude", "crush", "mockagent"} {
-		profile := agents.Detect(&acpsdk.Implementation{Name: name}, nil)
-		require.False(t, profile.NativeQueue, "profile %q must not set a capability", name)
-	}
-
 	// A workspace whose queue observation was denied stays denied even if
-	// its profile is mutated to look like a queue-capable flavor.
+	// its flavor is mutated to look like a queue-capable flavor.
 	denied := capabilitySetFromInitialize(
 		AgentInfo{Name: "claude-code-acp", Version: "0.1.0"},
 		agentCaps,
@@ -239,20 +233,19 @@ func TestNameAndProfileCannotChangeCapabilities(t *testing.T) {
 	)
 	require.Equal(t, capability.Denied, denied.Get(capability.Queue).State)
 	w := &ACPWorkspace{
-		agentInfo:    AgentInfo{Name: "claude-code-acp", Version: "0.1.0"},
-		capSet:       denied,
-		caps:         capabilitiesFromSet(denied),
-		agentProfile: agents.Detect(&acpsdk.Implementation{Name: "claude-code-acp"}, nil),
+		agentInfo:   AgentInfo{Name: "claude-code-acp", Version: "0.1.0"},
+		capSet:      denied,
+		caps:        capabilitiesFromSet(denied),
+		agentFlavor: agents.Detect(&acpsdk.Implementation{Name: "claude-code-acp"}, nil),
 	}
 	before := w.CapabilitySet()
-	w.agentProfile.ID = agents.DSHID
-	w.agentProfile.NativeQueue = true
-	w.agentProfile.Match = append(w.agentProfile.Match, "queue")
-	w.agentProfile.MetaKeys = append(w.agentProfile.MetaKeys, agents.CrushMetaKey)
-	require.Equal(t, before, w.CapabilitySet(), "mutating the profile must not change the capability set")
+	w.agentFlavor.ID = agents.DSHID
+	w.agentFlavor.Match = append(w.agentFlavor.Match, "queue")
+	w.agentFlavor.MetaKeys = append(w.agentFlavor.MetaKeys, agents.CrushMetaKey)
+	require.Equal(t, before, w.CapabilitySet(), "mutating the flavor must not change the capability set")
 	require.False(t, w.CapabilitySet().Bool(capability.Queue))
 	_, _, _, _, nativeQueue := w.AgentIdentity()
-	require.False(t, nativeQueue, "identity must read the negotiated set, not the profile")
+	require.False(t, nativeQueue, "identity must read the negotiated set, not the flavor")
 	require.Equal(t, queueClient, w.queueStrategy())
 
 	// Only an observation changes the value.
@@ -268,6 +261,72 @@ func TestNameAndProfileCannotChangeCapabilities(t *testing.T) {
 	}
 	require.True(t, w2.CapabilitySet().Bool(capability.Queue))
 	require.Equal(t, queueNative, w2.queueStrategy())
+}
+
+// TestFlavorHintsCannotChangeCapabilities is the P1-9 guard: a flavor with
+// every allowed hint populated (name match, display fallback, skill prefix,
+// _meta namespaces, tool renderers, context files and launch hints) leaves
+// the negotiated capability.Set identical, and exercising or mutating any
+// flavor path cannot write a capability.
+func TestFlavorHintsCannotChangeCapabilities(t *testing.T) {
+	t.Parallel()
+
+	info := AgentInfo{Name: "claude-code-acp", Version: "0.1.0"}
+	base := capabilitySetFromInitialize(info, fullAgentCapabilities(), nil)
+	require.Equal(t, capability.Denied, base.Get(capability.Queue).State)
+	require.Equal(t, capability.Denied, base.Get(capability.Steer).State)
+
+	flavor := &agents.Flavor{
+		ID:            agents.DSHID,
+		Match:         []string{"claude", "deepseek"},
+		DisplayName:   "Claude Code",
+		SkillPrefix:   "skill:",
+		MetaKeys:      []string{agents.CrushMetaKey, "vendor"},
+		ToolRenderers: map[string]string{"edit": "edit", "bash": "bash"},
+		ContextFiles:  []string{"AGENTS.md", "CLAUDE.md"},
+		LaunchHints:   agents.LaunchHints{Transport: "stdio"},
+	}
+	w := &ACPWorkspace{
+		agentInfo:       info,
+		capSet:          base,
+		caps:            capabilitiesFromSet(base),
+		agentFlavor:     flavor,
+		agentExtensions: nil,
+	}
+	before := w.CapabilitySet()
+	require.Equal(t, base, before)
+
+	// Reading every presentation hint leaves the capability table identical.
+	name, title, version, flavorID, nativeQueue := w.AgentIdentity()
+	require.Equal(t, info.Name, name)
+	require.Empty(t, title)
+	require.Equal(t, info.Version, version)
+	require.Equal(t, agents.DSHID, flavorID)
+	require.False(t, nativeQueue)
+	require.Equal(t, "skill:", w.AgentSkillPrefix())
+	require.Equal(t, before, w.CapabilitySet())
+	require.Equal(t, before, w.CapabilitySetForSession("sess-1"))
+
+	// No flavor path may write capabilities, even when every hint is
+	// mutated and the presentation surface is read again.
+	flavor.ID = agents.CrushID
+	flavor.Match = append(flavor.Match, "queue")
+	flavor.DisplayName = "Mutated"
+	flavor.SkillPrefix = ""
+	flavor.MetaKeys = append(flavor.MetaKeys, "other")
+	flavor.ToolRenderers["bash"] = "mutated"
+	delete(flavor.ToolRenderers, "edit")
+	flavor.ContextFiles[0] = "OTHER.md"
+	flavor.LaunchHints.Transport = "http"
+	require.Equal(t, before, w.CapabilitySet())
+	require.Equal(t, capability.Denied, w.CapabilitySet().Get(capability.Queue).State)
+	require.False(t, w.CapabilitySet().Bool(capability.Queue))
+	require.False(t, w.CapabilitySet().Bool(capability.Steer))
+	_, _, _, flavorID, nativeQueue = w.AgentIdentity()
+	require.Equal(t, agents.CrushID, flavorID)
+	require.False(t, nativeQueue)
+	require.Empty(t, w.AgentSkillPrefix())
+	require.Equal(t, queueClient, w.queueStrategy())
 }
 
 func TestCreateSessionRecordsSessionProvenance(t *testing.T) {

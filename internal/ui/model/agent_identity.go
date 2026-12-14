@@ -16,7 +16,7 @@ const agentIdentityUnknown = "unknown"
 
 // formatAgentIdentity renders the /agent note. It names every field so a
 // reader can tell an empty value ("unknown") from a negotiated one.
-func formatAgentIdentity(name, title, version, profileID string, extensions []string, nativeQueue bool) string {
+func formatAgentIdentity(name, title, version, flavorID string, extensions []string, nativeQueue bool) string {
 	ext := "none"
 	if len(extensions) > 0 {
 		ext = strings.Join(extensions, ", ")
@@ -30,7 +30,7 @@ func formatAgentIdentity(name, title, version, profileID string, extensions []st
 		"  Name:       " + valueOrUnknown(name),
 		"  Title:      " + valueOrUnknown(title),
 		"  Version:    " + valueOrUnknown(version),
-		"  Profile:    " + valueOrUnknown(profileID),
+		"  Flavor:     " + valueOrUnknown(flavorID),
 		"  Extensions: " + ext,
 		"  Native queue: " + queue,
 	}
@@ -49,12 +49,12 @@ func valueOrUnknown(value string) string {
 // toast when there is no transcript to put it in. It never sends anything to
 // the agent and never mutates the session store.
 func (m *UI) showAgentIdentity() tea.Cmd {
-	host, ok := m.com.Workspace.(workspace.AgentProfileHost)
+	host, ok := m.com.Workspace.(workspace.AgentFlavorHost)
 	if !ok {
 		return util.ReportWarn("The connected agent did not report an identity")
 	}
-	name, title, version, profileID, nativeQueue := host.AgentIdentity()
-	text := formatAgentIdentity(name, title, version, profileID, host.AgentExtensions(), nativeQueue)
+	name, title, version, flavorID, nativeQueue := host.AgentIdentity()
+	text := formatAgentIdentity(name, title, version, flavorID, host.AgentExtensions(), nativeQueue)
 
 	// Without a session there is no transcript on screen; the status line
 	// still carries the summary.
@@ -75,7 +75,7 @@ func (m *UI) handleAgentCommand(value string) (tea.Cmd, bool) {
 	if !strings.EqualFold(strings.TrimSpace(value), "/agent") {
 		return nil, false
 	}
-	if _, ok := m.com.Workspace.(workspace.AgentProfileHost); !ok {
+	if _, ok := m.com.Workspace.(workspace.AgentFlavorHost); !ok {
 		return nil, false
 	}
 	return m.showAgentIdentity(), true
