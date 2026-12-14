@@ -253,6 +253,12 @@ type Options struct {
 	// ACP has no rename method and many agents (DSH included) return no
 	// title at all, so the frontend keeps its own display names.
 	SessionTitles map[string]string `json:"session_titles,omitempty" jsonschema:"description=Local display titles for agent sessions, keyed by session ID."`
+	// SessionHidden lists agent session IDs the user explicitly removed from
+	// the sessions list. Close-only agents keep the session on their side,
+	// so the frontend filters these IDs out of session/list. They stay hidden
+	// until the session is explicitly resumed/created again, or until the
+	// user clears this list.
+	SessionHidden []string `json:"session_hidden,omitempty" jsonschema:"description=Local agent session IDs hidden from the sessions list."`
 	// ACPSelections remembers the last value the user picked for each
 	// agent-advertised configuration option, so a new session starts on a
 	// route known to work instead of the agent's default. The outer key is

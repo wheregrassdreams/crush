@@ -26,6 +26,18 @@ type fakeSessionIO struct {
 	loadErr     error
 
 	closeCalls int
+
+	deleteCalls int
+	deleteErr   error
+
+	listCalls int
+	listResp  acpsdk.ListSessionsResponse
+	listErr   error
+}
+
+func (f *fakeSessionIO) ListSessions(context.Context, acpsdk.ListSessionsRequest) (acpsdk.ListSessionsResponse, error) {
+	f.listCalls++
+	return f.listResp, f.listErr
 }
 
 func (f *fakeSessionIO) ResumeSession(context.Context, acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error) {
@@ -47,6 +59,11 @@ func (f *fakeSessionIO) Subscribe(acpsdk.SessionId) (<-chan acpsdk.SessionUpdate
 func (f *fakeSessionIO) CloseSession(context.Context, acpsdk.CloseSessionRequest) error {
 	f.closeCalls++
 	return nil
+}
+
+func (f *fakeSessionIO) DeleteSession(context.Context, acpsdk.DeleteSessionRequest) (acpsdk.DeleteSessionResponse, error) {
+	f.deleteCalls++
+	return acpsdk.DeleteSessionResponse{}, f.deleteErr
 }
 
 // newHistoryTestWorkspace builds the minimum ACPWorkspace needed to exercise

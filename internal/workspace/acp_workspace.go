@@ -74,13 +74,15 @@ type pendingPermission struct {
 }
 
 // acpSessionIO is the slice of the ACP client that owns a session's
-// lifecycle. *acp.Client implements it; tests provide a fake so ensureLoaded
-// can be exercised without spawning an agent.
+// lifecycle and listing. *acp.Client implements it; tests provide a fake so
+// session paths can be exercised without spawning an agent.
 type acpSessionIO interface {
+	ListSessions(context.Context, acpsdk.ListSessionsRequest) (acpsdk.ListSessionsResponse, error)
 	ResumeSession(context.Context, acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error)
 	LoadSessionReplay(context.Context, acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, []acpsdk.SessionUpdate, error)
 	Subscribe(acpsdk.SessionId) (<-chan acpsdk.SessionUpdate, error)
 	CloseSession(context.Context, acpsdk.CloseSessionRequest) error
+	DeleteSession(context.Context, acpsdk.DeleteSessionRequest) (acpsdk.DeleteSessionResponse, error)
 }
 
 // permissionResolution is the answer to a pending request: the exact option
@@ -180,6 +182,11 @@ type ACPWorkspace struct {
 	// running one returns.
 	queued        map[string][]queuedPrompt
 	titleOverride map[string]string
+	// hidden holds session IDs the user explicitly removed from the list.
+	// Close-only agents keep the session on their side, so session/list would
+	// otherwise bring the row back. Guarded by mu and persisted in the global
+	// config; only DeleteSession adds to it.
+	hidden map[string]bool
 	// files holds the modified files reported by tool calls, per session.
 	// It is in memory only: session/load replays no tool-call history, so a
 	// resumed session starts empty instead of reconstructing one.
@@ -244,6 +251,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		busy:              make(map[string]bool),
 		queued:            make(map[string][]queuedPrompt),
 		titleOverride:     make(map[string]string),
+		hidden:            make(map[string]bool),
 		files:             make(map[string]map[string]modifiedFile),
 		usage:             make(map[string]SessionUsage),
 		subagents:         make(map[string]map[string]Subagent),
@@ -271,6 +279,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 			}
 		}
 	}
+	w.loadHiddenSessions(cfg)
 
 	client, err := acp.NewClient(w.ctx, agentPath, args,
 		acp.WithCWD(cwd),
@@ -451,7 +460,8 @@ func (w *ACPWorkspace) nextID(prefix string) string {
 
 // CreateSession asks the agent for a new session, handing it the project and
 // user context files as an append-only system prompt when the agent accepts
-// one.
+// one. A freshly created session is never hidden; an agent that reuses a
+// previously hidden ID makes that ID visible again.
 func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session.Session, error) {
 	servers, warnings, err := w.mcpServers()
 	if err != nil {
@@ -483,6 +493,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 		return session.Session{}, err
 	}
 	id := string(resp.SessionId)
+	w.unhideSession(id)
 	now := time.Now().Unix()
 	sess := session.Session{
 		ID:        id,
@@ -517,8 +528,10 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	return sess, nil
 }
 
-// GetSession returns a session by ID.
+// GetSession returns a session by ID. Resuming a session that was previously
+// hidden makes it visible in ListSessions again.
 func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (session.Session, error) {
+	w.unhideSession(sessionID)
 	w.mu.Lock()
 	sess, ok := w.sessions[sessionID]
 	w.mu.Unlock()
@@ -541,13 +554,17 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 }
 
 // ListSessions returns the sessions the UI can switch to, most recently
-// updated first so --continue resumes the newest one.
+// updated first so --continue resumes the newest one. Hidden sessions are
+// always skipped, even if the agent still lists them.
 func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, error) {
 	w.mergeAgentSessions(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]session.Session, 0, len(w.order))
 	for _, id := range w.order {
+		if w.isHiddenLocked(id) {
+			continue
+		}
 		if sess, ok := w.sessions[id]; ok {
 			out = append(out, sess)
 		}
@@ -629,6 +646,68 @@ func (w *ACPWorkspace) persistSessionTitles(titles map[string]string) {
 	}
 }
 
+// loadHiddenSessions seeds the hidden set from the global client config.
+func (w *ACPWorkspace) loadHiddenSessions(cfg *config.Config) {
+	if cfg == nil || cfg.Options == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.hidden == nil {
+		w.hidden = make(map[string]bool)
+	}
+	for _, id := range cfg.Options.SessionHidden {
+		if id = strings.TrimSpace(id); id != "" {
+			w.hidden[id] = true
+		}
+	}
+}
+
+// isHiddenLocked reports whether a session ID is hidden. Callers must hold
+// w.mu.
+func (w *ACPWorkspace) isHiddenLocked(sessionID string) bool {
+	return w.hidden != nil && w.hidden[sessionID]
+}
+
+// hiddenSessionIDsLocked copies the hidden set as a sorted slice for
+// persistence. Callers must hold w.mu.
+func (w *ACPWorkspace) hiddenSessionIDsLocked() []string {
+	out := make([]string, 0, len(w.hidden))
+	for id, hidden := range w.hidden {
+		if hidden {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// persistHiddenSessions stores the local hidden session set in the global
+// client config.
+func (w *ACPWorkspace) persistHiddenSessions(ids []string) {
+	if w.store == nil {
+		return
+	}
+	if err := w.store.SetConfigField(config.ScopeGlobal, "options.session_hidden", ids); err != nil {
+		slog.Warn("ACP: could not persist hidden sessions", "error", err)
+	}
+}
+
+// unhideSession makes a hidden session visible again when it is explicitly
+// created or resumed. It reports whether the hidden set changed.
+func (w *ACPWorkspace) unhideSession(sessionID string) bool {
+	w.mu.Lock()
+	if !w.isHiddenLocked(sessionID) {
+		w.mu.Unlock()
+		return false
+	}
+	delete(w.hidden, sessionID)
+	hidden := w.hiddenSessionIDsLocked()
+	w.mu.Unlock()
+	w.persistHiddenSessions(hidden)
+	return true
+}
+
 // sessionTitleFromPrompt turns the first line of a prompt into a compact
 // display title.
 func sessionTitleFromPrompt(prompt string) string {
@@ -647,12 +726,27 @@ func sessionTitleFromPrompt(prompt string) string {
 	return ""
 }
 
-// DeleteSession closes the agent-side session and forgets it.
+// DeleteSession closes the agent-side session, sends session/delete when the
+// agent advertises it, hides the ID locally, and forgets it. Close-only agents
+// keep the session, so the local hidden set is what stops session/list from
+// bringing the row back. Hidden IDs remain hidden until the session is
+// explicitly created/resumed again or the user clears options.session_hidden.
 func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) error {
 	if io := w.sessionIOClient(); io != nil {
-		_ = io.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)})
+		if err := io.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
+			slog.Debug("ACP close session failed", "error", err, "sessionId", sessionID)
+		}
+		if w.caps.DeleteSession {
+			if _, err := io.DeleteSession(ctx, acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
+				slog.Warn("ACP delete session failed", "error", err, "sessionId", sessionID)
+			}
+		}
 	}
 	w.mu.Lock()
+	if w.hidden == nil {
+		w.hidden = make(map[string]bool)
+	}
+	w.hidden[sessionID] = true
 	delete(w.sessions, sessionID)
 	delete(w.messages, sessionID)
 	delete(w.loaded, sessionID)
@@ -675,8 +769,10 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 		}
 	}
 	titles := w.sessionTitlesLocked()
+	hidden := w.hiddenSessionIDsLocked()
 	w.mu.Unlock()
 	w.persistSessionTitles(titles)
+	w.persistHiddenSessions(hidden)
 	w.deleteCachedTranscript(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	return nil
@@ -2248,7 +2344,11 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 	if !w.caps.ListSessions {
 		return
 	}
-	resp, err := w.client.ListSessions(ctx, acpsdk.ListSessionsRequest{})
+	io := w.sessionIOClient()
+	if io == nil {
+		return
+	}
+	resp, err := io.ListSessions(ctx, acpsdk.ListSessionsRequest{})
 	if err != nil {
 		slog.Debug("ACP list sessions failed", "error", err)
 		return
@@ -2256,10 +2356,13 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, info := range resp.Sessions {
+		id := string(info.SessionId)
+		if w.isHiddenLocked(id) {
+			continue
+		}
 		if !w.sessionInWorkspace(info) {
 			continue
 		}
-		id := string(info.SessionId)
 		sess, known := w.sessions[id]
 		if !known {
 			// The agent may report neither a title nor a timestamp. Leave

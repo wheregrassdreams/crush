@@ -44,6 +44,9 @@ type Session struct {
 	// resume is what the connected agent can reopen. It lets the picker
 	// say in advance which rows (possibly all of them) will fail.
 	resume sessionResumeState
+	// delete distinguishes a real agent-side delete from hiding a session
+	// that a close-only agent keeps.
+	delete sessionDeleteState
 
 	sessionsMode        sessionsMode
 	bodyArea            image.Rectangle
@@ -84,6 +87,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 
 	s.sessions = sessions
 	s.resume = sessionResumeFromWorkspace(com.Workspace)
+	s.delete = sessionDeleteFromWorkspace(com.Workspace)
 	var selectedInx int
 	for i, sess := range sessions {
 		if sess.ID == selectedSessionID {
@@ -124,7 +128,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	)
 	s.keyMap.Delete = key.NewBinding(
 		key.WithKeys("ctrl+x"),
-		key.WithHelp("ctrl+x", "delete"),
+		key.WithHelp("ctrl+x", s.delete.actionLabel()),
 	)
 	s.keyMap.Rename = key.NewBinding(
 		key.WithKeys("ctrl+r"),
@@ -140,7 +144,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	)
 	s.keyMap.ConfirmDelete = key.NewBinding(
 		key.WithKeys("y", "enter"),
-		key.WithHelp("y", "delete"),
+		key.WithHelp("y", s.delete.actionLabel()),
 	)
 	s.keyMap.CancelDelete = key.NewBinding(
 		key.WithKeys("n", "esc"),
@@ -347,7 +351,7 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		rc.TitleGradientFromColor = t.Dialog.Sessions.DeletingTitleGradientFromColor
 		rc.TitleGradientToColor = t.Dialog.Sessions.DeletingTitleGradientToColor
 		rc.ViewStyle = t.Dialog.Sessions.DeletingView
-		rc.AddPart(t.Dialog.Sessions.DeletingMessage.Render("Delete this session?"))
+		rc.AddPart(t.Dialog.Sessions.DeletingMessage.Render(s.delete.confirmation()))
 	case sessionsModeUpdating:
 		rc.TitleStyle = t.Dialog.Sessions.RenamingingTitle
 		rc.TitleGradientFromColor = t.Dialog.Sessions.RenamingTitleGradientFromColor

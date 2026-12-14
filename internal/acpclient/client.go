@@ -366,16 +366,32 @@ func (c *Client) CloseSession(ctx context.Context, req acp.CloseSessionRequest) 
 	if err != nil {
 		return fmt.Errorf("close session: %w", err)
 	}
-	c.sessMu.Lock()
-	if ch, ok := c.sessionChs[req.SessionId]; ok {
-		close(ch)
-		delete(c.sessionChs, req.SessionId)
-	}
-	delete(c.pendingUpdates, req.SessionId)
-	c.sessMu.Unlock()
-	c.cancelPermissionRequests(req.SessionId)
-	c.clearPermissionCancel(req.SessionId)
+	c.forgetSession(req.SessionId)
 	return nil
+}
+
+// DeleteSession permanently removes an existing session on the agent.
+func (c *Client) DeleteSession(ctx context.Context, req acp.DeleteSessionRequest) (acp.DeleteSessionResponse, error) {
+	resp, err := c.conn.DeleteSession(ctx, req)
+	if err != nil {
+		return acp.DeleteSessionResponse{}, fmt.Errorf("delete session: %w", err)
+	}
+	c.forgetSession(req.SessionId)
+	return resp, nil
+}
+
+// forgetSession drops the local per-session state after a session is closed
+// or deleted on the agent.
+func (c *Client) forgetSession(id acp.SessionId) {
+	c.sessMu.Lock()
+	if ch, ok := c.sessionChs[id]; ok {
+		close(ch)
+		delete(c.sessionChs, id)
+	}
+	delete(c.pendingUpdates, id)
+	c.sessMu.Unlock()
+	c.cancelPermissionRequests(id)
+	c.clearPermissionCancel(id)
 }
 
 // Cancel cancels an ongoing prompt turn for the given session.
