@@ -551,7 +551,9 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands,
 		NewCommandItem(c.com.Styles, "toggle_yolo", "Toggle Yolo Mode", "alt+y", ActionToggleYoloMode{}),
 		NewCommandItem(c.com.Styles, "toggle_sysadmin", "Toggle Sysadmin Mode", "", ActionToggleSysadminMode{}),
-		NewCommandItem(c.com.Styles, "toggle_help", "Toggle Help", "ctrl+g", ActionToggleHelp{}),
+		NewCommandItem(c.com.Styles, "help", "Help", "ctrl+g", ActionToggleHelp{}).
+			WithAliases("shortcuts", "keys", "keyboard").
+			WithDescription("Open searchable shortcuts and commands"),
 	)
 
 	// Add transparent background toggle. The label follows what is on

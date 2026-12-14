@@ -2363,8 +2363,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, m.forkSession())
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleHelp:
-		m.status.ToggleHelp()
 		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.openHelpDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionExternalEditor:
 		if m.isAgentBusy() {
 			cmds = append(cmds, util.ReportWarn("Agent is working, please wait..."))
@@ -2827,8 +2829,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	handleGlobalKeys := func(msg tea.KeyPressMsg) bool {
 		switch {
 		case key.Matches(msg, m.keyMap.Help):
-			m.status.ToggleHelp()
-			m.updateLayoutAndSize()
+			if cmd := m.openHelpDialog(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 			return true
 		case key.Matches(msg, m.keyMap.Commands):
 			if cmd := m.openCommandsDialog(); cmd != nil {
@@ -4002,10 +4005,9 @@ func (m *UI) clickStatusHelp(x, y int) tea.Cmd {
 		return nil
 	}
 	switch m.status.HelpActionAt(x, y) {
-	case helpHintToggleHelp:
-		m.status.ToggleHelp()
-		m.updateLayoutAndSize()
+	case helpHintOpenHelp:
 		m.invalidateFrames()
+		return m.openHelpDialog()
 	case helpHintToggleDetails:
 		return m.toggleSessionDetails()
 	}
@@ -4021,7 +4023,7 @@ func (m *UI) HelpHintAction(b key.Binding) helpHintAction {
 	}
 	switch {
 	case sameKeys(m.keyMap.Help):
-		return helpHintToggleHelp
+		return helpHintOpenHelp
 	case m.isCompact && sameKeys(m.keyMap.Chat.Details):
 		return helpHintToggleDetails
 	default:
@@ -6048,6 +6050,10 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		}
 	case dialog.AuthID:
 		m.openAuthDialog()
+	case dialog.HelpID:
+		if cmd := m.openHelpDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.CommandsID:
 		if cmd := m.openCommandsDialog(); cmd != nil {
 			cmds = append(cmds, cmd)

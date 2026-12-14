@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -218,7 +219,7 @@ func findHelpSegment(st *Status, action helpHintAction) int {
 	return -1
 }
 
-func TestStatusHelpClickTogglesFullHelp(t *testing.T) {
+func TestStatusHelpClickOpensHelpDialog(t *testing.T) {
 	t.Parallel()
 
 	u := newFrameTestUI(t)
@@ -231,19 +232,18 @@ func TestStatusHelpClickTogglesFullHelp(t *testing.T) {
 	area := u.status.HelpArea()
 	require.False(t, area.Empty(), "the help hints must publish a pointer target")
 	require.False(t, u.status.ShowingAll())
-	idx := findHelpSegment(u.status, helpHintToggleHelp)
+	idx := findHelpSegment(u.status, helpHintOpenHelp)
 	require.GreaterOrEqual(t, idx, 0, "the ctrl+g help hint must be actionable and visible")
 	seg := u.status.helpSegments[idx]
 	point := image.Pt((seg.start+seg.end)/2, area.Min.Y)
 
 	u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseLeft}))
-	require.True(t, u.status.ShowingAll(), "clicking the help hint must expand the help")
+	require.True(t, u.dialog.ContainsDialog(dialog.HelpID), "clicking the help hint must open the help dialog")
+	require.False(t, u.status.ShowingAll(), "the status bar must keep its short help")
 
-	u.View()
-	area = u.status.HelpArea()
-	point = chromeTestPoint(area, 1, 0)
-	u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseLeft}))
-	require.False(t, u.status.ShowingAll(), "clicking the expanded help must collapse it")
+	u.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	require.False(t, u.dialog.ContainsDialog(dialog.HelpID), "escape must close the help dialog")
+	require.False(t, u.status.ShowingAll(), "the status bar must stay in short-help mode")
 }
 
 func TestStatusDetailsHintClickTogglesDetails(t *testing.T) {

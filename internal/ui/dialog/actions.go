@@ -48,6 +48,7 @@ type ActionAuthenticate struct {
 // Messages for commands
 type (
 	ActionNewSession struct{}
+	// ActionToggleHelp opens the searchable context help dialog.
 	ActionToggleHelp struct{}
 	// ActionToggleCompactMode switches the client's dense chat layout. It
 	// is a UI preference only: ACP has no client-requested context

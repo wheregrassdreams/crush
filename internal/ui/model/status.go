@@ -61,7 +61,7 @@ type helpHintAction uint8
 
 const (
 	helpHintNone helpHintAction = iota
-	helpHintToggleHelp
+	helpHintOpenHelp
 	helpHintToggleDetails
 )
 
@@ -201,14 +201,13 @@ func (s *Status) helpSegmentAt(x int) int {
 }
 
 // HelpActionAt returns the pointer action for the hint painted at (x, y), or
-// helpHintNone when the cell is not over an actionable hint. In full help
-// mode the whole bar collapses the help view.
+// helpHintNone when the cell is not over an actionable hint.
 func (s *Status) HelpActionAt(x, y int) helpHintAction {
 	if s.helpArea.Empty() || !image.Pt(x, y).In(s.helpArea) {
 		return helpHintNone
 	}
 	if s.help.ShowAll {
-		return helpHintToggleHelp
+		return helpHintOpenHelp
 	}
 	if i := s.helpSegmentAt(x); i >= 0 {
 		return s.helpSegments[i].action
