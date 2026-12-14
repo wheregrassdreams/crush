@@ -594,6 +594,7 @@ func rosePineDawnOverrides(s Styles) Styles {
 	}
 	s.Tool.NameNormal = name(s.Tool.NameNormal)
 	s.Tool.NameNested = name(s.Tool.NameNested)
+	s.Tool.NameHovered = name(s.Tool.NameHovered)
 	s.Tool.JobToolName = name(s.Tool.JobToolName)
 	s.Tool.MCPName = name(s.Tool.MCPName)
 	s.Tool.MCPArrow = s.Tool.MCPArrow.Foreground(foam)

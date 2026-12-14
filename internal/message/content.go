@@ -373,22 +373,27 @@ func (m *Message) AppendReasoningSignature(signature string) {
 	m.Parts = append(m.Parts, ReasoningContent{Signature: signature})
 }
 
+// FinishThinking stamps the reasoning part's FinishedAt the first time it is
+// called. Later calls are no-ops, so the "Thought for Xs" footer stays stable
+// once the block has ended. Every other field is preserved: rewriting the
+// struct would drop the provider's thought signature and tool ID.
 func (m *Message) FinishThinking() {
 	for i, part := range m.Parts {
 		if c, ok := part.(ReasoningContent); ok {
 			if c.FinishedAt == 0 {
-				m.Parts[i] = ReasoningContent{
-					Thinking:   c.Thinking,
-					Signature:  c.Signature,
-					StartedAt:  c.StartedAt,
-					FinishedAt: time.Now().Unix(),
-				}
+				c.FinishedAt = time.Now().Unix()
+				m.Parts[i] = c
 			}
 			return
 		}
 	}
 }
 
+// ThinkingDuration returns how long the reasoning block ran. It is a pure
+// function of the message: once FinishedAt is stamped the result never
+// changes, so the UI's thinking-section cache key cannot churn once per
+// second. Messages persisted before FinishedAt existed fall back to
+// UpdatedAt, the last time the message changed, rather than time.Now().
 func (m *Message) ThinkingDuration() time.Duration {
 	reasoning := m.ReasoningContent()
 	if reasoning.StartedAt == 0 {
@@ -397,7 +402,12 @@ func (m *Message) ThinkingDuration() time.Duration {
 
 	endTime := reasoning.FinishedAt
 	if endTime == 0 {
-		endTime = time.Now().Unix()
+		endTime = m.UpdatedAt
+	}
+	if endTime < reasoning.StartedAt {
+		// A live thought with no finish stamp yet: report the elapsed
+		// time as zero rather than letting the footer drift.
+		endTime = reasoning.StartedAt
 	}
 
 	return time.Duration(endTime-reasoning.StartedAt) * time.Second

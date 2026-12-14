@@ -824,7 +824,10 @@ func quickStyle(o quickStyleOpts) Styles {
 
 	s.Tool.NameNormal = base.Foreground(o.info)
 	s.Tool.NameNested = base.Foreground(o.info)
-	s.Tool.NameHovered = base.Foreground(o.primary).Bold(true)
+	// Hover must not introduce a second accent: keyboard focus leaves
+	// the top-level name in NameNormal, so the pointer does too. The
+	// card border and footer hint are the hover affordances.
+	s.Tool.NameHovered = s.Tool.NameNormal
 
 	s.Tool.ParamMain = subtle
 	s.Tool.ParamKey = subtle
@@ -1128,7 +1131,7 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.ToolCallHovered = muted.PaddingLeft(1).
 		BorderStyle(messageFocussedBorder).
 		BorderLeft(true).
-		BorderForeground(o.primary)
+		BorderForeground(o.successMostSubtle)
 	s.Messages.ToolCallBlurred = muted.PaddingLeft(2)
 	// No padding or border for compact tool calls within messages
 	s.Messages.ToolCallCompact = muted

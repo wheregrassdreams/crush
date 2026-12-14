@@ -1042,6 +1042,10 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 		slog.Error("ACP prompt failed", "error", err)
 	}
 
+	// A thought block can end without answer content (canceled turn, a
+	// thinking-only reply). Stamp it so the footer stops ticking.
+	w.finishReasoning(sessionID)
+
 	w.emit(pubsub.Event[message.Message]{
 		Type:    pubsub.UpdatedEvent,
 		Payload: w.messageByID(sessionID, current.assistant.ID),
@@ -1057,6 +1061,37 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	// A completed turn is the most important write: the next process must
 	// see it even if it arrives before the next periodic flush.
 	w.flushTranscript(sessionID)
+}
+
+// finishReasoning stamps FinishedAt on every assistant thought block that is
+// still open and announces the updated messages. It is idempotent: a block
+// that already ended on its first answer text, tool call, or image is left
+// untouched. This is the last-resort caller; the streaming paths finish the
+// block as soon as answer content arrives.
+func (w *ACPWorkspace) finishReasoning(sessionID string) {
+	w.mu.Lock()
+	var updated []message.Message
+	for i := range w.messages[sessionID] {
+		msg := &w.messages[sessionID][i]
+		if msg.Role != message.Assistant {
+			continue
+		}
+		reasoning := msg.ReasoningContent()
+		if reasoning.StartedAt == 0 || reasoning.FinishedAt != 0 {
+			continue
+		}
+		msg.FinishThinking()
+		msg.UpdatedAt = time.Now().Unix()
+		updated = append(updated, *msg)
+	}
+	w.mu.Unlock()
+	if len(updated) == 0 {
+		return
+	}
+	w.markTranscriptDirty(sessionID)
+	for _, snapshot := range updated {
+		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
+	}
 }
 
 func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
@@ -2035,6 +2070,11 @@ func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, i
 		return
 	}
 	msg := &w.messages[sessionID][idx]
+	if role == message.Assistant {
+		// An assistant image is answer content, so it closes the
+		// thought block that preceded it.
+		msg.FinishThinking()
+	}
 	msg.Parts = append(msg.Parts, image)
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
@@ -2148,6 +2188,13 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 		return
 	}
 	msg := &w.messages[sessionID][idx]
+	if !reasoning {
+		// The first answer text closes the thought block. Stamping
+		// FinishedAt here (and not in the UI) is what keeps the
+		// "Thought for Xs" footer stable instead of it recomputing
+		// time.Now() on every render.
+		msg.FinishThinking()
+	}
 	updated := false
 	for i, part := range msg.Parts {
 		if reasoning {
@@ -2203,6 +2250,8 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 		return
 	}
 	msg := &w.messages[sessionID][idx]
+	// A tool call ends the thought block that led to it.
+	msg.FinishThinking()
 	msg.Parts = append(msg.Parts, message.ToolCall{
 		ID:          string(call.ToolCallId),
 		Name:        name,

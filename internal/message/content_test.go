@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -85,4 +86,52 @@ func TestAppendContentKeepsContext(t *testing.T) {
 	msg := &Message{Parts: []ContentPart{TextContent{Text: "a", Hidden: true, Context: "ctx"}}}
 	msg.AppendContent("b")
 	require.Equal(t, TextContent{Text: "ab", Hidden: true, Context: "ctx"}, msg.Content())
+}
+
+func TestFinishThinkingIsIdempotentAndPreservesReasoning(t *testing.T) {
+	t.Parallel()
+
+	msg := &Message{Parts: []ContentPart{
+		ReasoningContent{
+			Thinking:         "considering",
+			ThoughtSignature: "sig",
+			ToolID:           "call-1",
+			Signature:        "reasoning-sig",
+			StartedAt:        100,
+		},
+	}}
+
+	msg.FinishThinking()
+	finished := msg.ReasoningContent()
+	require.NotZero(t, finished.FinishedAt)
+	require.Equal(t, "considering", finished.Thinking)
+	require.Equal(t, "sig", finished.ThoughtSignature,
+		"finishing must not drop the provider's thought signature")
+	require.Equal(t, "call-1", finished.ToolID)
+	require.Equal(t, "reasoning-sig", finished.Signature)
+
+	msg.FinishThinking()
+	require.Equal(t, finished.FinishedAt, msg.ReasoningContent().FinishedAt,
+		"a second finish must not move the timestamp")
+}
+
+func TestThinkingDurationIsStableWithoutFinishedAt(t *testing.T) {
+	t.Parallel()
+
+	// Older persisted transcripts may have no FinishedAt. The duration
+	// must still be a pure function of the message; a time.Now() fallback
+	// would change every render and invalidate the thinking cache.
+	msg := &Message{
+		UpdatedAt: 110,
+		Parts: []ContentPart{
+			ReasoningContent{Thinking: "old thought", StartedAt: 100},
+		},
+	}
+
+	first := msg.ThinkingDuration()
+	require.Equal(t, 10*time.Second, first)
+	require.Equal(t, first, msg.ThinkingDuration())
+	require.Equal(t, time.Duration(0), (&Message{
+		Parts: []ContentPart{ReasoningContent{Thinking: "live", StartedAt: 100}},
+	}).ThinkingDuration(), "a live, unstamped thought has no fixed duration yet")
 }

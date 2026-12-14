@@ -57,3 +57,22 @@ func lineCount(s string) int {
 	}
 	return n
 }
+
+// TestMessageHoverAccentMatchesFocus asserts the hover and keyboard-focus
+// accents are the same semantic style for every card type. A different
+// hover color makes the pointer and keyboard paths look like different
+// states.
+func TestMessageHoverAccentMatchesFocus(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+
+	require.Equal(t, sty.Messages.UserFocused.Render(), sty.Messages.UserHovered.Render(),
+		"user card hover must match focus")
+	require.Equal(t, sty.Messages.AssistantFocused.Render(), sty.Messages.AssistantHovered.Render(),
+		"assistant card hover must match focus")
+	require.Equal(t, sty.Messages.ToolCallFocused.Render(), sty.Messages.ToolCallHovered.Render(),
+		"tool card hover must match focus")
+	require.Equal(t, sty.Tool.NameNormal.Render("Bash"), sty.Tool.NameHovered.Render("Bash"),
+		"tool name hover must not introduce a second accent")
+}
