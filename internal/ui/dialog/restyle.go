@@ -1,5 +1,7 @@
 package dialog
 
+import "github.com/charmbracelet/crush/internal/ui/list"
+
 // StyleRefresher is implemented by dialogs, inline editors and list items
 // that copy styles or cache renders when they are built. RefreshStyles
 // makes them pick up the current styles after the theme was swapped in
@@ -100,10 +102,16 @@ func (a *Auth) RefreshStyles() {
 	refreshItems(a.list.Items())
 }
 
-// RefreshStyles implements [StyleRefresher]. The file list is restyled on
-// every draw.
+// RefreshStyles implements [StyleRefresher]. Rows cache their rendered line
+// in the list-level memo, so they need a version bump to repaint in the new
+// theme.
 func (f *FilePicker) RefreshStyles() {
 	f.help.Styles = f.com.Styles.DialogHelpStyles()
+	f.list.Restyle(func(item list.Item) {
+		if file, ok := item.(*FileItem); ok {
+			file.Bump()
+		}
+	})
 }
 
 // RefreshStyles implements [StyleRefresher].

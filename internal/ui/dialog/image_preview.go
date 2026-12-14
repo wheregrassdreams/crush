@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"strings"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -75,6 +76,15 @@ type ImagePreview struct {
 
 	// card is the rectangle drawn last frame, for click-outside handling.
 	card image.Rectangle
+	// prevArrow/nextArrow are the screen rectangles of the navigation arrows
+	// painted by the last Draw, empty when the gallery has a single image.
+	prevArrow image.Rectangle
+	nextArrow image.Rectangle
+	// hoverPrev/hoverNext drive the arrow hover affordance. They only change
+	// the colors, never the button width, so hovering cannot move the button
+	// out from under the pointer.
+	hoverPrev bool
+	hoverNext bool
 
 	help help.Model
 	km   struct {
@@ -126,8 +136,9 @@ func NewImagePreview(com *common.Common, images []fimage.Preview, index int, opt
 // ID implements [Dialog].
 func (*ImagePreview) ID() string { return ImagePreviewID }
 
-// HandlesHover implements [HoverDialog]. The overlay reacts to clicks only.
-func (*ImagePreview) HandlesHover() bool { return false }
+// HandlesHover implements [HoverDialog]. Only a gallery with navigation
+// arrows has something to highlight.
+func (p *ImagePreview) HandlesHover() bool { return len(p.images) > 1 }
 
 // ShortHelp implements [help.KeyMap].
 func (p *ImagePreview) ShortHelp() []key.Binding {
@@ -155,17 +166,43 @@ func (p *ImagePreview) HandleMsg(msg tea.Msg) Action {
 		case key.Matches(msg, p.km.Next):
 			return p.navigate(1)
 		}
+	case tea.MouseMotionMsg:
+		p.handleMotion(msg)
 	case tea.MouseClickMsg:
 		if msg.Button != tea.MouseLeft {
 			return nil
 		}
+		point := image.Pt(msg.X, msg.Y)
+		switch {
+		case !p.prevArrow.Empty() && point.In(p.prevArrow):
+			return p.navigate(-1)
+		case !p.nextArrow.Empty() && point.In(p.nextArrow):
+			return p.navigate(1)
+		}
 		// Clicking the card itself does nothing; anywhere else closes.
-		if !p.card.Empty() && image.Pt(msg.X, msg.Y).In(p.card) {
+		if !p.card.Empty() && point.In(p.card) {
 			return nil
 		}
 		return ActionClose{}
+	case common.CoalescedWheelMsg:
+		// A wheel tick is a navigation step: down shows the next image, up
+		// the previous one. The ends clamp like the arrow keys.
+		switch {
+		case msg.DeltaY < 0:
+			return p.navigate(-1)
+		case msg.DeltaY > 0:
+			return p.navigate(1)
+		}
 	}
 	return nil
+}
+
+// handleMotion tracks which navigation arrow is under the pointer so Draw
+// can give it a hover affordance.
+func (p *ImagePreview) handleMotion(msg tea.MouseMotionMsg) {
+	point := image.Pt(msg.X, msg.Y)
+	p.hoverPrev = !p.prevArrow.Empty() && point.In(p.prevArrow)
+	p.hoverNext = !p.nextArrow.Empty() && point.In(p.nextArrow)
 }
 
 // navigate moves the selection and uploads the newly shown image.
@@ -280,9 +317,7 @@ func (p *ImagePreview) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	var parts []string
 	parts = append(parts, body)
 	if len(p.images) > 1 {
-		nav := fmt.Sprintf("‹ %d/%d ›", p.index+1, len(p.images))
-		parts = append(parts, lipgloss.PlaceHorizontal(contentWidth, lipgloss.Center,
-			t.Dialog.HelpView.Render(nav)))
+		parts = append(parts, lipgloss.PlaceHorizontal(contentWidth, lipgloss.Center, p.navRow()))
 	}
 
 	rc := NewRenderContext(t, cardWidth)
@@ -293,8 +328,72 @@ func (p *ImagePreview) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	width, height := lipgloss.Size(view)
 	p.card = common.CenterRect(area, min(width, area.Dx()), min(height, area.Dy()))
+	p.publishNavRects(view)
 	DrawCenter(scr, area, view)
 	return nil
+}
+
+// previewNavButtonWidth is the width of each arrow button, padding included.
+// It is constant across hover states so the row never reflows under the
+// pointer.
+const previewNavButtonWidth = 3
+
+// navRow renders the navigation row: a previous arrow, the position, and a
+// next arrow. Hovering an arrow only swaps its colors.
+func (p *ImagePreview) navRow() string {
+	t := p.com.Styles
+	prevStyle := t.Dialog.Help.ShortKey
+	nextStyle := prevStyle
+	if p.hoverPrev {
+		prevStyle = t.Dialog.SelectedItem.UnsetPadding()
+	}
+	if p.hoverNext {
+		nextStyle = t.Dialog.SelectedItem.UnsetPadding()
+	}
+	counter := t.Dialog.Help.ShortDesc.Render(fmt.Sprintf("%d/%d", p.index+1, len(p.images)))
+	return prevStyle.Render(" ‹ ") + " " + counter + " " + nextStyle.Render(" › ")
+}
+
+// publishNavRects records where the navigation arrows were painted. The card
+// is drawn at p.card, so a column measured inside a rendered line maps to the
+// screen by adding the card origin. This keeps the hit boxes derived from the
+// painted frame instead of a second copy of the layout math.
+func (p *ImagePreview) publishNavRects(view string) {
+	p.prevArrow, p.nextArrow = image.Rectangle{}, image.Rectangle{}
+	if len(p.images) < 2 || p.card.Empty() {
+		return
+	}
+	// The position text identifies the navigation row, so an arrow glyph
+	// that happens to appear in a title or a rendered image is ignored.
+	counter := fmt.Sprintf("%d/%d", p.index+1, len(p.images))
+	for y, line := range strings.Split(view, "\n") {
+		if !strings.Contains(line, counter) {
+			continue
+		}
+		prevCol, ok := runeColumn(line, '‹')
+		if !ok {
+			continue
+		}
+		nextCol, ok := runeColumn(line, '›')
+		if !ok || nextCol <= prevCol {
+			continue
+		}
+		row := p.card.Min.Y + y
+		p.prevArrow = image.Rect(p.card.Min.X+prevCol-1, row, p.card.Min.X+prevCol-1+previewNavButtonWidth, row+1)
+		p.nextArrow = image.Rect(p.card.Min.X+nextCol-1, row, p.card.Min.X+nextCol-1+previewNavButtonWidth, row+1)
+		return
+	}
+}
+
+// runeColumn returns the terminal column where r starts in line. The byte
+// offset is measured with ANSI escapes stripped so styled lines still map to
+// screen cells.
+func runeColumn(line string, r rune) (int, bool) {
+	idx := strings.IndexRune(line, r)
+	if idx < 0 {
+		return 0, false
+	}
+	return ansi.StringWidth(line[:idx]), true
 }
 
 // previewTitle formats the card title: `Image #N — PNG · 361×379 · 19.0 KB ·
