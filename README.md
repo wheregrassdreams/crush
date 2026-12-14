@@ -125,6 +125,23 @@ ACP_ECHO_AGENT=/path/to/mock-agent \
 `test/acp-mockagent` is the mock agent used by the suite. It only implements
 protocol semantics that the frontend relies on.
 
+## Development
+
+`task dev:acp` (or `./scripts/dev-acp.sh`) builds with the local Go toolchain,
+watches Go sources, and restarts `crush acp` in a dedicated Rex pane. It lowers
+the `go` directive to 1.27.3 in a temporary `/tmp/crush-dev.mod`; the
+repository's `go.mod` is not modified. Build failures keep the running TUI.
+
+```sh
+task dev:acp                      # watch and reload beside $REX_BLOCK
+task dev:acp -- --pane BLOCK      # reuse an existing Rex pane
+task dev:acp -- --once --no-rex   # one build, print the run command
+```
+
+Flags: `--pane BLOCK`, `--interval SECONDS`, `--once`, `--no-rex`, `--stop`.
+Pane IDs are cached in `${TMPDIR:-/tmp}/crush-dev-pane-<uid>.id`. The watcher
+polls every 500 ms and requires Linux and bash.
+
 ## License
 
 See [LICENSE.md](LICENSE.md). Crush ACP remains under the upstream project's
