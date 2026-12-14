@@ -705,6 +705,7 @@ type Styles struct {
 	Pills struct {
 		Base               lipgloss.Style // Base pill style with padding
 		Focused            lipgloss.Style // Pill with visible rounded border
+		Hovered            lipgloss.Style // Pill under the pointer, same geometry as Focused
 		QueueItemPrefix    lipgloss.Style // Prefix for queue list items
 		QueueItemText      lipgloss.Style // Queue list item body text
 		QueueLabel         lipgloss.Style // "N Queued" label text

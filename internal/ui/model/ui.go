@@ -244,10 +244,15 @@ type UI struct {
 	backToBottomArea    image.Rectangle
 	backToBottomHovered bool
 	// pillsRowArea is the screen rect of the painted pill row (not the
-	// expanded list), zero when no pills are visible. pillsHovered tracks
-	// the pointer over it.
-	pillsRowArea image.Rectangle
-	pillsHovered bool
+	// expanded list), zero when no pills are visible. pillRects records each
+	// painted pill's rect and section, pillsHintArea the ctrl+t hint, and
+	// pillsHovered/pillsHoverPill track the pointer over them (the pill is
+	// 1-based, zero for none).
+	pillsRowArea   image.Rectangle
+	pillRects      []pillHit
+	pillsHintArea  image.Rectangle
+	pillsHovered   bool
+	pillsHoverPill int
 	// headerHintHovered tracks the pointer over the compact ctrl+d hint.
 	headerHintHovered bool
 	// completionsArea is the @ popup's screen rectangle, refreshed on every
@@ -2825,8 +2830,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return true
 		case key.Matches(msg, m.keyMap.Chat.Details) && m.isCompact:
-			m.detailsOpen = !m.detailsOpen
-			m.updateLayoutAndSize()
+			m.toggleSessionDetails()
 			return true
 		case key.Matches(msg, m.keyMap.Chat.ToggleSidebar):
 			if m.canToggleSidebar() {
@@ -3386,14 +3390,12 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.updateSidebarScrollState()
 	}
 
-	// Capture the pointer targets painted this frame.
-	m.pillsRowArea = image.Rectangle{}
-	if m.state == uiChat && layout.pills.Dy() > 0 && m.pillsView != "" {
-		rowHeight := min(pillHeightWithBorder, layout.pills.Dy())
-		m.pillsRowArea = image.Rect(
-			layout.pills.Min.X, layout.pills.Min.Y,
-			layout.pills.Max.X, layout.pills.Min.Y+rowHeight,
-		)
+	// The pills targets are recorded where renderPills paints them; drop
+	// them when this frame has no pill row.
+	if !(m.state == uiChat && layout.pills.Dy() > 0 && m.pillsView != "") {
+		m.clearPillGeometry()
+		m.pillsHovered = false
+		m.pillsHoverPill = 0
 	}
 	if !(m.state == uiChat && m.isCompact && m.detailsOpen) {
 		m.detailsPanelArea = image.Rectangle{}
@@ -3641,10 +3643,10 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 			ID:   "pills",
 			Rect: m.pillsRowArea,
 			Hover: func(e mouse.HoverEvent) bool {
-				return m.setPillsHover(!e.Leave)
+				return m.setPillsHoverAt(e.Mouse.X, e.Mouse.Y, e.Leave)
 			},
-			Press: func(mouse.Event) tea.Cmd {
-				return m.togglePillsExpanded()
+			Press: func(e mouse.Event) tea.Cmd {
+				return m.clickPillsAt(e.Mouse.X, e.Mouse.Y)
 			},
 		})
 	}
@@ -3657,11 +3659,8 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 				return m.setHeaderHintHover(!e.Leave)
 			},
 			Press: func(mouse.Event) tea.Cmd {
-				m.detailsOpen = !m.detailsOpen
 				m.headerHintHovered = false
-				m.updateLayoutAndSize()
-				m.invalidateFrames()
-				return nil
+				return m.toggleSessionDetails()
 			},
 		})
 	}
@@ -3682,11 +3681,8 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 				}
 				return changed
 			},
-			Press: func(mouse.Event) tea.Cmd {
-				m.status.ToggleHelp()
-				m.updateLayoutAndSize()
-				m.invalidateFrames()
-				return nil
+			Press: func(e mouse.Event) tea.Cmd {
+				return m.clickStatusHelp(e.Mouse.X, e.Mouse.Y)
 			},
 		})
 	}
@@ -3979,6 +3975,57 @@ func (m *UI) statusHelpRegion() image.Rectangle {
 		rect.Min.Y = min(max(rect.Min.Y, notice.Max.Y), rect.Max.Y)
 	}
 	return rect
+}
+
+// clickStatusHelp runs the pointer action of the short-help hint under the
+// pointer. Hints with no action are consumed without inventing behavior.
+func (m *UI) clickStatusHelp(x, y int) tea.Cmd {
+	if m.status == nil {
+		return nil
+	}
+	switch m.status.HelpActionAt(x, y) {
+	case helpHintToggleHelp:
+		m.status.ToggleHelp()
+		m.updateLayoutAndSize()
+		m.invalidateFrames()
+	case helpHintToggleDetails:
+		return m.toggleSessionDetails()
+	}
+	return nil
+}
+
+// HelpHintAction maps a rendered short-help binding to the pointer action it
+// triggers. Only hints backed by an existing UI action are clickable.
+func (m *UI) HelpHintAction(b key.Binding) helpHintAction {
+	sameKeys := func(a key.Binding) bool {
+		keys := b.Keys()
+		return len(keys) > 0 && slices.Equal(keys, a.Keys())
+	}
+	switch {
+	case sameKeys(m.keyMap.Help):
+		return helpHintToggleHelp
+	case m.isCompact && sameKeys(m.keyMap.Chat.Details):
+		return helpHintToggleDetails
+	default:
+		return helpHintNone
+	}
+}
+
+// toggleSessionDetails toggles the compact details overlay through the same
+// state as the ctrl+d key binding and the header/status hints.
+func (m *UI) toggleSessionDetails() tea.Cmd {
+	if !m.isCompact {
+		return nil
+	}
+	m.detailsOpen = !m.detailsOpen
+	if !m.detailsOpen {
+		m.detailsHoverFile = 0
+		m.detailsPanelArea = image.Rectangle{}
+		m.detailsFileRects = m.detailsFileRects[:0]
+	}
+	m.updateLayoutAndSize()
+	m.invalidateFrames()
+	return nil
 }
 
 // setHeaderHintHover updates the compact ctrl+d hint's pointer affordance,
@@ -4345,6 +4392,9 @@ func (m *UI) ShortHelp() []key.Binding {
 			commands,
 			k.Models,
 		)
+		if m.isCompact {
+			binds = append(binds, k.Chat.Details)
+		}
 
 		if m.canToggleSidebar() {
 			binds = append(binds, k.Chat.ToggleSidebar)
@@ -4467,6 +4517,9 @@ func (m *UI) FullHelp() [][]key.Binding {
 			k.Sessions,
 			k.ToggleYolo,
 		)
+		if m.isCompact {
+			mainBinds = append(mainBinds, k.Chat.Details)
+		}
 		if hasSession {
 			mainBinds = append(mainBinds, k.Chat.NewSession, k.Chat.EndFollow)
 		}

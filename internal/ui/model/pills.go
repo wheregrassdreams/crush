@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"image"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,6 +30,12 @@ const (
 	pillSectionQueue
 )
 
+// pillHit maps one painted pill to its section and screen rectangle.
+type pillHit struct {
+	section pillSection
+	rect    image.Rectangle
+}
+
 // hasIncompleteTodos returns true if there are any non-completed todos.
 func hasIncompleteTodos(todos []session.Todo) bool {
 	return session.HasIncompleteTodos(todos)
@@ -44,10 +51,20 @@ func hasInProgressTodo(todos []session.Todo) bool {
 	return false
 }
 
+// pillFrameStyle returns the frame style of a pill. The hovered frame keeps
+// the same border and padding as the resting frame so highlighting never
+// changes the pill's size or moves the row.
+func pillFrameStyle(t *styles.Styles, hovered []bool) lipgloss.Style {
+	if len(hovered) > 0 && hovered[0] {
+		return t.Pills.Hovered
+	}
+	return t.Pills.Focused
+}
+
 // queuePill renders the queue count pill with gradient triangles. Pills always
 // render with a border; focus within the expanded panel is conveyed by the list
 // shown below the pills, not by hiding a pill's border.
-func queuePill(queue int, t *styles.Styles) string {
+func queuePill(queue int, t *styles.Styles, hovered ...bool) string {
 	if queue <= 0 {
 		return ""
 	}
@@ -58,7 +75,7 @@ func queuePill(queue int, t *styles.Styles) string {
 
 	text := t.Pills.QueueLabel.Render(fmt.Sprintf("%d Queued", queue))
 	content := fmt.Sprintf("%s %s", strings.Join(triangles, ""), text)
-	return t.Pills.Focused.Render(content)
+	return pillFrameStyle(t, hovered).Render(content)
 }
 
 // todoPillTaskBudget returns how many columns the current task text may use
@@ -73,7 +90,7 @@ func todoPillTaskBudget(width int, meta string, frame lipgloss.Style) int {
 }
 
 // todoPill renders the todo progress pill with optional spinner and task name.
-func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *styles.Styles, width int) string {
+func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *styles.Styles, width int, hovered ...bool) string {
 	if !hasIncompleteTodos(todos) {
 		return ""
 	}
@@ -108,7 +125,8 @@ func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *st
 		if badge := chat.TodoPriorityBadge(t, currentTodo.Priority); badge != "" {
 			meta = fmt.Sprintf("%s %s", meta, badge)
 		}
-		if budget := todoPillTaskBudget(width, meta, t.Pills.Focused); budget > 0 {
+		frame := pillFrameStyle(t, hovered)
+		if budget := todoPillTaskBudget(width, meta, frame); budget > 0 {
 			if ansi.StringWidth(taskText) > budget {
 				taskText = ansi.Truncate(taskText, budget, "…")
 			}
@@ -116,7 +134,7 @@ func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *st
 		} else {
 			// Even the metadata no longer fits: keep the pill inside the
 			// panel rather than letting the area clip it.
-			if inner := width - t.Pills.Focused.GetHorizontalFrameSize(); inner > 0 {
+			if inner := width - frame.GetHorizontalFrameSize(); inner > 0 {
 				content = ansi.Truncate(meta, inner, "…")
 			}
 		}
@@ -124,7 +142,7 @@ func todoPill(todos []session.Todo, spinnerView string, panelFocused bool, t *st
 		content = fmt.Sprintf("%s %s", label, progress)
 	}
 
-	return t.Pills.Focused.Render(content)
+	return pillFrameStyle(t, hovered).Render(content)
 }
 
 // todoList renders the expanded todo list.
@@ -227,15 +245,109 @@ func (m *UI) togglePillsExpanded() tea.Cmd {
 	return nil
 }
 
+// clearPillGeometry drops the painted pill targets while keeping any hover
+// state that the next render may still need.
+func (m *UI) clearPillGeometry() {
+	m.pillsRowArea = image.Rectangle{}
+	m.pillsHintArea = image.Rectangle{}
+	m.pillRects = m.pillRects[:0]
+}
+
+// pillSectionAt maps a screen cell onto the pill painted there.
+func (m *UI) pillSectionAt(x, y int) (pillSection, bool) {
+	p := image.Pt(x, y)
+	for _, hit := range m.pillRects {
+		if p.In(hit.rect) {
+			return hit.section, true
+		}
+	}
+	return 0, false
+}
+
+// pillHintAt reports whether a screen cell is on the ctrl+t hint.
+func (m *UI) pillHintAt(x, y int) bool {
+	return !m.pillsHintArea.Empty() && image.Pt(x, y).In(m.pillsHintArea)
+}
+
+// setPillsHoverAt updates the pill row's pointer affordance for the pointer at
+// (x, y), reporting whether it changed. pillsHoverPill is 1-based (section+1)
+// so zero means no pill is hovered.
+func (m *UI) setPillsHoverAt(x, y int, leave bool) bool {
+	hovered := false
+	hoverPill := 0
+	if !leave && !m.pillsRowArea.Empty() && image.Pt(x, y).In(m.pillsRowArea) {
+		hovered = true
+		if section, ok := m.pillSectionAt(x, y); ok {
+			hoverPill = int(section) + 1
+		}
+	}
+	if m.pillsHovered == hovered && m.pillsHoverPill == hoverPill {
+		return false
+	}
+	m.pillsHovered = hovered
+	m.pillsHoverPill = hoverPill
+	m.invalidateFrames()
+	return true
+}
+
 // setPillsHover updates the pill row's pointer affordance, reporting
 // whether it changed.
 func (m *UI) setPillsHover(hovered bool) bool {
 	changed := m.pillsHovered != hovered
+	if !hovered && m.pillsHoverPill != 0 {
+		m.pillsHoverPill = 0
+		changed = true
+	}
 	if changed {
 		m.pillsHovered = hovered
 		m.invalidateFrames()
 	}
 	return changed
+}
+
+// clickPillsAt routes a press on the pill row: a pill toggles or switches its
+// section through the same state as ctrl+t and the section keys, while the
+// ctrl+t hint and any blank part of the row toggle the panel as before.
+func (m *UI) clickPillsAt(x, y int) tea.Cmd {
+	if section, ok := m.pillSectionAt(x, y); ok {
+		return m.togglePillSection(section)
+	}
+	if m.pillHintAt(x, y) ||
+		(!m.pillsRowArea.Empty() && image.Pt(x, y).In(m.pillsRowArea)) {
+		return m.togglePillsExpanded()
+	}
+	return nil
+}
+
+// togglePillSection expands a collapsed section, collapses the open section,
+// or switches the expanded panel to another section.
+func (m *UI) togglePillSection(section pillSection) tea.Cmd {
+	if !m.hasSession() || m.activeInline != nil {
+		return nil
+	}
+	switch section {
+	case pillSectionTodos:
+		if !hasIncompleteTodos(m.session.Todos) {
+			return nil
+		}
+	case pillSectionQueue:
+		if m.promptQueue.Shown() <= 0 {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if m.pillsExpanded && m.effectiveFocusedSection() == section {
+		m.pillsExpanded = false
+	} else {
+		m.pillsExpanded = true
+		m.focusedPillSection = section
+	}
+	m.updateLayoutAndSize()
+	if m.chat.Follow() {
+		m.chat.ScrollToBottom()
+	}
+	return nil
 }
 
 // switchPillSection changes focus between todo and queue sections.
@@ -345,19 +457,27 @@ func (m *UI) pillsAreaHeight() int {
 	return pillsAreaHeight
 }
 
-// renderPills renders the pills panel and stores it in m.pillsView.
+// renderPills renders the pills panel, stores it in m.pillsView, and records
+// the painted pill and hint rectangles used for pointer hit-testing.
 func (m *UI) renderPills() {
+	m.clearPillGeometry()
 	m.pillsView = ""
 	if !m.hasSession() {
+		m.pillsHovered = false
+		m.pillsHoverPill = 0
 		return
 	}
 	// Suppress pills when an inline editor (e.g. question form) is active.
 	if m.activeInline != nil {
+		m.pillsHovered = false
+		m.pillsHoverPill = 0
 		return
 	}
 
 	width := m.layout.pills.Dx()
 	if width <= 0 {
+		m.pillsHovered = false
+		m.pillsHoverPill = 0
 		return
 	}
 
@@ -368,6 +488,8 @@ func (m *UI) renderPills() {
 	hasQueue := m.promptQueue.Shown() > 0
 
 	if !hasIncomplete && !hasQueue {
+		m.pillsHovered = false
+		m.pillsHoverPill = 0
 		return
 	}
 
@@ -381,12 +503,28 @@ func (m *UI) renderPills() {
 		inProgressIcon = m.todoSpinner.View()
 	}
 
-	var pills []string
+	type pillRowItem struct {
+		section pillSection
+		view    string
+	}
+	var pills []pillRowItem
 	if hasIncomplete {
-		pills = append(pills, todoPill(m.session.Todos, inProgressIcon, m.pillsExpanded, t, contentWidth))
+		hovered := m.pillsHoverPill == int(pillSectionTodos)+1
+		pills = append(pills, pillRowItem{
+			section: pillSectionTodos,
+			view:    todoPill(m.session.Todos, inProgressIcon, m.pillsExpanded, t, contentWidth, hovered),
+		})
+	} else if m.pillsHoverPill == int(pillSectionTodos)+1 {
+		m.pillsHoverPill = 0
 	}
 	if hasQueue {
-		pills = append(pills, queuePill(m.promptQueue.Shown(), t))
+		hovered := m.pillsHoverPill == int(pillSectionQueue)+1
+		pills = append(pills, pillRowItem{
+			section: pillSectionQueue,
+			view:    queuePill(m.promptQueue.Shown(), t, hovered),
+		})
+	} else if m.pillsHoverPill == int(pillSectionQueue)+1 {
+		m.pillsHoverPill = 0
 	}
 
 	var expandedList string
@@ -407,7 +545,13 @@ func (m *UI) renderPills() {
 		return
 	}
 
-	pillsRow := lipgloss.JoinHorizontal(lipgloss.Top, pills...)
+	pillViews := make([]string, 0, len(pills))
+	totalPillWidth := 0
+	for _, pill := range pills {
+		pillViews = append(pillViews, pill.view)
+		totalPillWidth += lipgloss.Width(pill.view)
+	}
+	pillsRow := lipgloss.JoinHorizontal(lipgloss.Top, pillViews...)
 
 	helpDesc := "open"
 	if m.pillsExpanded {
@@ -416,8 +560,8 @@ func (m *UI) renderPills() {
 	helpKeyStyle := t.Pills.HelpKey
 	helpTextStyle := t.Pills.HelpText
 	if m.pillsHovered {
-		// The ctrl+t hint is the pill row's pointer affordance; underline
-		// it rather than restyling the pills themselves.
+		// The ctrl+t hint shares the row's hover affordance while the pill
+		// under the pointer gets its own frame style.
 		helpKeyStyle = helpKeyStyle.Underline(true)
 		helpTextStyle = helpTextStyle.Underline(true)
 	}
@@ -435,4 +579,35 @@ func (m *UI) renderPills() {
 	}
 
 	m.pillsView = t.Pills.Area.MaxWidth(width).PaddingLeft(paddingLeft).Render(pillsArea)
+
+	// Record where the pills and the ctrl+t hint were painted so pointer
+	// hits map onto the same cells the frame painted.
+	originX := m.layout.pills.Min.X + paddingLeft
+	originY := m.layout.pills.Min.Y
+	rowHeight := min(pillHeightWithBorder, m.layout.pills.Dy())
+	if rowHeight <= 0 {
+		return
+	}
+	m.pillsRowArea = image.Rect(
+		m.layout.pills.Min.X, originY,
+		m.layout.pills.Max.X, originY+rowHeight,
+	)
+	x := originX
+	for _, pill := range pills {
+		w := lipgloss.Width(pill.view)
+		right := min(x+w, m.layout.pills.Max.X)
+		if right > x {
+			m.pillRects = append(m.pillRects, pillHit{
+				section: pill.section,
+				rect:    image.Rect(x, originY, right, originY+rowHeight),
+			})
+		}
+		x += w
+	}
+	hintX := originX + totalPillWidth + 1
+	hintY := originY + (pillHeightWithBorder-1)/2
+	hintRight := min(hintX+lipgloss.Width(helpHint), m.layout.pills.Max.X)
+	if hintRight > hintX && hintY < originY+rowHeight {
+		m.pillsHintArea = image.Rect(hintX, hintY, hintRight, hintY+1)
+	}
 }

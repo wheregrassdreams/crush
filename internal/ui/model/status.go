@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/help"
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/permission"
@@ -53,9 +54,28 @@ type Status struct {
 	helpSegments     []helpSegment
 }
 
+// helpHintAction identifies what clicking a short-help hint does. Hints
+// without a pointer action stay helpHintNone even though they still show a
+// key binding for the keyboard.
+type helpHintAction uint8
+
+const (
+	helpHintNone helpHintAction = iota
+	helpHintToggleHelp
+	helpHintToggleDetails
+)
+
+// helpHintActioner is optionally implemented by a help key map to map its
+// bindings onto pointer actions. Status itself only renders and hit-tests
+// the hints; the UI owns the actions.
+type helpHintActioner interface {
+	HelpHintAction(key.Binding) helpHintAction
+}
+
 // helpSegment is the screen column range of one short-help hint.
 type helpSegment struct {
 	start, end int
+	action     helpHintAction
 }
 
 // NewStatus creates a new status bar and help model.
@@ -180,6 +200,22 @@ func (s *Status) helpSegmentAt(x int) int {
 	return -1
 }
 
+// HelpActionAt returns the pointer action for the hint painted at (x, y), or
+// helpHintNone when the cell is not over an actionable hint. In full help
+// mode the whole bar collapses the help view.
+func (s *Status) HelpActionAt(x, y int) helpHintAction {
+	if s.helpArea.Empty() || !image.Pt(x, y).In(s.helpArea) {
+		return helpHintNone
+	}
+	if s.help.ShowAll {
+		return helpHintToggleHelp
+	}
+	if i := s.helpSegmentAt(x); i >= 0 {
+		return s.helpSegments[i].action
+	}
+	return helpHintNone
+}
+
 // helpStyles returns the help model's styles, underlined while the pointer
 // is over the hints in full help mode. The affordance is applied here, at
 // the model's style level, rather than by re-wrapping the rendered help
@@ -248,7 +284,15 @@ func (s *Status) shortHelpLine() (string, []helpSegment) {
 		start := total + lipgloss.Width(sep)
 		b.WriteString(sep)
 		b.WriteString(item)
-		segs = append(segs, helpSegment{start: start, end: start + lipgloss.Width(item)})
+		action := helpHintNone
+		if actioner, ok := s.helpKm.(helpHintActioner); ok {
+			action = actioner.HelpHintAction(kb)
+		}
+		segs = append(segs, helpSegment{
+			start:  start,
+			end:    start + lipgloss.Width(item),
+			action: action,
+		})
 		total += w
 	}
 	return b.String(), segs
