@@ -151,6 +151,7 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	}
 	go w.pump(id)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
+	w.emitMCPWarnings(id, warnings)
 	return sess, nil
 }
 

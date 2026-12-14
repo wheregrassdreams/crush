@@ -198,6 +198,8 @@ type ACPWorkspace struct {
 	promptCall promptCall
 	// cancelCall overrides the ACP client for session/cancel in tests.
 	cancelCall func(context.Context, acpsdk.CancelNotification) error
+	// setModeCall overrides the ACP client for session/set_mode in tests.
+	setModeCall func(context.Context, acpsdk.SetSessionModeRequest) (acpsdk.SetSessionModeResponse, error)
 
 	// bang runs the local `!` shell. It lives in the frontend: a bang
 	// command never reaches the agent, sends no session/prompt and asks no
@@ -210,6 +212,10 @@ type ACPWorkspace struct {
 	// resumeWarnOnce keeps the "open as new" warning to one line per
 	// workspace when the agent can neither load nor resume a session.
 	resumeWarnOnce sync.Once
+	// imageWarnOnce and undecodableImageWarnOnce keep capability/image
+	// downgrade notices to one event per condition instead of one per turn.
+	imageWarnOnce            sync.Once
+	undecodableImageWarnOnce sync.Once
 
 	// agentName is the display name the agent reported during initialize.
 	agentName string
@@ -334,6 +340,12 @@ type ACPWorkspace struct {
 	events chan tea.Msg
 	msgSeq atomic.Uint64
 
+	// agentExit records the first unexpected process exit. agentExitCh is
+	// closed at the same time so in-flight turns wake and finalize with an
+	// error instead of waiting on a dead agent. Guarded by mu.
+	agentExit   *acp.ProcessExit
+	agentExitCh chan struct{}
+
 	closeOnce sync.Once
 }
 
@@ -377,6 +389,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		loadLocks:         make(map[string]*sync.Mutex),
 		pending:           make(map[string]*pendingPermission),
 		events:            make(chan tea.Msg, 512),
+		agentExitCh:       make(chan struct{}),
 		permissionTimeout: permissionTimeoutFromEnv(),
 	}
 	if dataDir != "" {
@@ -400,21 +413,24 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	}
 	w.loadHiddenSessions(cfg)
 
-	client, err := acp.NewClient(w.ctx, agentPath, args,
+	opts := []acp.ClientOption{
 		acp.WithCWD(cwd),
 		acp.WithPermissionHandler(w.handlePermission),
-	)
+		acp.WithExitHandler(w.handleAgentExit),
+	}
+	if dataDir != "" {
+		opts = append(opts, acp.WithStderrLog(filepath.Join(dataDir, "logs", "acp-agent-stderr.log")))
+	}
+	client, err := acp.NewClient(w.ctx, agentPath, args, opts...)
 	if err != nil {
 		w.cancel()
 		return nil, fmt.Errorf("create ACP client: %w", err)
 	}
 	w.client = client
-
-	go func() {
-		if err := client.Start(w.ctx); err != nil && w.ctx.Err() == nil {
-			slog.Error("ACP agent stopped", "error", err)
-		}
-	}()
+	if err := client.Launch(); err != nil {
+		w.cancel()
+		return nil, fmt.Errorf("start ACP agent: %w", err)
+	}
 
 	resp, err := client.Initialize(w.ctx, acpsdk.InitializeRequest{
 		ProtocolVersion: acpsdk.ProtocolVersionNumber,
@@ -465,10 +481,73 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		SSE:   resp.AgentCapabilities.McpCapabilities.Sse,
 	}
 
-	// Sessions the agent already knows about become resumable entries.
-	w.mergeAgentSessions(w.ctx)
+	// Sessions the agent already knows about become resumable entries. A
+	// list failure at startup must not abort the workspace; the sessions
+	// dialog retries and reports the error when the user opens it.
+	_ = w.mergeAgentSessions(w.ctx)
 
 	return w, nil
+}
+
+// handleAgentExit records an unexpected agent process exit, wakes in-flight
+// turns so they finalize with an error, and announces the exit to the UI.
+func (w *ACPWorkspace) handleAgentExit(exit acp.ProcessExit) {
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return // intentional shutdown
+	}
+	w.mu.Lock()
+	if w.agentExit != nil {
+		w.mu.Unlock()
+		return
+	}
+	stored := exit
+	w.agentExit = &stored
+	if w.agentExitCh == nil {
+		w.agentExitCh = make(chan struct{})
+	}
+	exitCh := w.agentExitCh
+	w.mu.Unlock()
+
+	slog.Error("ACP agent stopped",
+		"error", stored.Error(), "exitCode", stored.ExitCode, "stderrTail", stored.StderrTail)
+	// Announce the exit before waking in-flight turns so the persistent
+	// notice is queued ahead of their error RunComplete events.
+	w.emit(AgentExited{
+		Err:        stored,
+		StderrTail: append([]string(nil), stored.StderrTail...),
+	})
+	close(exitCh)
+}
+
+// agentExitErr returns the recorded agent exit, if any.
+func (w *ACPWorkspace) agentExitErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.agentExit != nil {
+		return *w.agentExit
+	}
+	return nil
+}
+
+// agentExitStderr returns a copy of the recorded stderr tail, if any.
+func (w *ACPWorkspace) agentExitStderr() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.agentExit == nil || len(w.agentExit.StderrTail) == 0 {
+		return nil
+	}
+	return append([]string(nil), w.agentExit.StderrTail...)
+}
+
+// agentExitChan returns the channel closed when the agent exits. It is
+// created on demand for tests that construct ACPWorkspace directly.
+func (w *ACPWorkspace) agentExitChan() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.agentExitCh == nil {
+		w.agentExitCh = make(chan struct{})
+	}
+	return w.agentExitCh
 }
 
 // Capabilities returns the optional ACP features the agent advertised.
@@ -563,6 +642,7 @@ func (w *ACPWorkspace) maybeAuthenticateGateway(ctx context.Context) {
 		Meta:     acpsdk.Meta{"gateway": json.RawMessage(payload)},
 	}); err != nil {
 		slog.Warn("ACP gateway authentication failed", "error", err, "baseUrl", baseURL)
+		w.emitWarning("", "Gateway authentication failed: "+sanitizeTurnError(err)+". Later turns may fail until it is fixed.", true)
 		return
 	}
 	slog.Info("ACP gateway authentication succeeded", "baseUrl", baseURL)
@@ -575,6 +655,19 @@ func (w *ACPWorkspace) emit(msg tea.Msg) {
 	case w.events <- msg:
 	default:
 	}
+}
+
+// emitWarning queues a user-facing warning for the UI. Session warnings are
+// surfaced through the same status/notice paths as cache and config notices.
+func (w *ACPWorkspace) emitWarning(sessionID, message string, notice bool) {
+	if strings.TrimSpace(message) == "" {
+		return
+	}
+	w.emit(SessionWarning{
+		SessionID: sessionID,
+		Message:   message,
+		Notice:    notice,
+	})
 }
 
 func (w *ACPWorkspace) nextID(prefix string) string {
@@ -649,6 +742,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	}
 	go w.pump(id)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
+	w.emitMCPWarnings(id, warnings)
 	return sess, nil
 }
 
@@ -683,7 +777,7 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 // updated first so --continue resumes the newest one. Hidden sessions are
 // always skipped, even if the agent still lists them.
 func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, error) {
-	w.mergeAgentSessions(ctx)
+	listErr := w.mergeAgentSessions(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]session.Session, 0, len(w.order))
@@ -704,6 +798,9 @@ func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, err
 		}
 		return out[i].ID < out[j].ID
 	})
+	if listErr != nil {
+		return out, listErr
+	}
 	return out, nil
 }
 
@@ -772,6 +869,7 @@ func (w *ACPWorkspace) persistSessionTitles(titles map[string]string) {
 	}
 	if err := w.store.SetConfigField(config.ScopeGlobal, "options.session_titles", titles); err != nil {
 		slog.Warn("ACP: could not persist local session titles", "error", err)
+		w.emitWarning("", "Could not save session titles; they may be lost after restart.", false)
 	}
 }
 
@@ -819,6 +917,7 @@ func (w *ACPWorkspace) persistHiddenSessions(ids []string) {
 	}
 	if err := w.store.SetConfigField(config.ScopeGlobal, "options.session_hidden", ids); err != nil {
 		slog.Warn("ACP: could not persist hidden sessions", "error", err)
+		w.emitWarning("", "Could not save hidden sessions; deleted sessions may reappear after restart.", false)
 	}
 }
 
@@ -861,12 +960,15 @@ func sessionTitleFromPrompt(prompt string) string {
 // bringing the row back. Hidden IDs remain hidden until the session is
 // explicitly created/resumed again or the user clears options.session_hidden.
 func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) error {
+	var closeErr, deleteErr error
 	if io := w.sessionIOClient(); io != nil {
 		if err := io.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
+			closeErr = err
 			slog.Debug("ACP close session failed", "error", err, "sessionId", sessionID)
 		}
 		if w.caps.DeleteSession {
 			if _, err := io.DeleteSession(ctx, acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
+				deleteErr = err
 				slog.Warn("ACP delete session failed", "error", err, "sessionId", sessionID)
 			}
 		}
@@ -912,6 +1014,14 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.persistHiddenSessions(hidden)
 	w.deleteCachedTranscript(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
+	switch {
+	case deleteErr != nil:
+		w.emitWarning("", "Session is hidden locally, but the agent could not delete it: "+
+			sanitizeTurnError(deleteErr)+". It may reappear in the session list.", false)
+	case closeErr != nil:
+		w.emitWarning("", "Session is hidden locally, but the agent could not close it: "+
+			sanitizeTurnError(closeErr)+".", false)
+	}
 	return nil
 }
 
@@ -1088,6 +1198,9 @@ func (w *ACPWorkspace) turnStartLock(sessionID string) *sync.Mutex {
 }
 
 func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attachments []message.Attachment) error {
+	if err := w.AgentReadyErr(); err != nil {
+		return err
+	}
 	start := w.turnStartLock(sessionID)
 	start.Lock()
 	defer start.Unlock()
@@ -1207,6 +1320,9 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 		// at the image itself.
 		slog.Warn("ACP: agent does not accept image blocks; sending paths instead",
 			"images", payload.ImageFallbacks)
+		w.imageWarnOnce.Do(func() {
+			w.emitWarning(sessionID, "Image attachments were sent as file paths because the agent does not accept image blocks.", true)
+		})
 	}
 
 	user := message.Message{
@@ -1312,26 +1428,41 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 		resp acpsdk.PromptResponse
 		err  error
 	}
-	resultCh := make(chan promptResult, 1)
-	go func() {
-		resp, err := w.sendPrompt(promptCtx, acpsdk.PromptRequest{
-			SessionId: acpsdk.SessionId(sessionID),
-			Prompt:    current.payload.Blocks,
-		})
-		resultCh <- promptResult{resp: resp, err: err}
-	}()
 
 	var (
 		resp         acpsdk.PromptResponse
 		err          error
 		forceRetired bool
+		agentExited  bool
 	)
-	select {
-	case result := <-resultCh:
-		resp, err = result.resp, result.err
-	case <-watcher.forceRetire:
-		forceRetired = true
-		promptCancel()
+	if exitErr := w.agentExitErr(); exitErr != nil {
+		// The agent was already gone before this turn started.
+		agentExited = true
+		err = exitErr
+	} else {
+		resultCh := make(chan promptResult, 1)
+		go func() {
+			resp, err := w.sendPrompt(promptCtx, acpsdk.PromptRequest{
+				SessionId: acpsdk.SessionId(sessionID),
+				Prompt:    current.payload.Blocks,
+			})
+			resultCh <- promptResult{resp: resp, err: err}
+		}()
+
+		select {
+		case result := <-resultCh:
+			resp, err = result.resp, result.err
+		case <-watcher.forceRetire:
+			forceRetired = true
+			promptCancel()
+		case <-w.agentExitChan():
+			agentExited = true
+			err = w.agentExitErr()
+			if err == nil {
+				err = errors.New("agent exited unexpectedly")
+			}
+			promptCancel()
+		}
 	}
 	promptCancel()
 	// Retire the watcher before finalizing so no stall event can arrive after
@@ -1342,11 +1473,26 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	var finishReason message.FinishReason
 	var finishMessage, finishDetails string
 	var lastStop string
+	if err != nil && w.agentExitErr() != nil {
+		// A peer-disconnected error raced the exit callback: report the
+		// process exit cause, never a silent cancellation.
+		agentExited = true
+		err = w.agentExitErr()
+	}
 	switch {
 	case forceRetired:
 		lastStop = "cancelled"
 		complete.Cancelled = true
 		finishReason = message.FinishReasonCanceled
+	case agentExited:
+		lastStop = "error"
+		sanitized := sanitizeTurnError(err)
+		complete.Error = sanitized
+		finishReason = message.FinishReasonError
+		finishMessage = sanitized
+		if tail := w.agentExitStderr(); len(tail) > 0 {
+			finishDetails = strings.Join(tail, "\n")
+		}
 	case err != nil:
 		sanitized := sanitizeTurnError(err)
 		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())
@@ -1755,22 +1901,23 @@ func (w *ACPWorkspace) buildSystemPrompt(sessionID string) (*acpsdk.SystemPrompt
 			Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
 		}, true
 	}
-	w.warnSystemPromptUnsupported()
+	w.warnSystemPromptUnsupported(sessionID)
 	return nil, false
 }
 
 // warnSystemPromptUnsupported reports, once, that context files are being
 // dropped because the agent did not advertise systemPrompt support.
-func (w *ACPWorkspace) warnSystemPromptUnsupported() {
+func (w *ACPWorkspace) warnSystemPromptUnsupported(sessionID string) {
 	w.promptWarnOnce.Do(func() {
 		slog.Warn("ACP agent does not accept systemPrompt; context files are not sent",
 			"agent", w.agentName)
+		w.emitWarning(sessionID, "Context files were not sent because the agent does not support systemPrompt.", true)
 	})
 }
 
 // warnResumeAsNew reports, once, that the agent can neither replay nor
 // reattach a session, so it opens as a new session without agent history.
-func (w *ACPWorkspace) warnResumeAsNew() {
+func (w *ACPWorkspace) warnResumeAsNew(sessionID string) {
 	w.resumeWarnOnce.Do(func() {
 		set := w.capabilitySet()
 		load := set.Get(capability.LoadSession)
@@ -1780,6 +1927,7 @@ func (w *ACPWorkspace) warnResumeAsNew() {
 			"loadReason", load.Reason,
 			"resumeState", resume.State.String(),
 			"resumeReason", resume.Reason)
+		w.emitWarning(sessionID, "This session opened without history because the agent cannot load or resume sessions.", true)
 	})
 }
 
@@ -1792,22 +1940,26 @@ func (w *ACPWorkspace) AgentCancel(sessionID string) {
 	strategy, err := w.Resolve(ActionCancel)
 	if err != nil {
 		slog.Warn("ACP cancel unavailable", "sessionId", sessionID, "error", err)
+		w.emitWarning(sessionID, "Could not cancel the turn: "+sanitizeTurnError(err), false)
 		return
 	}
 	if strategy.Kind != StrategySessionCancel {
 		slog.Warn("ACP cancel strategy is not supported", "sessionId", sessionID, "strategy", strategy.Kind)
+		w.emitWarning(sessionID, "Could not cancel the turn: the agent does not support session/cancel.", false)
 		return
 	}
 	cancel := w.cancelCall
 	if cancel == nil {
 		if w.client == nil {
 			slog.Warn("ACP cancel failed", "sessionId", sessionID, "error", "ACP client is not running")
+			w.emitWarning(sessionID, "Could not cancel the turn: the agent process is not running.", false)
 			return
 		}
 		cancel = w.client.Cancel
 	}
 	if err := cancel(w.ctx, acpsdk.CancelNotification{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
 		slog.Warn("ACP cancel failed", "sessionId", sessionID, "error", err)
+		w.emitWarning(sessionID, "Could not cancel the turn: "+sanitizeTurnError(err), false)
 	}
 }
 
@@ -1871,13 +2023,24 @@ func (w *ACPWorkspace) AgentModel() AgentModel {
 	}
 }
 
-// AgentIsReady reports whether the client is usable.
-func (w *ACPWorkspace) AgentIsReady() bool { return w.ctx.Err() == nil }
+// AgentIsReady reports whether the client is usable and its process is still
+// alive.
+func (w *ACPWorkspace) AgentIsReady() bool {
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return false
+	}
+	return w.agentExitErr() == nil
+}
 
 // AgentReadyErr reports why the agent is unavailable, if it is.
 func (w *ACPWorkspace) AgentReadyErr() error {
-	if err := w.ctx.Err(); err != nil {
+	if err := w.agentExitErr(); err != nil {
 		return fmt.Errorf("%w: %v", ErrServerUnreachable, err)
+	}
+	if w.ctx != nil {
+		if err := w.ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", ErrServerUnreachable, err)
+		}
 	}
 	return nil
 }
@@ -1970,12 +2133,10 @@ func (w *ACPWorkspace) PermissionMode() permission.PermissionMode {
 }
 
 // PermissionSetMode sets the current mode and, when the agent advertises
-// session modes, asks it to switch as well.
+// session modes, asks it to switch as well. A failed switch keeps the
+// previous local mode and emits a PermissionModeWarning so the UI badge never
+// claims a mode the agent did not enter.
 func (w *ACPWorkspace) PermissionSetMode(mode permission.PermissionMode) {
-	w.permMu.Lock()
-	w.permMode = mode
-	w.permMu.Unlock()
-
 	modeID := "ask"
 	if mode != permission.PermissionModeNormal {
 		modeID = "code"
@@ -1987,18 +2148,66 @@ func (w *ACPWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 	}
 	w.mu.Unlock()
 	if sessionID == "" {
+		w.permMu.Lock()
+		w.permMode = mode
+		w.permMu.Unlock()
 		return
 	}
-	if _, err := w.client.SetMode(w.ctx, acpsdk.SetSessionModeRequest{
+
+	w.permMu.Lock()
+	previous := w.permMode
+	w.permMu.Unlock()
+	req := acpsdk.SetSessionModeRequest{
 		SessionId: acpsdk.SessionId(sessionID),
 		ModeId:    acpsdk.SessionModeId(modeID),
-	}); err != nil {
-		slog.Warn("ACP set mode failed", "error", err, "mode", modeID)
+	}
+	var switchErr error
+	switch {
+	case w.setModeCall != nil:
+		_, switchErr = w.setModeCall(w.ctx, req)
+	case w.client == nil:
+		switchErr = errors.New("the agent process is not running")
+	default:
+		_, switchErr = w.client.SetMode(w.ctx, req)
+	}
+	if switchErr != nil {
+		slog.Warn("ACP set mode failed", "error", switchErr, "mode", modeID)
+		w.permMu.Lock()
+		if w.permMode == mode {
+			w.permMode = previous
+		}
+		kept := w.permMode
+		w.permMu.Unlock()
+		w.emit(PermissionModeWarning{
+			SessionID: sessionID,
+			Requested: mode,
+			Kept:      kept,
+			Message: fmt.Sprintf("Could not switch the agent to %s mode: %s. Still in %s mode.",
+				permissionModeLabel(mode), sanitizeTurnError(switchErr), permissionModeLabel(kept)),
+		})
 		return
 	}
+	w.permMu.Lock()
+	w.permMode = mode
+	w.permMu.Unlock()
 	w.mu.Lock()
+	if w.modes == nil {
+		w.modes = make(map[string]string)
+	}
 	w.modes[sessionID] = modeID
 	w.mu.Unlock()
+}
+
+// permissionModeLabel names a permission mode for user-facing warnings.
+func permissionModeLabel(mode permission.PermissionMode) string {
+	switch mode {
+	case permission.PermissionModeYolo:
+		return "YOLO"
+	case permission.PermissionModeSysadmin:
+		return "Sysadmin"
+	default:
+		return "Normal"
+	}
 }
 
 // handlePermission bridges an ACP permission request to the TUI modal.
@@ -2433,6 +2642,14 @@ func (w *ACPWorkspace) logMCPWarnings(warnings []string) {
 	}
 }
 
+// emitMCPWarnings surfaces the skipped-server warnings as transcript notices
+// for the started session, in addition to the log lines.
+func (w *ACPWorkspace) emitMCPWarnings(sessionID string, warnings []string) {
+	for _, warning := range warnings {
+		w.emitWarning(sessionID, warning, true)
+	}
+}
+
 // --- Project lifecycle ---
 
 // ProjectNeedsInitialization always reports false.
@@ -2659,8 +2876,9 @@ func contentText(block acpsdk.ContentBlock) string {
 
 // contentImage decodes the payload of an image content block. Agents send
 // images base64-encoded, either padded or raw, so both forms are accepted.
-// Undecodable data is dropped with a warning instead of failing the turn.
-func contentImage(block acpsdk.ContentBlock) (message.BinaryContent, bool) {
+// Undecodable data is dropped with a user-visible warning instead of failing
+// the turn.
+func (w *ACPWorkspace) contentImage(sessionID string, block acpsdk.ContentBlock, emit bool) (message.BinaryContent, bool) {
 	if block.Image == nil || block.Image.Data == "" {
 		return message.BinaryContent{}, false
 	}
@@ -2671,6 +2889,11 @@ func contentImage(block acpsdk.ContentBlock) (message.BinaryContent, bool) {
 	if err != nil {
 		slog.Warn("ACP: dropping undecodable image content",
 			"mime", block.Image.MimeType, "error", err)
+		if emit {
+			w.undecodableImageWarnOnce.Do(func() {
+				w.emitWarning(sessionID, "The agent sent an image that could not be decoded; it was not shown.", false)
+			})
+		}
 		return message.BinaryContent{}, false
 	}
 	if len(data) == 0 {
@@ -2695,7 +2918,7 @@ func (w *ACPWorkspace) applyAgentChunk(sessionID string, block acpsdk.ContentBlo
 		// sensible rendering, so it is ignored.
 		return
 	}
-	if image, ok := contentImage(block); ok {
+	if image, ok := w.contentImage(sessionID, block, emit); ok {
 		w.appendImage(sessionID, message.Assistant, image, emit)
 	}
 }
@@ -2705,7 +2928,7 @@ func (w *ACPWorkspace) applyReplayUserChunk(sessionID string, block acpsdk.Conte
 	if text := contentText(block); text != "" {
 		w.appendReplayUser(sessionID, text, emit)
 	}
-	if image, ok := contentImage(block); ok {
+	if image, ok := w.contentImage(sessionID, block, emit); ok {
 		w.appendReplayImage(sessionID, image, emit)
 	}
 }
@@ -3100,7 +3323,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		// The agent can neither replay history nor reattach. Warn once and
 		// mark it loaded so the call is not repeated for every read; there
 		// is no transcript to show.
-		w.warnResumeAsNew()
+		w.warnResumeAsNew(sessionID)
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		return nil
@@ -3165,6 +3388,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 			w.mu.Unlock()
 		}
 		go w.pump(sessionID)
+		w.emitMCPWarnings(sessionID, warnings)
 		return nil
 	}
 
@@ -3211,6 +3435,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	w.mu.Unlock()
 
 	go w.pump(sessionID)
+	w.emitMCPWarnings(sessionID, warnings)
 	return nil
 }
 
@@ -3286,18 +3511,18 @@ func lockWithContext(ctx context.Context, mu *sync.Mutex) error {
 // updates sessions that are already known, because the agent owns the title
 // and the last-activity timestamp; skipping them is what kept every row at
 // "New Session" with no timestamp.
-func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
+func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) error {
 	if !w.caps.ListSessions {
-		return
+		return nil
 	}
 	io := w.sessionIOClient()
 	if io == nil {
-		return
+		return nil
 	}
 	resp, err := io.ListSessions(ctx, acpsdk.ListSessionsRequest{})
 	if err != nil {
-		slog.Debug("ACP list sessions failed", "error", err)
-		return
+		slog.Warn("ACP list sessions failed", "error", err)
+		return fmt.Errorf("list sessions: %w", err)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -3320,6 +3545,7 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 		}
 		w.sessions[id] = w.mergeAgentSessionInfo(sess, info)
 	}
+	return nil
 }
 
 // mergeAgentSessionInfo folds the fields session/list actually reports into

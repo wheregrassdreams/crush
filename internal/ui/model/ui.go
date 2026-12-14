@@ -169,6 +169,12 @@ type (
 	// userCommandsLoadedMsg is sent when user commands are loaded.
 	userCommandsLoadedMsg struct {
 		Commands []commands.CustomCommand
+		err      error
+	}
+	// gitBranchFailedMsg reports a failed branch poll so the user hears once
+	// that the header's branch may be stale.
+	gitBranchFailedMsg struct {
+		err error
 	}
 	// sendMessageMsg is sent to send a message.
 	sendMessageMsg struct {
@@ -410,6 +416,9 @@ type UI struct {
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
+	// One-time warning flags for non-fatal local failures.
+	notificationStyleWarned bool
+	gitBranchWarned         bool
 	// pendingPermissions holds the tool-call IDs of permission requests
 	// awaiting a decision, keyed like the permission dialog. The terminal
 	// title marks attention while the set is non-empty.
@@ -493,7 +502,11 @@ type UI struct {
 	loadingSessionID     string
 	sessionLoadErr       error
 	sessionLoadErrID     string
-	loadGen              uint64
+	// pendingSessionNotices holds transcript notices that arrived before
+	// their session was on screen, keyed by session ID ("" means the next
+	// session to load).
+	pendingSessionNotices map[string][]string
+	loadGen               uint64
 
 	// Auth flow state. authCancel cancels the UI wait for an in-flight
 	// authenticate; authGen discards late results after a cancel/retry.
@@ -817,9 +830,22 @@ func selectNotificationBackend(caps common.Capabilities, cfg *config.Config) not
 	return notification.NoopBackend{}
 }
 
-func (m *UI) updateNotificationBackend() {
+func (m *UI) updateNotificationBackend() tea.Cmd {
 	cfg := m.com.Config()
+	if cfg != nil && cfg.Options != nil {
+		switch cfg.Options.Notifications {
+		case "", "auto", "native", "osc", "bell", "disabled":
+		default:
+			if !m.notificationStyleWarned {
+				m.notificationStyleWarned = true
+				cmd := util.ReportWarn(fmt.Sprintf("Unknown notification style %q; using auto.", cfg.Options.Notifications))
+				m.notifyBackend = selectNotificationBackend(m.caps, cfg)
+				return cmd
+			}
+		}
+	}
 	m.notifyBackend = selectNotificationBackend(m.caps, cfg)
+	return nil
 }
 
 // shouldSendNotification returns true if notifications should be sent based on
@@ -851,6 +877,7 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 		customCommands, err := commands.LoadCustomCommands(m.com.Config())
 		if err != nil {
 			slog.Error("Failed to load custom commands", "error", err)
+			return userCommandsLoadedMsg{Commands: customCommands, err: err}
 		}
 		return userCommandsLoadedMsg{Commands: customCommands}
 	}
@@ -896,9 +923,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, common.QueryCmd(uv.Environ(msg)))
 	case tea.ModeReportMsg:
-		m.updateNotificationBackend()
+		if cmd := m.updateNotificationBackend(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case uv.UnknownOscEvent:
-		m.updateNotificationBackend()
+		if cmd := m.updateNotificationBackend(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case tea.FocusMsg:
 		m.notifyWindowFocused = true
 	case tea.BlurMsg:
@@ -1032,6 +1063,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.setSessionMessages(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		m.flushPendingSessionNotices(msg.session.ID)
 		if cmd := m.autoExpandPillsIfReasonable(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1093,6 +1125,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportWarn("Could not load custom commands: "+util.FormatError(msg.err)))
+		}
 		dia := m.dialog.Dialog(dialog.CommandsID)
 		if dia == nil {
 			break
@@ -1115,6 +1150,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.promptHistory.messages = msg.messages
 		m.promptHistory.index = -1
 		m.promptHistory.draft = ""
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportWarn("Could not load prompt history: "+util.FormatError(msg.err)))
+		}
 
 	case closeDialogMsg:
 		m.dialog.CloseFrontDialog()
@@ -1199,6 +1237,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.handleConfigOptionNotice(msg); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case workspace.AgentExited:
+		cmds = append(cmds, m.handleAgentExited(msg)...)
+	case workspace.SessionWarning:
+		cmds = append(cmds, m.handleSessionWarning(msg)...)
+	case workspace.PermissionModeWarning:
+		cmds = append(cmds, m.handlePermissionModeWarning(msg)...)
 	case workspace.FileChangesUpdate:
 		cmds = append(cmds, m.handleFileChanges(msg))
 	case workspace.SubagentsUpdate:
@@ -1779,6 +1823,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case gitBranchUpdatedMsg:
 		m.gitBranch = msg.branch
+	case gitBranchFailedMsg:
+		if !m.gitBranchWarned {
+			m.gitBranchWarned = true
+			cmds = append(cmds, util.ReportWarn("Could not read the git branch: "+util.FormatError(msg.err)))
+		}
 	case nerdFontsMsg:
 		m.nerdFonts = bool(msg)
 	case gitBranchPollMsg:
@@ -2830,7 +2879,7 @@ func (m *UI) fetchGitBranch() tea.Cmd {
 		branch, err := m.com.Workspace.GitBranch(ctx)
 		if err != nil {
 			slog.Warn("Failed to read the git branch", "error", err)
-			return nil
+			return gitBranchFailedMsg{err: err}
 		}
 		return gitBranchUpdatedMsg{branch: branch}
 	}

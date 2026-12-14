@@ -31,6 +31,7 @@ type fakeSessionIO struct {
 	loadErr     error
 
 	closeCalls int
+	closeErr   error
 
 	deleteCalls int
 	deleteErr   error
@@ -83,7 +84,7 @@ func (f *fakeSessionIO) subscribedIDs() []acpsdk.SessionId {
 
 func (f *fakeSessionIO) CloseSession(context.Context, acpsdk.CloseSessionRequest) error {
 	f.closeCalls++
-	return nil
+	return f.closeErr
 }
 
 func (f *fakeSessionIO) DeleteSession(context.Context, acpsdk.DeleteSessionRequest) (acpsdk.DeleteSessionResponse, error) {

@@ -10,11 +10,13 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/prompthistory"
+	"github.com/charmbracelet/crush/internal/ui/util"
 )
 
 // promptHistoryLoadedMsg is sent when prompt history is loaded.
 type promptHistoryLoadedMsg struct {
 	messages []string
+	err      error
 }
 
 // newPromptStore points prompt history at the project's data directory. An
@@ -38,7 +40,7 @@ func (m *UI) loadPromptHistory() tea.Cmd {
 		recent, err := store.Recent(context.Background(), prompthistory.DefaultRecent)
 		if err != nil {
 			slog.Error("Failed to load prompt history", "error", err)
-			return promptHistoryLoadedMsg{}
+			return promptHistoryLoadedMsg{err: err}
 		}
 		return promptHistoryLoadedMsg{messages: recent}
 	}
@@ -67,6 +69,7 @@ func (m *UI) recordPrompt(text string) tea.Cmd {
 	return func() tea.Msg {
 		if err := store.Append(context.Background(), text); err != nil {
 			slog.Warn("Failed to save prompt history", "error", err)
+			return util.NewWarnMsg("Could not save prompt history: " + util.FormatError(err))
 		}
 		return nil
 	}

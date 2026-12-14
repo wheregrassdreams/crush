@@ -161,6 +161,8 @@ func (w *ACPWorkspace) applyRememberedSelections(ctx context.Context, sessionID 
 			w.selectionWarnOnce.Do(func() {
 				slog.Warn("ACP: could not restore a remembered config option",
 					"agent", key, "option", option.ID, "value", want, "error", err)
+				w.emitWarning(sessionID, fmt.Sprintf("Could not restore remembered setting %s=%s: %s",
+					option.ID, want, sanitizeTurnError(err)), false)
 			})
 			continue
 		}
@@ -289,6 +291,8 @@ func (w *ACPWorkspace) rememberSelection(optionID, valueID string) {
 	if err := w.store.SetConfigField(config.ScopeGlobal, "options.acp_selections", selections); err != nil {
 		slog.Warn("ACP: could not persist a config option selection",
 			"agent", key, "option", optionID, "error", err)
+		w.emitWarning("", fmt.Sprintf("Could not save the selected %s setting: %s",
+			optionID, sanitizeTurnError(err)), false)
 	}
 }
 

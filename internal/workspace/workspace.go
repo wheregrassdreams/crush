@@ -40,6 +40,39 @@ type TurnStalled struct {
 	IdleTimeout time.Duration
 }
 
+// AgentExited announces that the external agent process ended while the
+// workspace was alive. In-flight turns are finalized with an error finish and
+// RunComplete, and the UI shows a persistent notice with the reason and any
+// stderr tail.
+type AgentExited struct {
+	// Err is the process exit cause (including exit code and stderr details
+	// on the concrete error).
+	Err error
+	// StderrTail holds the last lines the agent wrote to stderr.
+	StderrTail []string
+}
+
+// SessionWarning reports a non-fatal condition that the user should see for a
+// session: an MCP server that was not sent, a capability downgrade, a failed
+// mode switch, or a session that could not be deleted on the agent side.
+type SessionWarning struct {
+	SessionID string
+	Message   string
+	// Notice asks the UI to keep the warning in the transcript as a
+	// NoticeItem as well as flashing the warning status.
+	Notice bool
+}
+
+// PermissionModeWarning reports that the agent rejected a permission mode
+// change and the workspace kept the previous mode, so the UI reverts its
+// badge instead of claiming a mode the agent never entered.
+type PermissionModeWarning struct {
+	SessionID string
+	Requested permission.PermissionMode
+	Kept      permission.PermissionMode
+	Message   string
+}
+
 // Reasons the coder agent may be unavailable, returned by
 // Workspace.AgentReadyErr so callers can tell a genuinely
 // uninitialized agent apart from a lost server connection.

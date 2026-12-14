@@ -236,6 +236,10 @@ func (w *ACPWorkspace) noteTranscriptFailure(sessionID string, err error) {
 	if warn {
 		slog.Warn("ACP: could not cache session transcript; will retry",
 			"sessionId", sessionID, "error", err)
+		w.emit(SessionCacheWarning{
+			SessionID: sessionID,
+			Message:   "Could not save this session's transcript; it will not be restored after a restart unless saving recovers.",
+		})
 	}
 }
 
@@ -255,6 +259,10 @@ func (w *ACPWorkspace) noteUncacheableTranscript(sessionID string) {
 	if warn {
 		slog.Warn("ACP: session transcript exceeds the cache bounds at every turn boundary; not caching it",
 			"sessionId", sessionID)
+		w.emit(SessionCacheWarning{
+			SessionID: sessionID,
+			Message:   "This session's transcript is too large to cache locally; it will not be restored after a restart.",
+		})
 	}
 }
 
@@ -383,6 +391,10 @@ func (w *ACPWorkspace) cachedSnapshot(sessionID string) ([]message.Message, []in
 	msgs, items, meta, err := w.cache.LoadWithItems(sessionID)
 	if err != nil {
 		slog.Warn("ACP: could not read cached session transcript", "sessionId", sessionID, "error", err)
+		w.emit(SessionCacheWarning{
+			SessionID: sessionID,
+			Message:   "Could not read this session's cached transcript; it may open without earlier messages.",
+		})
 		return nil, nil, nil
 	}
 	return msgs, meta.TurnStarts, items
@@ -430,6 +442,10 @@ func (w *ACPWorkspace) deleteCachedTranscript(sessionID string) {
 
 	if err := w.cache.Delete(sessionID); err != nil {
 		slog.Warn("ACP: could not delete cached session transcript", "sessionId", sessionID, "error", err)
+		w.emit(SessionCacheWarning{
+			SessionID: sessionID,
+			Message:   "Could not delete the cached transcript for this session.",
+		})
 	}
 	release()
 }
