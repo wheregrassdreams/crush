@@ -59,6 +59,11 @@ type Completions struct {
 	// List component
 	list *list.FilterableList
 
+	// View state. Both views share the same list, query, selection, and
+	// scroll offset; only the rows and drawing direction differ.
+	view     completionView
+	treeRoot *treeNode
+
 	// Styling
 	normalStyle  lipgloss.Style
 	focusedStyle lipgloss.Style
@@ -134,6 +139,13 @@ func (c *Completions) SetStyles(normalStyle, focusedStyle, hoverStyle, matchStyl
 	for _, item := range c.allItems {
 		if ci, ok := item.(*CompletionItem); ok {
 			ci.setStyles(normalStyle, focusedStyle, hoverStyle, matchStyle)
+		}
+	}
+	if c.view == viewTree {
+		for _, item := range c.filtered {
+			if ci, ok := item.(*CompletionItem); ok {
+				ci.setStyles(normalStyle, focusedStyle, hoverStyle, matchStyle)
+			}
 		}
 	}
 }
@@ -257,8 +269,11 @@ func (c *Completions) SetItems(files []FileCompletionValue) {
 
 	c.open = true
 	c.query = ""
+	c.view = viewFuzzy
+	c.treeRoot = buildTree(files)
 	c.allItems = items
 	c.filtered = append([]list.FilterableItem(nil), items...)
+	c.list.SetReverse(true)
 	c.list.SetItems(c.filtered...)
 	c.list.SetFilter("")
 	c.list.Focus()
@@ -293,6 +308,13 @@ func (c *Completions) Filter(query string) {
 		return
 	}
 
+	if c.view == viewTree {
+		selected := c.selectedPath()
+		c.query = query
+		c.showTree(selected)
+		return
+	}
+
 	c.query = query
 	c.applyNamePriorityFilter(query)
 
@@ -303,6 +325,7 @@ func (c *Completions) applyNamePriorityFilter(query string) {
 	if query == "" {
 		c.filtered = append([]list.FilterableItem(nil), c.allItems...)
 		c.list.SetItems(c.filtered...)
+		c.list.SetFilter("")
 		return
 	}
 
@@ -466,7 +489,19 @@ func (c *Completions) SelectAt(x, y int) bool {
 }
 
 func (c *Completions) updateSize() {
+	c.resize(true)
+}
+
+// resize fits the popup to the active rows. When reset is true it selects the
+// first row, matching query-entry behavior; view swaps pass false so the
+// caller can restore the selected entry afterwards.
+func (c *Completions) resize(reset bool) {
 	items := c.filtered
+	height := ordered.Clamp(len(items), int(minHeight), int(maxHeight))
+	// Fit the height first so the visible range used for the width covers
+	// all rows the popup will actually paint (e.g. after a view swap that
+	// changed the row count).
+	c.list.SetSize(c.list.Width(), height)
 	start, end := c.list.VisibleItemIndices()
 	width := 0
 	for i := start; i <= end; i++ {
@@ -478,10 +513,12 @@ func (c *Completions) updateSize() {
 		width = max(width, ansi.StringWidth(s))
 	}
 	c.width = ordered.Clamp(width+2, int(minWidth), int(maxWidth))
-	c.height = ordered.Clamp(len(items), int(minHeight), int(maxHeight))
+	c.height = height
 	c.list.SetSize(c.width, c.height)
-	c.list.SelectFirst()
-	c.list.ScrollToSelected()
+	if reset {
+		c.list.SelectFirst()
+		c.list.ScrollToSelected()
+	}
 	if !c.scrollbarGeometry().Visible() {
 		c.scrollbarHovered = false
 		c.scrollbarDragging = false
@@ -507,6 +544,10 @@ func (c *Completions) Update(msg tea.KeyPressMsg) (tea.Msg, bool) {
 
 	case key.Matches(msg, c.keyMap.Down):
 		c.selectNext()
+		return nil, true
+
+	case key.Matches(msg, c.keyMap.ToggleView):
+		c.toggleView()
 		return nil, true
 
 	case key.Matches(msg, c.keyMap.Select):
@@ -601,7 +642,9 @@ func (c *Completions) Render() string {
 func loadFiles(depth, limit int, open []string) []FileCompletionValue {
 	files, _, _ := fsext.ListDirectory(".", nil, depth, limit)
 	slices.Sort(files)
+	isDirs := make([]bool, len(files))
 	for i, file := range files {
+		isDirs[i] = strings.HasSuffix(file, "/") || strings.HasSuffix(file, string(filepath.Separator))
 		files[i] = filepath.ToSlash(filepath.Clean(file))
 	}
 	listed := make(map[string]bool, len(files))
@@ -617,9 +660,9 @@ func loadFiles(depth, limit int, open []string) []FileCompletionValue {
 			result = append(result, FileCompletionValue{Path: rel})
 		}
 	}
-	for _, file := range files {
+	for i, file := range files {
 		if !added[file] {
-			result = append(result, FileCompletionValue{Path: file})
+			result = append(result, FileCompletionValue{Path: file, IsDir: isDirs[i]})
 		}
 	}
 	return result

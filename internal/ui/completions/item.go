@@ -12,7 +12,8 @@ import (
 
 // FileCompletionValue represents a file path completion value.
 type FileCompletionValue struct {
-	Path string
+	Path  string
+	IsDir bool
 }
 
 // CompletionItem represents an item in the completions list.

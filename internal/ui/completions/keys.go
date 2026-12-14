@@ -9,6 +9,7 @@ type KeyMap struct {
 	Down,
 	Up,
 	Select,
+	ToggleView,
 	Cancel key.Binding
 }
 
@@ -24,8 +25,12 @@ func DefaultKeyMap() KeyMap {
 			key.WithHelp("↑/ctrl+p", "move up"),
 		),
 		Select: key.NewBinding(
-			key.WithKeys("enter", "tab", "ctrl+y"),
+			key.WithKeys("enter", "ctrl+y"),
 			key.WithHelp("enter", "select"),
+		),
+		ToggleView: key.NewBinding(
+			key.WithKeys("tab"),
+			key.WithHelp("tab", "tree/list"),
 		),
 		Cancel: key.NewBinding(
 			key.WithKeys("esc", "alt+esc"),
@@ -40,6 +45,7 @@ func (k KeyMap) KeyBindings() []key.Binding {
 		k.Down,
 		k.Up,
 		k.Select,
+		k.ToggleView,
 		k.Cancel,
 	}
 }
