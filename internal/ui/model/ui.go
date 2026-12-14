@@ -5236,7 +5236,9 @@ func (m *UI) openQuitDialog() tea.Cmd {
 
 // openModelsDialog opens the picker for the model option the agent
 // advertised. A model is a session property: the options arrive in
-// session/new, so before the first conversation there is nothing to list.
+// session/new, so before the first conversation there is no session to read
+// them from. Rather than sending the user away with a warning, the picker
+// starts the session the conversation would have started anyway.
 func (m *UI) openModelsDialog() tea.Cmd {
 	if m.dialog.ContainsDialog(dialog.ModelsID) {
 		// Bring to front
@@ -5250,7 +5252,22 @@ func (m *UI) openModelsDialog() tea.Cmd {
 	}
 	option, ok := modelConfigOption(host.ConfigOptions())
 	if !ok {
-		return util.ReportWarn("Start a conversation to choose a model.")
+		if m.hasSession() {
+			return util.ReportWarn("The connected agent does not advertise a model.")
+		}
+		// The options only exist after session/new. Create the session now
+		// so the picker has something to list; the same creation happens on
+		// the first prompt, just earlier.
+		loadCmd, err := m.ensureSession()
+		if err != nil {
+			return util.ReportError(err)
+		}
+		option, ok = modelConfigOption(host.ConfigOptions())
+		if !ok {
+			return util.ReportWarn("The connected agent does not advertise a model.")
+		}
+		m.dialog.OpenDialog(dialog.NewModels(m.com, option))
+		return loadCmd
 	}
 
 	m.dialog.OpenDialog(dialog.NewModels(m.com, option))

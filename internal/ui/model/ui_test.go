@@ -927,6 +927,16 @@ type configHostWorkspace struct {
 	options  []workspace.ConfigOption
 	methods  []workspace.AuthMethod
 	setCalls []string
+	sessions int
+	onCreate func()
+}
+
+func (w *configHostWorkspace) CreateSession(context.Context, string) (session.Session, error) {
+	w.sessions++
+	if w.onCreate != nil {
+		w.onCreate()
+	}
+	return session.Session{ID: "sess-created"}, nil
 }
 
 func (w *configHostWorkspace) ConfigOptions() []workspace.ConfigOption { return w.options }
@@ -983,19 +993,49 @@ func TestOpenModelsDialogBuildsFromConfigHost(t *testing.T) {
 	require.Contains(t, rendered, "Switch Model")
 }
 
-func TestOpenModelsDialogBeforeSessionExplains(t *testing.T) {
+func TestOpenModelsDialogBeforeSessionStartsSession(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.dialog = dialog.NewOverlay()
+	ws := &configHostWorkspace{
+		testWorkspace: testWorkspace{cfg: &config.Config{}},
+	}
+	ws.onCreate = func() {
+		// session/new is what advertises the model option.
+		ws.options = []workspace.ConfigOption{{
+			ID:       "model",
+			Name:     "Model",
+			Category: "model",
+			Current:  "agent/model-b",
+			Values: []workspace.ConfigOptionValue{
+				{Value: "agent/model-a", Label: "Agent Model A"},
+			},
+		}}
+	}
+	u.com.Workspace = ws
+
+	u.openModelsDialog()
+	require.Equal(t, 1, ws.sessions, "opening the picker before a session must create one")
+	require.True(t, u.hasSession(), "the created session becomes the conversation")
+	require.NotNil(t, u.dialog.Dialog(dialog.ModelsID),
+		"the picker opens from the options session/new advertised")
+}
+
+func TestOpenModelsDialogWithSessionButNoOptionExplains(t *testing.T) {
 	t.Parallel()
 
 	u, ws := newConfigHostUI(t)
 	ws.options = nil
+	u.session = &session.Session{ID: "sess-1"}
 
 	cmd := u.openModelsDialog()
-	require.NotNil(t, cmd, "with no advertised option the UI reports instead of opening")
+	require.NotNil(t, cmd, "a session without options reports instead of opening")
 	require.Nil(t, u.dialog.Dialog(dialog.ModelsID))
 
 	msg, ok := cmd().(util.InfoMsg)
 	require.True(t, ok)
-	require.Contains(t, msg.Msg, "Start a conversation")
+	require.Contains(t, msg.Msg, "does not advertise a model")
 }
 
 func TestHandleSelectConfigOptionUsesConfigHost(t *testing.T) {
