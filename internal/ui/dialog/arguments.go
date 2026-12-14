@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"cmp"
+	"image"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -55,6 +56,13 @@ type Arguments struct {
 	}
 
 	viewport viewport.Model
+
+	// fieldsArea is the visible viewport rectangle from the last Draw, and
+	// fieldRects/inputRects publish each field's screen rows so clicks focus
+	// the field and place the caret under the pointer.
+	fieldsArea image.Rectangle
+	fieldRects []image.Rectangle
+	inputRects []image.Rectangle
 }
 
 var _ Dialog = (*Arguments)(nil)
@@ -67,6 +75,8 @@ func NewArguments(com *common.Common, title, description string, arguments []com
 		description:  description,
 		arguments:    arguments,
 		resultAction: resultAction,
+		fieldRects:   make([]image.Rectangle, len(arguments)),
+		inputRects:   make([]image.Rectangle, len(arguments)),
 	}
 
 	a.help = help.New()
@@ -168,20 +178,6 @@ func (a *Arguments) ensureFieldVisible(fieldIndex int) {
 	}
 }
 
-// findVisibleFieldByOffset returns the field index closest to the given viewport offset.
-func (a *Arguments) findVisibleFieldByOffset(fromTop bool) int {
-	offset := a.viewport.YOffset()
-	if !fromTop {
-		offset += a.viewport.Height() - 1
-	}
-
-	fieldIndex := offset / argumentsFieldHeight
-	if fieldIndex >= len(a.inputs) {
-		return len(a.inputs) - 1
-	}
-	return fieldIndex
-}
-
 // HandleMsg implements Dialog.
 func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -226,11 +222,13 @@ func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 			a.inputs[a.focused], cmd = a.inputs[a.focused].Update(msg)
 			return ActionCmd{Cmd: cmd}
 		}
+	case tea.MouseClickMsg:
+		a.handleClick(msg)
 	case common.CoalescedWheelMsg:
-		a.viewport, _ = a.viewport.Update(tea.MouseWheelMsg(msg.Mouse))
-		// If focused field scrolled out of view, focus the visible field
-		if !a.isFieldVisible(a.focused) {
-			a.focusInput(a.findVisibleFieldByOffset(msg.DeltaY > 0))
+		// The wheel scrolls the viewport without moving focus: a wheel
+		// tick must not change which field Enter submits or advances.
+		if msg.DeltaY != 0 {
+			a.viewport.SetYOffset(a.viewport.YOffset() + int(msg.DeltaY))
 		}
 	case tea.PasteMsg:
 		var cmd tea.Cmd
@@ -238,6 +236,50 @@ func (a *Arguments) HandleMsg(msg tea.Msg) Action {
 		return ActionCmd{Cmd: cmd}
 	}
 	return nil
+}
+
+// handleClick focuses the field under a left click and places the caret
+// under the pointer when the click lands on the input line.
+func (a *Arguments) handleClick(msg tea.MouseClickMsg) {
+	if msg.Button != tea.MouseLeft {
+		return
+	}
+	p := image.Pt(msg.X, msg.Y)
+	index := -1
+	for i, rect := range a.fieldRects {
+		if !rect.Empty() && p.In(rect) {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return
+	}
+	if index != a.focused {
+		a.focusInput(index)
+	}
+	if index < len(a.inputRects) && p.In(a.inputRects[index]) {
+		a.inputs[index].SetCursor(textInputIndexAt(&a.inputs[index], msg.X-a.fieldsArea.Min.X))
+	}
+}
+
+// publishFieldRects records each field's visible rows for click hit testing.
+func (a *Arguments) publishFieldRects(bodyRect image.Rectangle, descriptionHeight, width, viewportHeight int) {
+	viewportRect := image.Rect(
+		bodyRect.Min.X,
+		bodyRect.Min.Y+descriptionHeight,
+		bodyRect.Min.X+width,
+		bodyRect.Min.Y+descriptionHeight+viewportHeight,
+	).Intersect(bodyRect)
+	a.fieldsArea = viewportRect
+	offset := a.viewport.YOffset()
+	for i := range a.fieldRects {
+		top := viewportRect.Min.Y + i*argumentsFieldHeight - offset
+		field := image.Rect(viewportRect.Min.X, top, viewportRect.Min.X+width, top+argumentsFieldHeight)
+		input := image.Rect(viewportRect.Min.X, top+1, viewportRect.Min.X+width, top+2)
+		a.fieldRects[i] = field.Intersect(viewportRect)
+		a.inputRects[i] = input.Intersect(viewportRect)
+	}
 }
 
 // Cursor returns the cursor position relative to the dialog.
@@ -338,10 +380,13 @@ func (a *Arguments) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 	contentParts = append(contentParts, content)
 
+	innerBody := lipgloss.JoinVertical(lipgloss.Left, contentParts...)
+	contentBlock := dialogContentStyle.Render(innerBody)
+
 	view := lipgloss.JoinVertical(
 		lipgloss.Left,
 		titleStyle.Render(header),
-		dialogContentStyle.Render(lipgloss.JoinVertical(lipgloss.Left, contentParts...)),
+		contentBlock,
 		helpView,
 	)
 
@@ -351,8 +396,13 @@ func (a *Arguments) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	if a.description != "" {
 		descriptionHeight = lipgloss.Height(description)
 	}
-	cur := a.Cursor(descriptionHeight)
+	bodyRect := dialogListArea(area, dialog, contentBlock, helpView, s.Dialog.View, dialogContentStyle, width, lipgloss.Height(innerBody))
+	a.publishFieldRects(bodyRect, descriptionHeight, width, viewportHeight)
 
+	var cur *tea.Cursor
+	if len(a.inputs) > 0 && a.isFieldVisible(a.focused) {
+		cur = a.Cursor(descriptionHeight)
+	}
 	DrawCenterCursor(scr, area, dialog, cur)
 	return cur
 }

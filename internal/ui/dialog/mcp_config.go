@@ -709,40 +709,7 @@ func (m *MCPConfig) setInputCursorAt(x int) {
 		return
 	}
 	valueX := m.fieldRects[index].Min.X + mcpFormValueOffset
-	m.input.SetCursor(m.inputIndexAt(max(0, x-valueX)))
-}
-
-// inputIndexAt maps a display column inside the visible input value to a
-// byte index usable by textinput.SetCursor. A horizontally shifted input
-// only paints a window of the value, so the window's start is recovered from
-// the rendered view before mapping the column.
-func (m *MCPConfig) inputIndexAt(column int) int {
-	if column <= 0 {
-		return 0
-	}
-	value := m.input.Value()
-	view := strings.TrimRight(ansi.Strip(m.input.View()), " ")
-	start := 0
-	if view != "" {
-		if index := strings.Index(value, view); index >= 0 {
-			start = index
-		}
-	}
-	return start + textIndexAtColumn(view, column)
-}
-
-// textIndexAtColumn returns the byte offset of the character covering the
-// display column, clamped to the end of s.
-func textIndexAtColumn(s string, column int) int {
-	width := 0
-	for index, r := range s {
-		w := ansi.StringWidth(string(r))
-		if column < width+w {
-			return index
-		}
-		width += w
-	}
-	return len(s)
+	m.input.SetCursor(textInputIndexAt(&m.input, max(0, x-valueX)))
 }
 
 func (m *MCPConfig) handleForm(msg tea.KeyPressMsg) Action {

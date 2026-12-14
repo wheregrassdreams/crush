@@ -49,6 +49,14 @@ type LoadingDialog interface {
 	StopLoading()
 }
 
+// BackdropCloser is implemented by lightweight dialogs that dismiss when the
+// user clicks outside their painted frame. Modal dialogs that require an
+// explicit choice (permissions, quit, questions) deliberately do not
+// implement it, so a stray click can never answer a prompt.
+type BackdropCloser interface {
+	ClosesOnBackdrop() bool
+}
+
 // HoverDialog is a dialog that reacts to mouse hover. While one is open,
 // the terminal must report all mouse motion events, not just clicks.
 type HoverDialog interface {
@@ -273,11 +281,7 @@ func (d *Overlay) StopLoading() {
 // adjusts the cursor position accordingly. Content larger than the area is
 // clamped to fit.
 func DrawCenterCursor(scr uv.Screen, area uv.Rectangle, view string, cur *tea.Cursor) {
-	width, height := lipgloss.Size(view)
-	// Clamp to available area so oversized dialogs don't draw outside bounds.
-	width = min(width, area.Dx())
-	height = min(height, area.Dy())
-	center := common.CenterRect(area, width, height)
+	center := dialogCenterRect(area, view)
 	if cur != nil {
 		cur.X += center.Min.X
 		cur.Y += center.Min.Y

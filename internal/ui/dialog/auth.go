@@ -129,6 +129,12 @@ func (a *Auth) HandleMsg(msg tea.Msg) Action {
 		return clickListItem(a.list.List, a.listArea, msg, func(int) Action {
 			return a.activateSelected()
 		})
+	case common.CoalescedWheelMsg:
+		// The wheel scrolls rows without moving the selection: a wheel
+		// tick must not change what Enter authenticates.
+		if msg.DeltaY != 0 && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(a.listArea) {
+			a.list.ScrollBy(int(msg.DeltaY))
+		}
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, a.keyMap.Close):
@@ -218,8 +224,6 @@ func (a *Auth) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		visibleCount := len(a.list.FilteredItems())
 		if a.list.Height() >= visibleCount {
 			a.list.ScrollToTop()
-		} else {
-			a.list.ScrollToSelected()
 		}
 
 		listView = t.Dialog.List.Height(a.list.Height()).Render(a.list.Render())

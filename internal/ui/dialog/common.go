@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // dialogInputTextWidth returns the text-area width for a dialog input so
@@ -76,6 +77,75 @@ func hoverListItem(l *list.List, area image.Rectangle, msg tea.MouseMotionMsg) b
 		return l.ClearHover()
 	}
 	return l.HoverAt(msg.X-area.Min.X, msg.Y-area.Min.Y)
+}
+
+// textInputIndexAt maps a display column inside a text input's rendered row
+// to the byte index textinput.SetCursor expects. The prompt is rendered
+// before the value and a long value may be horizontally scrolled, so both
+// are accounted for.
+func textInputIndexAt(input *textinput.Model, column int) int {
+	column -= lipgloss.Width(input.Prompt)
+	if column <= 0 {
+		return 0
+	}
+	value := input.Value()
+	view := strings.TrimRight(ansi.Strip(input.View()), " ")
+	if prompt := ansi.Strip(input.Prompt); prompt != "" {
+		view = strings.TrimPrefix(view, prompt)
+	}
+	start := 0
+	if view != "" {
+		if index := strings.Index(value, view); index >= 0 {
+			start = index
+		}
+	}
+	return start + textIndexAtColumn(view, column)
+}
+
+// textIndexAtColumn returns the byte offset of the character covering the
+// display column, clamped to the end of s.
+func textIndexAtColumn(s string, column int) int {
+	width := 0
+	for index, r := range s {
+		w := ansi.StringWidth(string(r))
+		if column < width+w {
+			return index
+		}
+		width += w
+	}
+	return len(s)
+}
+
+// dialogCenterRect returns the screen rectangle a centered dialog view
+// occupies, matching [DrawCenterCursor].
+func dialogCenterRect(area image.Rectangle, view string) image.Rectangle {
+	width, height := lipgloss.Size(view)
+	return common.CenterRect(area, min(width, area.Dx()), min(height, area.Dy()))
+}
+
+// backdrop records the frame a lightweight dialog painted so a click on the
+// backdrop can dismiss it. Dialogs opt in by embedding it and checking
+// [backdrop.clickedOutside] before handling other clicks; modal dialogs that
+// require an explicit choice never embed it.
+type backdrop struct {
+	frame image.Rectangle
+}
+
+// setFrame records the painted frame for backdrop hit testing.
+func (b *backdrop) setFrame(area image.Rectangle, view string) {
+	b.frame = dialogCenterRect(area, view)
+}
+
+// ClosesOnBackdrop implements [BackdropCloser].
+func (*backdrop) ClosesOnBackdrop() bool { return true }
+
+// clickedOutside reports whether msg is a left click outside the last
+// painted frame.
+func (b *backdrop) clickedOutside(msg tea.MouseClickMsg) bool {
+	if msg.Button != tea.MouseLeft || b.frame.Empty() {
+		return false
+	}
+	return !image.Pt(msg.X, msg.Y).In(b.frame)
 }
 
 // dialogListArea computes the screen rectangle of a dialog's list body from

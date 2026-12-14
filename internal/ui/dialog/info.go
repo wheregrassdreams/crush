@@ -14,19 +14,24 @@ const InfoID = "info"
 const infoDialogMaxWidth = 84
 
 // Info is a small read-only dialog for client-side facts such as session
-// status or reported usage. It closes on enter, escape, or q.
+// status or reported usage. It closes on enter, escape, q, or a click on
+// the backdrop.
 type Info struct {
 	com   *common.Common
 	title string
 	body  string
 	help  help.Model
+	backdrop
 
 	keyMap struct {
 		Close key.Binding
 	}
 }
 
-var _ Dialog = (*Info)(nil)
+var (
+	_ Dialog         = (*Info)(nil)
+	_ BackdropCloser = (*Info)(nil)
+)
 
 // NewInfo creates a read-only dialog. body may contain newlines; it is
 // wrapped to the dialog's content width.
@@ -54,7 +59,12 @@ func (d *Info) Body() string { return d.body }
 
 // HandleMsg implements [Dialog].
 func (d *Info) HandleMsg(msg tea.Msg) Action {
-	if msg, ok := msg.(tea.KeyPressMsg); ok {
+	switch msg := msg.(type) {
+	case tea.MouseClickMsg:
+		if d.backdrop.clickedOutside(msg) {
+			return ActionClose{}
+		}
+	case tea.KeyPressMsg:
 		if key.Matches(msg, d.keyMap.Close) || msg.String() == "q" || msg.String() == "enter" {
 			return ActionClose{}
 		}
@@ -76,6 +86,7 @@ func (d *Info) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &d.help, d, innerWidth)
 
 	view := rc.Render()
+	d.backdrop.setFrame(area, view)
 	DrawCenterCursor(scr, area, view, nil)
 	return nil
 }

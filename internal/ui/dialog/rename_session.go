@@ -24,6 +24,7 @@ type RenameSession struct {
 	help  help.Model
 	input textinput.Model
 	err   string
+	backdrop
 
 	keyMap struct {
 		Confirm key.Binding
@@ -31,7 +32,10 @@ type RenameSession struct {
 	}
 }
 
-var _ Dialog = (*RenameSession)(nil)
+var (
+	_ Dialog         = (*RenameSession)(nil)
+	_ BackdropCloser = (*RenameSession)(nil)
+)
 
 // NewRenameSession creates the rename dialog, prefilled with the current
 // title.
@@ -65,6 +69,10 @@ func (d *RenameSession) ID() string { return RenameSessionID }
 // HandleMsg implements [Dialog].
 func (d *RenameSession) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseClickMsg:
+		if d.backdrop.clickedOutside(msg) {
+			return ActionClose{}
+		}
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, d.keyMap.Close):
@@ -114,6 +122,7 @@ func (d *RenameSession) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &d.help, d, innerWidth)
 
 	view := rc.Render()
+	d.backdrop.setFrame(area, view)
 	cur := d.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
 	return cur

@@ -133,6 +133,12 @@ func (n *Notifications) HandleMsg(msg tea.Msg) Action {
 		return clickListItem(n.list.List, n.listArea, msg, func(int) Action {
 			return n.activateSelected()
 		})
+	case common.CoalescedWheelMsg:
+		// The wheel scrolls rows without moving the selection: a wheel
+		// tick must not change what Enter applies.
+		if msg.DeltaY != 0 && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(n.listArea) {
+			n.list.ScrollBy(int(msg.DeltaY))
+		}
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, n.keyMap.Close):
@@ -219,8 +225,6 @@ func (n *Notifications) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	visibleCount := len(n.list.FilteredItems())
 	if n.list.Height() >= visibleCount {
 		n.list.ScrollToTop()
-	} else {
-		n.list.ScrollToSelected()
 	}
 
 	listView := t.Dialog.List.Height(n.list.Height()).Render(n.list.Render())

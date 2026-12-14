@@ -41,6 +41,11 @@ type ThemeEditor struct {
 	index   int
 	scroll  int
 	invalid bool
+	// wheelActive suppresses following the selection so a wheel scroll can
+	// leave the selected slot off screen until the next key or click.
+	wheelActive bool
+	// backdrop publishes the painted frame for outside-click dismissal.
+	backdrop
 	// hoverSlot is the palette row under the pointer, -1 when none, and
 	// listArea is the row area from the last Draw.
 	hoverSlot int
@@ -54,7 +59,10 @@ type ThemeEditor struct {
 	}
 }
 
-var _ Dialog = (*ThemeEditor)(nil)
+var (
+	_ Dialog         = (*ThemeEditor)(nil)
+	_ BackdropCloser = (*ThemeEditor)(nil)
+)
 
 // NewThemeEditor creates an editor for the given theme. When themeName is
 // empty the currently active theme is edited.
@@ -93,6 +101,10 @@ func (ed *ThemeEditor) HandleMsg(msg tea.Msg) Action {
 		if msg.Button != tea.MouseLeft {
 			return nil
 		}
+		if ed.backdrop.clickedOutside(msg) {
+			return ActionRevertThemePalette{}
+		}
+		ed.wheelActive = false
 		index := ed.slotAt(msg.X, msg.Y)
 		if index < 0 {
 			return nil
@@ -102,7 +114,10 @@ func (ed *ThemeEditor) HandleMsg(msg tea.Msg) Action {
 		ed.syncInput()
 		ed.keepSelectedVisible(0)
 		return ActionPreviewThemePalette{Base: ed.base, Palette: ed.palette}
+	case common.CoalescedWheelMsg:
+		return ed.handleWheel(msg)
 	case tea.KeyPressMsg:
+		ed.wheelActive = false
 		switch {
 		case key.Matches(msg, ed.keyMap.Close):
 			return ActionRevertThemePalette{}
@@ -149,6 +164,19 @@ func (ed *ThemeEditor) slotAt(x, y int) int {
 	return index
 }
 
+// handleWheel scrolls the slot window without moving the selected slot: a
+// wheel tick must not change which slot the input edits.
+func (ed *ThemeEditor) handleWheel(msg common.CoalescedWheelMsg) Action {
+	if msg.DeltaY == 0 || len(ed.slots) == 0 || ed.listArea.Empty() {
+		return nil
+	}
+	height := ed.listArea.Dy()
+	ed.wheelActive = true
+	ed.scroll = max(0, min(ed.scroll+int(msg.DeltaY), len(ed.slots)-height))
+	ed.hoverSlot = ed.slotAt(msg.Mouse.X, msg.Mouse.Y)
+	return nil
+}
+
 // HandlesHover implements [HoverDialog].
 func (ed *ThemeEditor) HandlesHover() bool {
 	return len(ed.slots) > 0
@@ -167,7 +195,11 @@ func (ed *ThemeEditor) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		t.Dialog.HelpView.GetVerticalFrameSize() +
 		t.Dialog.View.GetVerticalFrameSize()
 	listHeight := max(1, height-heightOffset)
-	ed.keepSelectedVisible(listHeight)
+	if ed.wheelActive {
+		ed.clampScroll(listHeight)
+	} else {
+		ed.keepSelectedVisible(listHeight)
+	}
 
 	listWidth := max(0, innerWidth-3) // Reserve space for scrollbar.
 	// Compute label prefix width: 22-char name + space + swatch + space
@@ -189,12 +221,14 @@ func (ed *ThemeEditor) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = ed.help.View(ed)
 
 	view := rc.Render()
+	ed.backdrop.setFrame(area, view)
 
 	ed.listArea = dialogListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, listWidth, listHeight)
 
-	// Position cursor at the inline input within the selected slot.
+	// Position cursor at the inline input within the selected slot, unless
+	// the wheel has scrolled that slot out of view.
 	cur := ed.Cursor()
-	if cur != nil {
+	if cur != nil && ed.index >= ed.scroll && ed.index < ed.scroll+listHeight {
 		selectedRow := ed.index - ed.scroll
 		cur.Y += t.Dialog.View.GetBorderTopSize() +
 			t.Dialog.View.GetPaddingTop() +
@@ -215,6 +249,8 @@ func (ed *ThemeEditor) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			t.Dialog.NormalItem.GetPaddingLeft() +
 			t.Dialog.NormalItem.GetMarginLeft() +
 			inputPrefixWidth
+	} else if cur != nil {
+		cur = nil
 	}
 
 	DrawCenterCursor(scr, area, view, cur)
@@ -300,6 +336,16 @@ func (ed *ThemeEditor) syncInput() {
 	ed.invalid = false
 	ed.input.SetValue(ed.selectedSlot().get(ed.palette))
 	ed.input.CursorEnd()
+}
+
+// clampScroll keeps the viewport within the slot list without following the
+// selection, so a wheel scroll can leave the selected slot off screen until
+// the next key or click.
+func (ed *ThemeEditor) clampScroll(height int) {
+	if height <= 0 {
+		height = themeEditorDialogMaxHeight
+	}
+	ed.scroll = max(0, min(ed.scroll, len(ed.slots)-height))
 }
 
 func (ed *ThemeEditor) keepSelectedVisible(height int) {

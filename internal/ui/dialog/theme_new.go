@@ -27,6 +27,7 @@ type ThemeNew struct {
 	input textinput.Model
 	base  string
 	err   string
+	backdrop
 
 	keyMap struct {
 		Confirm key.Binding
@@ -34,7 +35,10 @@ type ThemeNew struct {
 	}
 }
 
-var _ Dialog = (*ThemeNew)(nil)
+var (
+	_ Dialog         = (*ThemeNew)(nil)
+	_ BackdropCloser = (*ThemeNew)(nil)
+)
 
 // NewThemeNew creates a dialog that asks for the name of a new theme. The
 // new theme inherits its palette from base.
@@ -69,6 +73,10 @@ func (d *ThemeNew) ID() string {
 
 func (d *ThemeNew) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
+	case tea.MouseClickMsg:
+		if d.backdrop.clickedOutside(msg) {
+			return ActionClose{}
+		}
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, d.keyMap.Close):
@@ -119,6 +127,7 @@ func (d *ThemeNew) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	rc.Help = renderDialogHelp(t, &d.help, d, innerWidth)
 
 	view := rc.Render()
+	d.backdrop.setFrame(area, view)
 	cur := d.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
 	return cur

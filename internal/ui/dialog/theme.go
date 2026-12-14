@@ -303,6 +303,13 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 		return clickListItem(th.list.List, th.listArea, msg, func(int) Action {
 			return th.activateSelected()
 		})
+	case common.CoalescedWheelMsg:
+		// The wheel scrolls rows without moving the selection: a wheel
+		// tick must not change what Enter switches to.
+		if th.mode == themesModeNormal && msg.DeltaY != 0 &&
+			image.Pt(msg.Mouse.X, msg.Mouse.Y).In(th.listArea) {
+			th.list.ScrollBy(int(msg.DeltaY))
+		}
 	case tea.KeyPressMsg:
 		switch th.mode {
 		case themesModeDeleting:
@@ -403,6 +410,7 @@ func (th *Theme) HandleMsg(msg tea.Msg) Action {
 				if !th.isSelectableThemeItem(0) {
 					th.selectNextTheme()
 				}
+				th.list.ScrollToSelected()
 				return ActionCmd{cmd}
 			}
 		}
@@ -519,8 +527,6 @@ func (th *Theme) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	visibleCount := len(th.list.FilteredItems())
 	if th.list.Height() >= visibleCount {
 		th.list.ScrollToTop()
-	} else {
-		th.list.ScrollToSelected()
 	}
 
 	listView := t.Dialog.List.Height(th.list.Height()).Render(th.list.Render())

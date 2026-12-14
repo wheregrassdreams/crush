@@ -139,7 +139,9 @@ func TestThemeEditorClickSelectsSlot(t *testing.T) {
 	require.Equal(t, 1, editor.index)
 	require.Equal(t, editor.base, preview.Base)
 
-	require.Nil(t, clickAt(editor, 0, 0))
+	// A click inside the dialog but outside the row list selects nothing.
+	titlePoint := image.Pt(editor.backdrop.frame.Min.X+1, editor.backdrop.frame.Min.Y)
+	require.Nil(t, clickAt(editor, titlePoint.X, titlePoint.Y))
 	require.Equal(t, 1, editor.index)
 }
 
