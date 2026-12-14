@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 )
 
@@ -35,6 +36,13 @@ type UserMessageItem struct {
 	imageSupport *fimage.ImageSupport
 	imageRegions []ImageRegion
 	imageHover   int
+	// bodyRender records the body render the source map is built from.
+	// sourceMap caches the mapping; it is built lazily on copy so streaming
+	// never pays for it.
+	bodyRender   sourceMapKey
+	sourceMap    *sourcemap.Map
+	sourceMapFor sourceMapKey
+	sourceMapOK  bool
 	// hovered is the pointer-hover state. It shares the focused prefix
 	// geometry, so highlighting a card does not change its size.
 	hovered bool
@@ -89,13 +97,37 @@ func (m *UserMessageItem) Message() *message.Message {
 	return m.message
 }
 
-// SourceText implements [SelectionSource] with the prompt text, which the
-// rendered rows wrap.
-func (m *UserMessageItem) SourceText() string {
-	if m.message == nil {
-		return ""
+// SelectionSourceMap implements [SelectionSourceMapper]. The prompt body is
+// rendered as markdown with newlines preserved, so every source line is a flow
+// and copied prose keeps the user's line breaks.
+func (m *UserMessageItem) SelectionSourceMap() *sourcemap.Map {
+	key := m.bodyRender
+	if m.message == nil || !m.sourceMapOK || key.out == "" || key.src == "" || key.width <= 0 {
+		return nil
 	}
-	return strings.TrimSpace(m.message.Content().Text)
+	if m.sourceMap != nil && m.sourceMapFor == key {
+		return m.sourceMap
+	}
+	renderer := common.UserMarkdownRenderer(m.sty, key.width)
+	mu := common.LockMarkdownRenderer(renderer)
+	mu.Lock()
+	mapped := common.BuildMarkdownSourceMap(renderer, key.src, key.out, true)
+	mu.Unlock()
+	if mapped == nil {
+		return nil
+	}
+	m.sourceMap = mapped
+	m.sourceMapFor = key
+	return mapped
+}
+
+// clearCache drops the render cache and the source map built from it.
+func (m *UserMessageItem) clearCache() {
+	m.cachedMessageItem.clearCache()
+	m.bodyRender = sourceMapKey{}
+	m.sourceMap = nil
+	m.sourceMapFor = sourceMapKey{}
+	m.sourceMapOK = false
 }
 
 // BlockText implements [BlockCopyable]. Attachments are not copied: their
@@ -124,6 +156,8 @@ func (m *UserMessageItem) RawRender(width int) string {
 	if strings.HasPrefix(msgContent, "<loaded_skill>") {
 		content = m.renderSkillInvocation(msgContent, cappedWidth)
 		height = lipgloss.Height(content)
+		m.bodyRender = sourceMapKey{}
+		m.sourceMap, m.sourceMapFor, m.sourceMapOK = nil, sourceMapKey{}, false
 		m.setCachedRender(content, cappedWidth, height)
 		return m.renderHighlighted(content, cappedWidth, height)
 	}
@@ -140,6 +174,13 @@ func (m *UserMessageItem) RawRender(width int) string {
 	} else {
 		content = strings.TrimSuffix(result, "\n")
 	}
+
+	// Record what the source map must be built from. Attachments are
+	// appended below and intentionally left unmapped.
+	m.sourceMap = nil
+	m.sourceMapFor = sourceMapKey{}
+	m.sourceMapOK = err == nil
+	m.bodyRender = sourceMapKey{out: content, src: msgContent, width: cappedWidth}
 
 	m.imageRegions = m.imageRegions[:0]
 	if len(m.message.BinaryContent()) > 0 {

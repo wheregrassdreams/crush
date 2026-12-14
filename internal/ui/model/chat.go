@@ -1774,15 +1774,30 @@ func (m *Chat) HighlightContent() string {
 				}
 			}
 
-			sb.WriteString(list.HighlightContentWithSource(
+			area := uv.Rect(0, 0, listWidth, lipgloss.Height(rendered))
+			if text, ok := list.HighlightContentWithMap(
 				rendered,
-				uv.Rect(0, 0, listWidth, lipgloss.Height(rendered)),
+				area,
 				startLine,
 				startCol,
 				endLine,
 				endCol,
-				chat.SelectionSourceText(item),
-			))
+				chat.SelectionSourceMapFor(item),
+			); ok {
+				sb.WriteString(text)
+			} else {
+				// No trustworthy mapping for the selected rows (a table,
+				// an image, a renderer-rewritten card): keep the rendered
+				// rows and their width heuristic.
+				sb.WriteString(list.HighlightContent(
+					rendered,
+					area,
+					startLine,
+					startCol,
+					endLine,
+					endCol,
+				))
+			}
 			sb.WriteString(strings.Repeat("\n", m.list.Gap()))
 		}
 	}

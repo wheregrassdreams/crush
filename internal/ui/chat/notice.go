@@ -7,7 +7,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 )
@@ -25,6 +27,13 @@ type NoticeItem struct {
 	id   string
 	text string
 	sty  *styles.Styles
+
+	// bodyRender records the wrapped render the cached source map was built
+	// from. Notices are plain text, so the map is line based.
+	bodyRender   sourceMapKey
+	sourceMap    *sourcemap.Map
+	sourceMapFor sourceMapKey
+	sourceMapOK  bool
 }
 
 var _ MessageItem = (*NoticeItem)(nil)
@@ -50,10 +59,33 @@ func (n *NoticeItem) BlockText() string {
 	return n.text
 }
 
-// SourceText implements [SelectionSource]. The notice is wrapped as plain
-// text, so the source is exactly what the rows were wrapped from.
-func (n *NoticeItem) SourceText() string {
-	return n.text
+// SelectionSourceMap implements [SelectionSourceMapper]. Notices are plain
+// text, so every source line is a flow and only renderer word wraps are
+// joined.
+func (n *NoticeItem) SelectionSourceMap() *sourcemap.Map {
+	key := n.bodyRender
+	if !n.sourceMapOK || key.out == "" || key.src == "" {
+		return nil
+	}
+	if n.sourceMap != nil && n.sourceMapFor == key {
+		return n.sourceMap
+	}
+	mapped := common.BuildPlainSourceMap(key.out, key.src)
+	if mapped == nil {
+		return nil
+	}
+	n.sourceMap = mapped
+	n.sourceMapFor = key
+	return mapped
+}
+
+// clearCache drops the render cache and the source map built from it.
+func (n *NoticeItem) clearCache() {
+	n.cachedMessageItem.clearCache()
+	n.bodyRender = sourceMapKey{}
+	n.sourceMap = nil
+	n.sourceMapFor = sourceMapKey{}
+	n.sourceMapOK = false
 }
 
 // RawRender implements [list.RawRenderable].
@@ -65,6 +97,10 @@ func (n *NoticeItem) RawRender(width int) string {
 	text := util.SanitizeText(n.text)
 	content := n.sty.Messages.NoContent.Width(max(0, innerWidth)).Render(text)
 	n.setCachedRender(content, innerWidth, lipgloss.Height(content))
+	n.bodyRender = sourceMapKey{out: content, src: n.text, width: innerWidth}
+	n.sourceMap = nil
+	n.sourceMapFor = sourceMapKey{}
+	n.sourceMapOK = true
 	return content
 }
 
