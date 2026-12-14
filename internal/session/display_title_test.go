@@ -16,5 +16,11 @@ func TestDisplayTitle(t *testing.T) {
 	require.True(t, len(untitled) > len("session "))
 	require.Equal(t, "session "+HashID("abc")[:7], untitled)
 
+	withCwd := DisplayTitle(Session{ID: "abc", Cwd: "/home/clover/projects/crush"})
+	require.Equal(t, "crush · "+HashID("abc")[:7], withCwd)
+
+	// A root cwd has no basename to stand in for the title.
+	require.Equal(t, "session "+HashID("abc")[:7], DisplayTitle(Session{ID: "abc", Cwd: "/"}))
+
 	require.Equal(t, "Untitled Session", DisplayTitle(Session{}))
 }

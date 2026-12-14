@@ -407,6 +407,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	sess := session.Session{
 		ID:        id,
 		Title:     title,
+		Cwd:       w.cwd,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -1995,7 +1996,6 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 		slog.Debug("ACP list sessions failed", "error", err)
 		return
 	}
-	now := time.Now().Unix()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, info := range resp.Sessions {
@@ -2005,20 +2005,33 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 		id := string(info.SessionId)
 		sess, known := w.sessions[id]
 		if !known {
-			sess = session.Session{ID: id, CreatedAt: now, UpdatedAt: now}
+			// The agent may report neither a title nor a timestamp. Leave
+			// both zero rather than stamping "now": the UI hides a missing
+			// time, while a fabricated one would claim the session was just
+			// used.
+			sess = session.Session{ID: id}
 			w.order = append(w.order, id)
 		}
-		if title := sessionTitle(info); title != "" && w.titleOverride[id] == "" {
-			sess.Title = title
-		}
-		if ts, ok := parseSessionTimestamp(info.UpdatedAt); ok {
-			sess.UpdatedAt = ts
-			if sess.CreatedAt == 0 {
-				sess.CreatedAt = ts
-			}
-		}
-		w.sessions[id] = sess
+		w.sessions[id] = w.mergeAgentSessionInfo(sess, info)
 	}
+}
+
+// mergeAgentSessionInfo folds the fields session/list actually reports into
+// a session. Timestamps stay zero when the agent omits them.
+func (w *ACPWorkspace) mergeAgentSessionInfo(sess session.Session, info acpsdk.SessionInfo) session.Session {
+	if title := sessionTitle(info); title != "" && w.titleOverride[string(info.SessionId)] == "" {
+		sess.Title = title
+	}
+	if info.Cwd != "" {
+		sess.Cwd = info.Cwd
+	}
+	if ts, ok := parseSessionTimestamp(info.UpdatedAt); ok {
+		sess.UpdatedAt = ts
+		if sess.CreatedAt == 0 {
+			sess.CreatedAt = ts
+		}
+	}
+	return sess
 }
 
 // sessionInWorkspace reports whether a listed session belongs to this

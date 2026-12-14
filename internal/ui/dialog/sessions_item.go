@@ -2,6 +2,8 @@ package dialog
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -53,6 +55,9 @@ type SessionItem struct {
 	focused          bool
 	hovered          bool
 	hideInfo         bool
+	// resumeReason is non-empty when the connected agent cannot reopen the
+	// session. The row is dimmed and cannot be activated.
+	resumeReason string
 }
 
 var _ ListItem = &SessionItem{}
@@ -99,14 +104,50 @@ func (s *SessionItem) Cursor() *tea.Cursor {
 	return s.updateTitleInput.Cursor()
 }
 
-// InfoText returns the secondary text shown on the right of the item. An
-// unknown timestamp is hidden instead of formatted: the zero Unix time would
-// otherwise render as "1970" or "56 years ago".
+// InfoText returns the secondary text shown on the right of the item: an
+// unknown timestamp is hidden instead of formatted (the zero Unix time would
+// otherwise render as "1970" or "56 years ago"), and the agent-reported cwd
+// is shortened for the compact column. A row the agent cannot reopen is
+// marked unavailable.
 func (s *SessionItem) InfoText() string {
-	if s.UpdatedAt <= 0 {
+	parts := make([]string, 0, 3)
+	if s.resumeReason != "" {
+		parts = append(parts, "unavailable")
+	}
+	if s.UpdatedAt > 0 {
+		parts = append(parts, humanize.Time(time.Unix(s.UpdatedAt, 0)))
+	}
+	if cwd := shortCwd(s.Cwd); cwd != "" {
+		parts = append(parts, cwd)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// shortCwd shortens an absolute working directory for the compact info
+// column: a home directory becomes "~", and a deeper path keeps only its
+// last two elements behind an ellipsis.
+func shortCwd(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
 		return ""
 	}
-	return humanize.Time(time.Unix(s.UpdatedAt, 0))
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		switch {
+		case cwd == home:
+			return "~"
+		case strings.HasPrefix(cwd, home+string(filepath.Separator)):
+			cwd = "~" + cwd[len(home):]
+		}
+	}
+	parts := strings.Split(cwd, string(filepath.Separator))
+	if len(parts) > 0 && parts[0] == "" {
+		parts = parts[1:]
+	}
+	if len(parts) <= 2 {
+		return cwd
+	}
+	return "…" + string(filepath.Separator) +
+		strings.Join(parts[len(parts)-2:], string(filepath.Separator))
 }
 
 // SetHideInfo controls whether the timestamp info column is shown. The
@@ -150,6 +191,16 @@ func (s *SessionItem) Render(width int) string {
 			s.updateTitleInput.SetWidth(inputWidth)
 			s.updateTitleInput.Placeholder = ansi.Truncate(session.DisplayTitle(s.Session), width, "…")
 			return styles.ItemFocused.Render(s.updateTitleInput.View())
+		}
+	default:
+		if s.resumeReason != "" {
+			// Dim every row the connected agent cannot reopen. Delete and
+			// rename still work: those are separate capabilities.
+			styles.ItemBlurred = styles.ItemBlurred.Faint(true)
+			styles.ItemFocused = styles.ItemFocused.Faint(true)
+			styles.ItemHovered = styles.ItemHovered.Faint(true)
+			styles.InfoTextBlurred = styles.InfoTextBlurred.Faint(true)
+			styles.InfoTextFocused = styles.InfoTextFocused.Faint(true)
 		}
 	}
 
@@ -269,11 +320,15 @@ func (s *SessionItem) SetHovered(hovered bool) {
 }
 
 // sessionItems takes a slice of [session.Session]s and convert them to a slice
-// of [ListItem]s.
-func sessionItems(t *styles.Styles, mode sessionsMode, sessions ...session.Session) []list.FilterableItem {
+// of [ListItem]s. resume carries what the connected agent can reopen so the
+// rows can say in advance when picking one will not resume it.
+func sessionItems(t *styles.Styles, mode sessionsMode, resume sessionResumeState, sessions ...session.Session) []list.FilterableItem {
 	items := make([]list.FilterableItem, len(sessions))
 	for i, s := range sessions {
 		item := &SessionItem{Versioned: list.NewVersioned(), Session: s, t: t, sessionsMode: mode}
+		if !resume.supported() {
+			item.resumeReason = resume.blockReason()
+		}
 		if mode == sessionsModeUpdating {
 			item.updateTitleInput = textinput.New()
 			item.updateTitleInput.SetVirtualCursor(false)

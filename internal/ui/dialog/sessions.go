@@ -41,6 +41,10 @@ type Session struct {
 	input    textinput.Model
 	sessions []session.Session
 
+	// resume is what the connected agent can reopen. It lets the picker
+	// say in advance which rows (possibly all of them) will fail.
+	resume sessionResumeState
+
 	sessionsMode        sessionsMode
 	bodyArea            image.Rectangle
 	scrolledToSelection bool
@@ -78,6 +82,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	}
 
 	s.sessions = sessions
+	s.resume = sessionResumeFromWorkspace(com.Workspace)
 	var selectedInx int
 	for i, sess := range sessions {
 		if sess.ID == selectedSessionID {
@@ -90,7 +95,7 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	help.Styles = com.Styles.DialogHelpStyles()
 
 	s.help = help
-	s.list = list.NewFilterableList(sessionItems(com.Styles, sessionsModeNormal, sessions...)...)
+	s.list = list.NewFilterableList(sessionItems(com.Styles, sessionsModeNormal, s.resume, sessions...)...)
 	s.list.Focus()
 	s.list.SetSelected(selectedInx)
 
@@ -159,22 +164,22 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 			switch {
 			case key.Matches(msg, s.keyMap.ConfirmDelete):
 				action := s.confirmDeleteSession()
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.resume, s.sessions...)...)
 				s.list.ScrollToSelected()
 				return action
 			case key.Matches(msg, s.keyMap.CancelDelete):
 				s.sessionsMode = sessionsModeNormal
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.resume, s.sessions...)...)
 			}
 		case sessionsModeUpdating:
 			switch {
 			case key.Matches(msg, s.keyMap.ConfirmRename):
 				action := s.confirmRenameSession()
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.resume, s.sessions...)...)
 				return action
 			case key.Matches(msg, s.keyMap.CancelRename):
 				s.sessionsMode = sessionsModeNormal
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.resume, s.sessions...)...)
 			default:
 				item := s.list.SelectedItem()
 				if item == nil {
@@ -190,13 +195,13 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 				return ActionClose{}
 			case key.Matches(msg, s.keyMap.Rename):
 				s.sessionsMode = sessionsModeUpdating
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeUpdating, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeUpdating, s.resume, s.sessions...)...)
 			case key.Matches(msg, s.keyMap.Delete):
 				if s.isCurrentSessionBusy() {
 					return ActionCmd{util.ReportWarn("Agent is busy, please wait...")}
 				}
 				s.sessionsMode = sessionsModeDeleting
-				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeDeleting, s.sessions...)...)
+				s.list.SetItems(sessionItems(s.com.Styles, sessionsModeDeleting, s.resume, s.sessions...)...)
 			case key.Matches(msg, s.keyMap.Previous):
 				s.list.Focus()
 				if s.list.IsSelectedFirst() {
@@ -215,8 +220,7 @@ func (s *Session) HandleMsg(msg tea.Msg) Action {
 				s.list.ScrollToSelected()
 			case key.Matches(msg, s.keyMap.Select):
 				if item := s.list.SelectedItem(); item != nil {
-					sessionItem := item.(*SessionItem)
-					return ActionSelectSession{sessionItem.Session}
+					return s.activateSession(item.(*SessionItem))
 				}
 			default:
 				prevValue := s.input.Value()
@@ -273,7 +277,7 @@ func (s *Session) handleMouseClick(msg tea.MouseClickMsg) Action {
 	now := time.Now()
 	if s.lastClickID == sessionItem.ID() && now.Sub(s.lastClickTime) <= sessionDoubleClickThreshold {
 		s.resetMouseClick()
-		return ActionSelectSession{sessionItem.Session}
+		return s.activateSession(sessionItem)
 	}
 	s.lastClickTime = now
 	s.lastClickID = sessionItem.ID()
@@ -284,6 +288,18 @@ func (s *Session) handleMouseClick(msg tea.MouseClickMsg) Action {
 func (s *Session) resetMouseClick() {
 	s.lastClickTime = time.Time{}
 	s.lastClickID = ""
+}
+
+// activateSession selects a session, or explains why it cannot be reopened.
+// Enter and double-click share it so the pointer and keyboard agree.
+func (s *Session) activateSession(item *SessionItem) Action {
+	if item == nil {
+		return nil
+	}
+	if item.resumeReason != "" {
+		return ActionCmd{util.ReportWarn(item.resumeReason + "; this session cannot be reopened.")}
+	}
+	return ActionSelectSession{item.Session}
 }
 
 // Cursor returns the cursor position relative to the dialog.
@@ -299,7 +315,12 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	height := max(0, min(defaultDialogHeight, area.Dy()-t.Dialog.View.GetVerticalBorderSize()))
 	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
 	s.input.SetWidth(dialogInputTextWidth(t, s.input, innerWidth))
-	listHeight, listTotalHeight, listWidth := sizeDialogList(t, s.list, innerWidth, height)
+	banner := s.resume.banner(t, innerWidth)
+	bannerHeight := 0
+	if banner != "" {
+		bannerHeight = lipgloss.Height(banner)
+	}
+	listHeight, listTotalHeight, listWidth := sizeDialogList(t, s.list, innerWidth, height-bannerHeight)
 
 	// Hide the timestamps uniformly when the widest would crowd the title.
 	applyInfoColumnVisibility(s.list.FilteredItems(), listWidth, sessionInfoMaxPercent)
@@ -338,17 +359,24 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		cur = s.Cursor()
 		rc.AddPart(inputView)
 	}
-	bodyView := t.Dialog.List.Height(s.list.Height()).Render(s.list.Render())
+	listView := t.Dialog.List.Height(s.list.Height()).Render(s.list.Render())
 	if len(s.sessions) == 0 {
 		empty := t.Dialog.Sessions.InfoBlurred.Render("No sessions yet")
-		bodyView = t.Dialog.List.Height(s.list.Height()).Render(empty)
+		listView = t.Dialog.List.Height(s.list.Height()).Render(empty)
 	}
-	bodyView = joinScrollbar(t, bodyView, listHeight, listTotalHeight, listHeight, s.list.Offset())
+	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, s.list.Offset())
+	bodyView := listView
+	if banner != "" {
+		bodyView = lipgloss.JoinVertical(lipgloss.Left, banner, bodyView)
+	}
 	rc.AddPart(bodyView)
 	rc.Help = renderDialogHelp(t, &s.help, s, innerWidth)
 
 	view := rc.Render()
-	s.updateSessionListArea(area, view, bodyView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
+	// Measure the list area from the list-only body: the banner sits above
+	// it, so including the banner here would start hit-testing a row too
+	// high.
+	s.updateSessionListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
 
 	DrawCenterCursor(scr, area, view, cur)
 	return cur

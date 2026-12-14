@@ -5,6 +5,7 @@ package session
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/zeebo/xxh3"
@@ -47,8 +48,10 @@ func HasIncompleteTodos(todos []Todo) bool {
 
 // DisplayTitle returns the title to render for a session. The agent owns the
 // title, but a brand-new or unnamed session must never render blank, so an
-// untitled session falls back to a short stable identifier. The same string is
-// used by the sessions dialog, the sidebar and the exit banner.
+// untitled session falls back to a short stable identifier. When the agent
+// reports the session's working directory, its basename stands in for the
+// missing title. The same string is used by the sessions dialog, the sidebar
+// and the exit banner.
 func DisplayTitle(s Session) string {
 	if title := strings.TrimSpace(s.Title); title != "" {
 		return title
@@ -60,13 +63,22 @@ func DisplayTitle(s Session) string {
 	if len(hash) > 7 {
 		hash = hash[:7]
 	}
+	if cwd := strings.TrimSpace(s.Cwd); cwd != "" {
+		base := filepath.Base(cwd)
+		if base != "" && base != "." && base != string(filepath.Separator) {
+			return base + " · " + hash
+		}
+	}
 	return "session " + hash
 }
 
 type Session struct {
-	ID               string
-	ParentSessionID  string
-	Title            string
+	ID              string
+	ParentSessionID string
+	Title           string
+	// Cwd is the working directory the agent reported for the session. It
+	// is empty when the agent does not report one.
+	Cwd              string
 	MessageCount     int64
 	PromptTokens     int64
 	CompletionTokens int64

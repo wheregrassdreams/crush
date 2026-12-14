@@ -53,3 +53,65 @@ func TestSessionItemFallsBackToDisplayTitle(t *testing.T) {
 	rendered := item.Render(60)
 	require.Contains(t, rendered, "session ")
 }
+
+func TestSessionItemUsesCwdInFallbackTitle(t *testing.T) {
+	t.Parallel()
+
+	item := newSessionItem(0, "")
+	item.Cwd = "/home/clover/projects/crush"
+
+	expected := "crush · " + session.HashID(item.Session.ID)[:7]
+	require.Equal(t, expected, item.Filter())
+	require.Contains(t, item.Render(60), expected)
+}
+
+func TestSessionItemShowsReportedCwdAndTime(t *testing.T) {
+	t.Parallel()
+
+	item := newSessionItem(time.Now().Add(-2*time.Hour).Unix(), "a title")
+	item.Cwd = "/tmp/projects/crush"
+
+	info := item.InfoText()
+	require.Contains(t, info, "hours ago")
+	require.Contains(t, info, "projects/crush")
+
+	rendered := item.Render(80)
+	require.Contains(t, rendered, "hours ago")
+	require.Contains(t, rendered, "projects/crush")
+}
+
+func TestSessionItemHidesTimeMissingFromAgent(t *testing.T) {
+	t.Parallel()
+
+	item := newSessionItem(0, "")
+	item.Cwd = "/tmp/projects/crush"
+
+	require.NotContains(t, item.InfoText(), "ago", "a missing timestamp must not be invented")
+	require.Contains(t, item.InfoText(), "projects/crush")
+	require.NotContains(t, item.Render(80), "1970")
+}
+
+func TestSessionItemDimsBlockedRow(t *testing.T) {
+	t.Parallel()
+
+	plain := newSessionItem(0, "a title")
+	plain.Cwd = "/tmp/projects/crush"
+	blocked := newSessionItem(0, "a title")
+	blocked.Cwd = "/tmp/projects/crush"
+	blocked.resumeReason = "Sessions cannot be resumed by DSH"
+
+	require.Contains(t, blocked.InfoText(), "unavailable")
+	require.NotContains(t, plain.InfoText(), "unavailable")
+
+	rendered := blocked.Render(80)
+	require.NotEqual(t, plain.Render(80), rendered, "a blocked row must render differently")
+	require.Contains(t, rendered, "\x1b[2;", "a blocked row must be dimmed")
+}
+
+func TestShortCwd(t *testing.T) {
+	t.Parallel()
+
+	require.Empty(t, shortCwd(""))
+	require.Equal(t, "/tmp", shortCwd("/tmp"))
+	require.Equal(t, "…/projects/crush", shortCwd("/opt/projects/crush"))
+}
