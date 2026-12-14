@@ -154,17 +154,18 @@ type ACPWorkspace struct {
 	// an unsupported transport is never sent.
 	mcpSupport MCPTransportSupport
 
-	mu       sync.Mutex
-	options  map[string][]acpsdk.SessionConfigOption
-	commands map[string][]AgentCommand
-	modes    map[string]string
-	loaded   map[string]bool
-	replay   map[string]bool
-	lastStop map[string]string
-	sessions map[string]session.Session
-	order    []string
-	messages map[string][]message.Message
-	current  string
+	mu          sync.Mutex
+	options     map[string][]acpsdk.SessionConfigOption
+	commands    map[string][]AgentCommand
+	modes       map[string]string
+	compactions map[string][]Compaction
+	loaded      map[string]bool
+	replay      map[string]bool
+	lastStop    map[string]string
+	sessions    map[string]session.Session
+	order       []string
+	messages    map[string][]message.Message
+	current     string
 
 	// cache keeps the rendered transcript on disk so session/resume can
 	// restore it after a restart. It is nil when no data directory is
@@ -248,6 +249,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		options:           make(map[string][]acpsdk.SessionConfigOption),
 		commands:          make(map[string][]AgentCommand),
 		modes:             make(map[string]string),
+		compactions:       make(map[string][]Compaction),
 		loaded:            make(map[string]bool),
 		replay:            make(map[string]bool),
 		lastStop:          make(map[string]string),
@@ -388,7 +390,9 @@ func (w *ACPWorkspace) sessionIOClient() acpSessionIO {
 // terminal auth stays off because this frontend cannot relaunch the agent in
 // an interactive terminal. Subagents is an object even though it currently has
 // no fields: omitting it means "this client cannot render child sessions", and
-// a compliant agent then sends no subagent_update at all.
+// a compliant agent then sends no subagent_update at all. Compaction is an
+// object for the same reason: only a client that advertises it can receive
+// ID-addressed compaction updates and summary chunks.
 func clientCapabilities() acpsdk.ClientCapabilities {
 	return acpsdk.ClientCapabilities{
 		// Declare the client's extensions in the "crush" _meta namespace.
@@ -396,6 +400,9 @@ func clientCapabilities() acpsdk.ClientCapabilities {
 		// assumed from its name.
 		Meta: agents.ClientMeta(),
 		Session: &acpsdk.ClientSessionCapabilities{
+			// Agent-initiated compaction is reported as ID-addressed
+			// updates. The empty object advertises the complete contract.
+			Compaction: &acpsdk.CompactionCapabilities{},
 			ConfigOptions: &acpsdk.SessionConfigOptionsCapabilities{
 				Boolean: &acpsdk.BooleanConfigOptionCapabilities{},
 			},
@@ -509,6 +516,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 		UpdatedAt: now,
 	}
 	w.mu.Lock()
+	delete(w.compactions, id)
 	w.sessions[id] = sess
 	w.order = append(w.order, id)
 	w.messages[id] = nil
@@ -762,6 +770,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.options, sessionID)
 	delete(w.commands, sessionID)
 	delete(w.modes, sessionID)
+	delete(w.compactions, sessionID)
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
 	delete(w.files, sessionID)
@@ -1910,6 +1919,10 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		w.applySessionInfo(sessionID, u.SessionInfoUpdate, emit)
 	case u.Plan != nil:
 		w.applyPlan(sessionID, u.Plan.Entries, emit)
+	case u.CompactionUpdate != nil:
+		w.applyCompactionUpdate(sessionID, u.CompactionUpdate, emit)
+	case u.CompactionSummaryChunk != nil:
+		w.applyCompactionSummaryChunk(sessionID, u.CompactionSummaryChunk, emit)
 	case u.UsageUpdate != nil:
 		w.applyUsage(sessionID, u.UsageUpdate, emit)
 	case u.SubagentUpdate != nil:
@@ -2477,6 +2490,9 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	// merge the local cache into it: a stale cached turn would show up
 	// twice next to the replay.
 	w.messages[sessionID] = nil
+	// The replay is the source of truth for compaction too: a stale card
+	// must not survive a transcript that knows nothing about it.
+	delete(w.compactions, sessionID)
 	// session/load replays no tool-call history, so a resumed session
 	// starts with no modified files. Never reconstruct one from the cache.
 	delete(w.files, sessionID)

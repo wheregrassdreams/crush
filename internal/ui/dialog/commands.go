@@ -495,18 +495,26 @@ func (c *Commands) defaultCommands() []ListItem {
 	}
 
 	cfg := c.com.Config()
-	// The compact layout toggle is a client preference, not agent context
-	// compaction: ACP has no client-requested compaction method, and
-	// agent-initiated compaction arrives as a session update. A future
-	// agent-facing compaction command must be added separately.
+	// Compact Layout is a client preference, not agent context compaction:
+	// ACP has no client-requested compaction method. The separate Compact
+	// Conversation entry asks the agent through a /compact command it
+	// advertised; when there is none, activating it explains that instead
+	// of sending a fake prompt.
 	//
-	// Compact is the general entry and works on the landing screen too.
-	// Toggle Sidebar stays for a wide terminal with an active session; both
-	// drive the same action, so there is no second layout implementation.
+	// Compact Layout is the general entry and works on the landing screen
+	// too. Toggle Sidebar stays for a wide terminal with an active session;
+	// both drive the same action, so there is no second layout
+	// implementation.
 	if c.windowWidth >= sidebarCompactModeBreakpoint {
-		commands = append(commands, NewCommandItem(c.com.Styles, "compact", "Compact", "", ActionToggleCompactMode{}).
+		commands = append(commands, NewCommandItem(c.com.Styles, "compact", "Compact Layout", "", ActionToggleCompactMode{}).
 			WithAliases("compact", "layout", "sidebar").
 			WithDescription("Toggle the compact chat layout"))
+	}
+	// Conversation compaction needs a session for the agent to compact.
+	if c.hasSession {
+		commands = append(commands, NewCommandItem(c.com.Styles, "compact_conversation", "Compact Conversation", "", ActionCompactConversation{}).
+			WithAliases("conversation", "context", "summarize").
+			WithDescription("Ask the agent to compact this conversation"))
 	}
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
 	if c.windowWidth >= sidebarCompactModeBreakpoint && c.hasSession {

@@ -1129,6 +1129,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleSubagentsUpdate(msg)
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
+	case workspace.CompactionUpdate:
+		m.syncCompactions(msg.SessionID)
 	case pubsub.Event[permission.PermissionRequest]:
 		// The server re-sends a pending request whenever a client reports
 		// its session; keep the dialog already showing it, so its scroll,
@@ -1971,6 +1973,10 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	if cmd := m.chat.SetMessages(items...); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
+	// Compaction cards are session state, not stored messages, so rebuild
+	// them after the transcript and before the pending spinner, which owns
+	// the bottom of the view for the rest of the turn.
+	m.chat.SyncCompactions(m.compactionStates())
 	// SetMessages rebuilds the items from stored messages, which cannot
 	// include the placeholder. Put it back when this session is still
 	// waiting on one, so switching away and back does not lose the
@@ -2659,12 +2665,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		// never sent: the agent owns execution and may want input hints
 		// the frontend cannot produce.
 		m.dialog.CloseDialog(dialog.CommandsID)
-		prevHeight := m.textarea.Height()
-		m.textarea.SetValue(msg.Text)
-		m.textarea.MoveToEnd()
-		m.syncBangModeFromTextarea()
-		m.focus = uiFocusEditor
-		cmds = append(cmds, m.textarea.Focus(), m.handleTextareaHeightChange(prevHeight))
+		cmds = append(cmds, m.insertAgentCommand(msg.Text))
+	case dialog.ActionCompactConversation:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.compactConversation())
 	case dialog.ActionShowAgentIdentity:
 		// The report is a local note; the agent is not involved.
 		m.dialog.CloseDialog(dialog.CommandsID)

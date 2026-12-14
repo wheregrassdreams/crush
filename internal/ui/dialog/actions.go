@@ -52,14 +52,18 @@ type (
 	// ActionToggleCompactMode switches the client's dense chat layout. It
 	// is a UI preference only: ACP has no client-requested context
 	// compaction, and an agent that compacts its own context reports it
-	// through a compaction update. If the agent ever exposes a compaction
-	// request, that must be a separate command and action.
-	ActionToggleCompactMode  struct{}
-	ActionTogglePills        struct{}
-	ActionExternalEditor     struct{}
-	ActionToggleYoloMode     struct{}
-	ActionToggleSysadminMode struct{}
-	ActionSetPermissionMode  struct {
+	// through a compaction update. Asking the agent to compact is the
+	// separate ActionCompactConversation.
+	ActionToggleCompactMode struct{}
+	// ActionCompactConversation asks the agent to compact the current
+	// conversation through a command it advertised. It is never sent when
+	// the agent advertises no "compact" command.
+	ActionCompactConversation struct{}
+	ActionTogglePills         struct{}
+	ActionExternalEditor      struct{}
+	ActionToggleYoloMode      struct{}
+	ActionToggleSysadminMode  struct{}
+	ActionSetPermissionMode   struct {
 		Mode permission.PermissionMode
 	}
 	ActionOpenReasoningEffort     struct{}

@@ -551,6 +551,48 @@ func (m *Chat) SetMessages(msgs ...chat.MessageItem) tea.Cmd {
 	return nil
 }
 
+// SyncCompactions reconciles the transcript's compaction cards with the
+// current workspace state. Existing cards are patched in place so later
+// updates never move them past messages that arrived in between; cards the
+// workspace no longer reports are removed, and new compactions append in
+// first-seen order. It reports whether anything changed.
+func (m *Chat) SyncCompactions(states []chat.CompactionData) bool {
+	wanted := make(map[string]chat.CompactionData, len(states))
+	for _, state := range states {
+		wanted[chat.CompactionItemID(state.ID)] = state
+	}
+
+	changed := false
+	for i := m.list.Len() - 1; i >= 0; i-- {
+		card, ok := m.list.ItemAt(i).(*chat.CompactionItem)
+		if !ok {
+			continue
+		}
+		id := card.ID()
+		state, exists := wanted[id]
+		if !exists {
+			m.RemoveMessage(id)
+			changed = true
+			continue
+		}
+		if card.Update(state) {
+			changed = true
+		}
+		delete(wanted, id)
+	}
+
+	for _, state := range states {
+		id := chat.CompactionItemID(state.ID)
+		if _, ok := wanted[id]; !ok {
+			continue
+		}
+		m.AppendMessages(chat.NewCompactionItem(m.com.Styles, state))
+		delete(wanted, id)
+		changed = true
+	}
+	return changed
+}
+
 // AppendMessages appends a new message item to the chat list.
 //
 // The turn placeholder is carried to the end, so a message that lands while
