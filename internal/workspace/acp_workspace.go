@@ -30,6 +30,7 @@ import (
 	acp "github.com/charmbracelet/crush/internal/acpclient"
 	"github.com/charmbracelet/crush/internal/agents"
 	"github.com/charmbracelet/crush/internal/bang"
+	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/contextfiles"
 	"github.com/charmbracelet/crush/internal/message"
@@ -47,7 +48,16 @@ var ErrACPUnsupported = errors.New("not supported by the connected ACP agent")
 // Capabilities reports the optional ACP features the connected agent
 // advertises during initialize. A feature the agent does not advertise must
 // not be called: it would fail with a method-not-found error.
+//
+// Every bool is derived from Set, which carries the tri-state value, source,
+// scope (name@version) and optional reason for each capability. Existing call
+// sites keep using the bool fields; new code reads [ACPWorkspace.CapabilitySet]
+// (or Set) so it can distinguish Unknown from Denied and report provenance.
 type Capabilities struct {
+	// Set is the provenance-carrying capability table these bools derive
+	// from. It is nil/empty when a test builds Capabilities directly.
+	Set capability.Set
+
 	LoadSession bool
 	// ResumeSession reports sessionCapabilities.resume: the agent can
 	// reattach to an existing session but does not replay its transcript.
@@ -67,6 +77,28 @@ type Capabilities struct {
 	// in session/prompt (agentCapabilities.promptCapabilities.image).
 	// Without it image attachments fall back to @path text.
 	PromptImages bool
+	// Subagents reports whether subagent updates can be rendered. The
+	// client advertises this capability during initialize; ACP has no
+	// agent-side flag for it.
+	Subagents bool
+	// Queue reports whether the agent negotiated the _meta queue extension
+	// (client declared it and the agent echoed it). When true, busy prompts
+	// are submitted directly to the agent; otherwise the client queues them.
+	Queue bool
+	// Steer reports whether the agent negotiated the _meta steer extension.
+	Steer bool
+}
+
+// promptCall is the session/prompt transport used by finishTurn and
+// AgentSteer. It is nil in production and then falls back to the ACP client;
+// tests set it to exercise queue and steer paths without subprocesses.
+type promptCall func(context.Context, acpsdk.PromptRequest) (acpsdk.PromptResponse, error)
+
+// activeTurn identifies one locally materialized turn in flight. assistantID
+// follows a message split (text after tool activity) so update routing keeps
+// targeting the turn's current assistant message.
+type activeTurn struct {
+	assistantID string
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
@@ -120,9 +152,18 @@ type ACPWorkspace struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 
-	// caps holds what the agent advertised. It is written once during the
-	// handshake, before the workspace is shared, and read-only afterwards.
+	// caps holds the bool projection of capSet. It is derived once during
+	// initialize, before the workspace is shared, and read-only afterwards.
 	caps Capabilities
+	// capSet is the provenance-carrying capability table. It is immutable
+	// after initialize and safe to read without w.mu.
+	capSet capability.Set
+	// sessionCaps holds per-session observations layered over capSet (for
+	// example systemPrompt accepted on session/new). Guarded by mu. Negative
+	// observations here are runtime-only and never persisted.
+	sessionCaps map[string]capability.Set
+	// promptCall overrides the ACP client for session/prompt in tests.
+	promptCall promptCall
 
 	// bang runs the local `!` shell. It lives in the frontend: a bang
 	// command never reaches the agent, sends no session/prompt and asks no
@@ -185,10 +226,17 @@ type ACPWorkspace struct {
 	// cacheSave overrides the snapshot write in tests; nil uses cache.Save.
 	cacheSave func(sessionID string, msgs []message.Message) error
 	busy      map[string]bool
-	// queued holds prompts submitted while a session was running a turn.
-	// ACP has no queue: the client starts the next session/prompt when the
-	// running one returns.
-	queued        map[string][]queuedPrompt
+	// queued holds client-held prompts submitted while a session was running
+	// a turn. It is the fallback when the agent did not negotiate the queue
+	// extension; a negotiated queue submits to the agent directly.
+	queued map[string][]queuedPrompt
+	// turnStarts serializes prompt admission per session so a busy prompt
+	// cannot overtake the turn that is still being prepared.
+	turnStarts map[string]*sync.Mutex
+	// activeTurns tracks locally materialized turns in flight per session, in
+	// submission order. The front entry receives streamed updates; native
+	// queueing can have more than one in flight.
+	activeTurns   map[string][]*activeTurn
 	titleOverride map[string]string
 	// hidden holds session IDs the user explicitly removed from the list.
 	// Close-only agents keep the session on their side, so session/list would
@@ -318,19 +366,6 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		w.cancel()
 		return nil, fmt.Errorf("ACP initialize: %w", err)
 	}
-	w.caps = Capabilities{
-		LoadSession:   resp.AgentCapabilities.LoadSession,
-		ResumeSession: resp.AgentCapabilities.SessionCapabilities.Resume != nil,
-		Fork:          resp.AgentCapabilities.SessionCapabilities.Fork != nil,
-		ListSessions:  resp.AgentCapabilities.SessionCapabilities.List != nil,
-		DeleteSession: resp.AgentCapabilities.SessionCapabilities.Delete != nil,
-		// A non-nil pointer is the agent's "I accept systemPrompt" signal;
-		// 'append' mode always comes with it.
-		SystemPrompt: resp.AgentCapabilities.SessionCapabilities.SystemPrompt != nil,
-		// The agent advertises image support here, not the client: ACP
-		// has no client-side promptCapabilities field.
-		PromptImages: resp.AgentCapabilities.PromptCapabilities.Image,
-	}
 	w.agentName = ""
 	w.agentInfo = AgentInfo{
 		// Keep both _meta maps raw: the response-level one carries the
@@ -347,11 +382,17 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		}
 		w.agentInfo.Version = resp.AgentInfo.Version
 	}
-	// Identity only selects presentation hints. The queue flag comes from the
-	// extension echo below, never from the name.
-	w.agentProfile = agents.Detect(resp.AgentInfo, agents.MetaJSON(w.agentInfo.Meta))
-	w.agentExtensions = agents.Extensions(agents.MetaJSON(w.agentInfo.Meta))
-	w.agentProfile.NativeQueue = agents.NativeQueue(agents.MetaJSON(w.agentInfo.Meta))
+	metaJSON := agents.MetaJSON(w.agentInfo.Meta)
+	// Capabilities come only from observations: the initialize response and
+	// the extension echo. Identity (name, version, profile) contributes only
+	// the provenance scope, never a value.
+	w.agentExtensions = agents.Extensions(metaJSON)
+	w.capSet = capabilitySetFromInitialize(w.agentInfo, resp.AgentCapabilities, metaJSON)
+	w.caps = capabilitiesFromSet(w.capSet)
+	// Identity only selects presentation hints; NativeQueue mirrors the
+	// negotiated observation for compatibility and is never an input to it.
+	w.agentProfile = agents.Detect(resp.AgentInfo, metaJSON)
+	w.agentProfile.NativeQueue = w.capSet.Bool(capability.Queue)
 	w.auth = authMethodsFromACP(resp.AuthMethods)
 	// A local model router (magpie) is wired in as a custom gateway: the
 	// agent only advertises the "gateway" method when the client declares
@@ -371,8 +412,16 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 
 // Capabilities returns the optional ACP features the agent advertised.
 // Callers use it to hide affordances the agent cannot serve instead of
-// calling a method that answers with method-not-found.
-func (w *ACPWorkspace) Capabilities() Capabilities { return w.caps }
+// calling a method that answers with method-not-found. The returned copy
+// carries the provenance set for new code; existing callers keep reading the
+// bool fields.
+func (w *ACPWorkspace) Capabilities() Capabilities {
+	caps := w.caps
+	if caps.Set.Len() == 0 {
+		caps.Set = w.capabilitySet()
+	}
+	return caps
+}
 
 // sessionIOClient returns the session lifecycle transport, falling back to
 // the real ACP client outside tests.
@@ -489,12 +538,14 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	}
 	// Context files are re-read on every session creation so edits to
 	// AGENTS.md and friends are picked up without a restart.
+	systemPromptSent := false
 	if prompt := w.systemPromptBlock(); prompt != "" {
-		if w.caps.SystemPrompt {
+		if w.capabilitySet().Bool(capability.SystemPrompt) {
 			req.SystemPrompt = &acpsdk.SystemPrompt{
 				Mode:    acpsdk.SystemPromptModeAppend,
 				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
 			}
+			systemPromptSent = true
 		} else {
 			w.warnSystemPromptUnsupported()
 		}
@@ -524,6 +575,10 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.messages[id] = nil
 	w.loaded[id] = true
 	w.replay[id] = false
+	if w.sessionCaps == nil {
+		w.sessionCaps = make(map[string]capability.Set)
+	}
+	w.sessionCaps[id] = w.recordSessionCapabilities(id, systemPromptSent)
 	w.mu.Unlock()
 	// Take the transcript write lock before any update can arrive. A brand
 	// new ID is never contended in practice, but going through the same path
@@ -778,6 +833,8 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.files, sessionID)
 	delete(w.usage, sessionID)
 	delete(w.subagents, sessionID)
+	delete(w.sessionCaps, sessionID)
+	delete(w.activeTurns, sessionID)
 	delete(w.loadLocks, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
@@ -943,14 +1000,48 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, imagesS
 type turn struct {
 	payload   promptPayload
 	assistant message.Message
+	active    *activeTurn
+}
+
+// turnStartLock returns the per-session mutex that serializes prompt
+// admission, so a prompt arriving while the first turn is still loading
+// cannot be admitted out of order.
+func (w *ACPWorkspace) turnStartLock(sessionID string) *sync.Mutex {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.turnStarts == nil {
+		w.turnStarts = make(map[string]*sync.Mutex)
+	}
+	lock := w.turnStarts[sessionID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		w.turnStarts[sessionID] = lock
+	}
+	return lock
 }
 
 func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attachments []message.Attachment) error {
+	start := w.turnStartLock(sessionID)
+	start.Lock()
+	defer start.Unlock()
+
 	w.mu.Lock()
 	if w.busy[sessionID] {
-		// The agent can only run one session/prompt per session at a time,
-		// so hold the prompt until the running turn returns. The UI shows
-		// it in the queue pill through AgentQueuedPromptsList.
+		// Branch on the negotiated queue capability (declared by this
+		// client and echoed by the agent). When it was advertised the agent
+		// owns queueing, so submit directly; otherwise hold the prompt in
+		// the client queue until the running turn returns.
+		if w.nativeQueueEnabled() {
+			w.mu.Unlock()
+			w.rememberPromptTitle(sessionID, prompt)
+			// The first turn holds the admission lock until beginTurn marks
+			// the session loaded, so a busy session is already loaded here.
+			// Echo synchronously so the user message exists as soon as
+			// AgentRun returns, matching the first-turn contract.
+			next := w.beginTurn(sessionID, prompt, attachments)
+			go w.finishNativeTurn(sessionID, next)
+			return nil
+		}
 		w.enqueuePromptLocked(sessionID, prompt, attachments)
 		w.mu.Unlock()
 		return nil
@@ -974,14 +1065,20 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	return nil
 }
 
-// runTurns runs one turn and then every prompt queued behind it, keeping the
-// session busy across the handoff so the UI never sees an idle gap between a
-// turn and the prompt waiting for it.
+// runTurns runs one client-queued turn chain, keeping the session busy across
+// the handoff so the UI never sees an idle gap between a turn and the prompt
+// waiting for it. If native-queued turns are still active when this chain
+// ends, they keep the session busy and drain any remaining client queue.
 func (w *ACPWorkspace) runTurns(sessionID string, first turn) {
 	current := first
 	for {
 		w.finishTurn(sessionID, current)
 		w.mu.Lock()
+		w.removeActiveTurnLocked(sessionID, current.active)
+		if len(w.activeTurns[sessionID]) > 0 {
+			w.mu.Unlock()
+			return
+		}
 		next, ok := w.nextQueuedPromptLocked(sessionID)
 		if !ok {
 			w.busy[sessionID] = false
@@ -993,10 +1090,32 @@ func (w *ACPWorkspace) runTurns(sessionID string, first turn) {
 	}
 }
 
+// finishNativeTurn runs one prompt submitted directly to an agent that
+// negotiated the queue extension, then retires its active-turn slot. The
+// agent owns ordering; the client only keeps the local projection aligned.
+func (w *ACPWorkspace) finishNativeTurn(sessionID string, current turn) {
+	w.finishTurn(sessionID, current)
+	w.mu.Lock()
+	w.removeActiveTurnLocked(sessionID, current.active)
+	if len(w.activeTurns[sessionID]) > 0 {
+		w.mu.Unlock()
+		return
+	}
+	next, ok := w.nextQueuedPromptLocked(sessionID)
+	if ok {
+		w.mu.Unlock()
+		nextTurn := w.beginTurn(sessionID, next.text, next.attachments)
+		go w.finishNativeTurn(sessionID, nextTurn)
+		return
+	}
+	w.busy[sessionID] = false
+	w.mu.Unlock()
+}
+
 // beginTurn builds the prompt payload, echoes the user message, and creates
 // the assistant message the agent will stream into.
 func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message.Attachment) turn {
-	payload := buildPromptPayload(prompt, attachments, w.caps.PromptImages)
+	payload := buildPromptPayload(prompt, attachments, w.capabilitySet().Bool(capability.PromptImages))
 	if payload.ImageFallbacks > 0 {
 		// Keep a breadcrumb: the agent sees only paths, so it cannot look
 		// at the image itself.
@@ -1018,17 +1137,58 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 		Parts:     []message.ContentPart{},
 		CreatedAt: time.Now().Unix(),
 	}
+	active := &activeTurn{assistantID: assistant.ID}
 
 	w.mu.Lock()
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.busy[sessionID] = true
 	w.replay[sessionID] = false
 	w.loaded[sessionID] = true
+	if w.activeTurns == nil {
+		w.activeTurns = make(map[string][]*activeTurn)
+	}
+	w.activeTurns[sessionID] = append(w.activeTurns[sessionID], active)
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
 	w.markTranscriptDirty(sessionID)
-	return turn{payload: payload, assistant: assistant}
+	return turn{payload: payload, assistant: assistant, active: active}
+}
+
+// removeActiveTurnLocked retires one in-flight turn slot. The caller holds
+// w.mu.
+func (w *ACPWorkspace) removeActiveTurnLocked(sessionID string, target *activeTurn) {
+	list := w.activeTurns[sessionID]
+	if len(list) == 0 {
+		return
+	}
+	if target == nil {
+		list = list[1:]
+	} else {
+		for i, entry := range list {
+			if entry == target {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+	}
+	if len(list) == 0 {
+		delete(w.activeTurns, sessionID)
+		return
+	}
+	w.activeTurns[sessionID] = list
+}
+
+// sendPrompt is the session/prompt transport, falling back to the ACP client
+// outside tests.
+func (w *ACPWorkspace) sendPrompt(ctx context.Context, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+	if w.promptCall != nil {
+		return w.promptCall(ctx, req)
+	}
+	if w.client == nil {
+		return acpsdk.PromptResponse{}, errors.New("ACP client is not running")
+	}
+	return w.client.Prompt(ctx, req)
 }
 
 // finishTurn sends one session/prompt and reports its outcome. It never
@@ -1036,7 +1196,11 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 // can run.
 func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	var complete RunComplete
-	resp, err := w.client.Prompt(w.ctx, acpsdk.PromptRequest{
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resp, err := w.sendPrompt(ctx, acpsdk.PromptRequest{
 		SessionId: acpsdk.SessionId(sessionID),
 		Prompt:    current.payload.Blocks,
 	})
@@ -1046,10 +1210,10 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	} else {
 		w.lastStop[sessionID] = "error"
 		complete.Error = err.Error()
-		complete.Cancelled = errors.Is(err, context.Canceled) || w.ctx.Err() != nil
+		complete.Cancelled = errors.Is(err, context.Canceled) || ctx.Err() != nil
 	}
 	w.mu.Unlock()
-	if err != nil && w.ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		slog.Error("ACP prompt failed", "error", err)
 	}
 
@@ -2109,9 +2273,21 @@ func (w *ACPWorkspace) lastUserLocked(sessionID string) int {
 	return -1
 }
 
-// lastAssistant returns the index of the assistant message being streamed.
+// lastAssistantLocked returns the index of the assistant message being
+// streamed. When turns are active, updates target the oldest active turn's
+// assistant message, which keeps concurrent native-queued turns from folding
+// into the newest message. With no active turn (replay) it falls back to the
+// last assistant message.
 func (w *ACPWorkspace) lastAssistantLocked(sessionID string) int {
 	msgs := w.messages[sessionID]
+	if active := w.activeTurns[sessionID]; len(active) > 0 {
+		target := active[0].assistantID
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == message.Assistant && msgs[i].ID == target {
+				return i
+			}
+		}
+	}
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == message.Assistant {
 			return i
@@ -2136,7 +2312,9 @@ func assistantHasToolActivity(msg *message.Message) bool {
 }
 
 // newAssistantLocked appends a fresh assistant message and returns its index.
-// The caller must hold w.mu.
+// When a turn is active, the split message becomes that turn's target so its
+// post-tool conclusion keeps streaming into the right place. The caller must
+// hold w.mu.
 func (w *ACPWorkspace) newAssistantLocked(sessionID string) int {
 	w.messages[sessionID] = append(w.messages[sessionID], message.Message{
 		ID:        w.nextID("msg"),
@@ -2144,7 +2322,11 @@ func (w *ACPWorkspace) newAssistantLocked(sessionID string) int {
 		SessionID: sessionID,
 		CreatedAt: time.Now().Unix(),
 	})
-	return len(w.messages[sessionID]) - 1
+	idx := len(w.messages[sessionID]) - 1
+	if active := w.activeTurns[sessionID]; len(active) > 0 {
+		active[0].assistantID = w.messages[sessionID][idx].ID
+	}
+	return idx
 }
 
 // emitStreamedMessage publishes a message a chunk was folded into. A message

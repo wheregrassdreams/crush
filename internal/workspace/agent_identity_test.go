@@ -30,7 +30,8 @@ func TestACPWorkspaceAgentIdentity(t *testing.T) {
 		agentProfile:    agents.Detect(&acpsdk.Implementation{Name: "dsh"}, rawMeta),
 		agentExtensions: agents.Extensions(rawMeta),
 	}
-	w.agentProfile.NativeQueue = agents.NativeQueue(rawMeta)
+	w.capSet = capabilitySetFromInitialize(w.agentInfo, acpsdk.AgentCapabilities{}, rawMeta)
+	w.caps = capabilitiesFromSet(w.capSet)
 
 	host, ok := any(w).(AgentProfileHost)
 	require.True(t, ok, "ACPWorkspace must advertise the agent profile capability")

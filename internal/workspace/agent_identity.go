@@ -4,6 +4,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/charmbracelet/crush/internal/agents"
+	"github.com/charmbracelet/crush/internal/capability"
 )
 
 // AgentInfo is the identity and raw _meta an ACP agent reported in its
@@ -37,13 +38,15 @@ type AgentProfileHost interface {
 }
 
 // AgentIdentity implements [AgentProfileHost]. The fields are written once
-// during initialize and read-only afterwards, so no lock is needed.
+// during initialize and read-only afterwards, so no lock is needed. The
+// native-queue flag comes from the negotiated capability set, never from the
+// profile's name match.
 func (w *ACPWorkspace) AgentIdentity() (name, title, version, profileID string, nativeQueue bool) {
 	profileID = agents.GenericID
 	if w.agentProfile != nil {
 		profileID = w.agentProfile.ID
-		nativeQueue = w.agentProfile.NativeQueue
 	}
+	nativeQueue = w.capabilitySet().Bool(capability.Queue)
 	return w.agentInfo.Name, w.agentInfo.Title, w.agentInfo.Version, profileID, nativeQueue
 }
 

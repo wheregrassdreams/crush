@@ -1,18 +1,55 @@
 package workspace
 
-import "github.com/charmbracelet/crush/internal/message"
+import (
+	"context"
 
-// queuedPrompt is one prompt submitted while the session was busy. ACP has no
-// queue of its own: the client holds the prompt and starts the next turn when
-// the running session/prompt returns. The agent never sees a queued prompt
-// until its turn begins.
+	"github.com/charmbracelet/crush/internal/capability"
+	"github.com/charmbracelet/crush/internal/message"
+)
+
+// queueStrategy is how a prompt submitted while a turn is already running is
+// handled.
+type queueStrategy int
+
+const (
+	// queueClient holds the prompt in this process until the running
+	// session/prompt returns. It is the fallback when the agent did not
+	// negotiate the queue extension.
+	queueClient queueStrategy = iota
+	// queueNative hands the prompt directly to the agent through a
+	// concurrent session/prompt. It is used only when the client declared
+	// and the agent echoed _meta.crush.extensions "queue".
+	queueNative
+)
+
+// queueStrategy resolves the busy-prompt strategy from the capability set.
+// Unknown and Denied both select the client-queue fallback; never treat an
+// unobserved queue capability as native.
+func (w *ACPWorkspace) queueStrategy() queueStrategy {
+	if w.capabilitySet().Get(capability.Queue).State == capability.Advertised {
+		return queueNative
+	}
+	return queueClient
+}
+
+// nativeQueueEnabled reports whether busy prompts are submitted to the
+// agent's negotiated queue instead of being held client-side.
+func (w *ACPWorkspace) nativeQueueEnabled() bool {
+	return w.queueStrategy() == queueNative
+}
+
+// queuedPrompt is one prompt submitted while the session was busy and the
+// agent did not negotiate a native queue. The client holds the prompt and
+// starts the next turn when the running session/prompt returns. The agent
+// never sees a queued prompt until its turn begins.
 type queuedPrompt struct {
 	text        string
 	attachments []message.Attachment
 }
 
 // enqueuePromptLocked appends a prompt behind the running turn. The caller
-// holds w.mu.
+// holds w.mu. It is the fallback path for agents that did not negotiate the
+// queue capability; [ACPWorkspace.run] chooses the native path first.
 func (w *ACPWorkspace) enqueuePromptLocked(sessionID, prompt string, attachments []message.Attachment) {
 	if w.queued == nil {
 		w.queued = make(map[string][]queuedPrompt)
@@ -72,4 +109,14 @@ func (w *ACPWorkspace) AgentClearQueue(sessionID string) {
 	w.mu.Lock()
 	delete(w.queued, sessionID)
 	w.mu.Unlock()
+}
+
+// SteerHost is the optional capability for workspaces whose agent negotiated
+// the steering extension. A frontend type-asserts for it; an unavailable
+// steer is never emulated with a client-queued prompt.
+type SteerHost interface {
+	// AgentSteer injects a message into the session's running turn. It
+	// returns a capability.UnavailableError with provenance when the agent
+	// did not negotiate "steer", and does not enqueue or emulate a prompt.
+	AgentSteer(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error
 }
