@@ -65,10 +65,19 @@ type Capabilities struct {
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
-// open until the TUI answers through PermissionGrant or PermissionDeny.
+// open until the TUI answers through PermissionSelectOption,
+// PermissionGrant or PermissionDeny.
 type pendingPermission struct {
 	options []acpsdk.PermissionOption
-	result  chan bool
+	result  chan permissionResolution
+}
+
+// permissionResolution is the answer to a pending request: the exact option
+// to put on the wire, plus the binary decision used for notifications and
+// for agents that advertised no options.
+type permissionResolution struct {
+	optionID acpsdk.PermissionOptionId
+	allow    bool
 }
 
 // ACPWorkspace drives a TUI against an external ACP agent.
@@ -932,20 +941,50 @@ func (w *ACPWorkspace) InitCoderAgentNonInteractive(context.Context) error { ret
 
 // PermissionGrant approves the pending request once.
 func (w *ACPWorkspace) PermissionGrant(perm permission.PermissionRequest) bool {
-	return w.resolvePermission(perm.ID, true)
+	return w.resolvePermission(perm.ID, true, false)
 }
 
 // PermissionGrantPersistent approves the pending request and remembers it.
 func (w *ACPWorkspace) PermissionGrantPersistent(perm permission.PermissionRequest) bool {
-	return w.resolvePermission(perm.ID, true)
+	return w.resolvePermission(perm.ID, true, true)
 }
 
 // PermissionDeny rejects the pending request.
 func (w *ACPWorkspace) PermissionDeny(perm permission.PermissionRequest) bool {
-	return w.resolvePermission(perm.ID, false)
+	return w.resolvePermission(perm.ID, false, false)
 }
 
-func (w *ACPWorkspace) resolvePermission(id string, allow bool) bool {
+// PermissionSelectOption resolves the pending request with the exact option
+// the agent advertised. It returns false when the request is no longer
+// pending or the agent did not offer that option, so a stale dialog cannot
+// put an unknown ID on the wire.
+func (w *ACPWorkspace) PermissionSelectOption(perm permission.PermissionRequest, optionID string) bool {
+	w.permMu.Lock()
+	p, ok := w.pending[perm.ID]
+	if !ok {
+		w.permMu.Unlock()
+		return false
+	}
+	option, ok := acpOptionByID(p.options, optionID)
+	if !ok {
+		w.permMu.Unlock()
+		return false
+	}
+	delete(w.pending, perm.ID)
+	w.permMu.Unlock()
+
+	resolution := permissionResolution{
+		optionID: option.OptionId,
+		allow:    acpOptionAllows(option),
+	}
+	select {
+	case p.result <- resolution:
+	default:
+	}
+	return true
+}
+
+func (w *ACPWorkspace) resolvePermission(id string, allow, persistent bool) bool {
 	w.permMu.Lock()
 	p, ok := w.pending[id]
 	if ok {
@@ -955,8 +994,12 @@ func (w *ACPWorkspace) resolvePermission(id string, allow bool) bool {
 	if !ok {
 		return false
 	}
+	resolution := permissionResolution{
+		optionID: acpOptionForDecision(p.options, allow, persistent),
+		allow:    allow,
+	}
 	select {
-	case p.result <- allow:
+	case p.result <- resolution:
 	default:
 	}
 	return true
@@ -1005,35 +1048,20 @@ func (w *ACPWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestPermissionRequest) (acpsdk.RequestPermissionResponse, error) {
 	id := string(req.ToolCall.ToolCallId)
 
-	p := &pendingPermission{options: req.Options, result: make(chan bool, 1)}
+	p := &pendingPermission{options: req.Options, result: make(chan permissionResolution, 1)}
 	w.permMu.Lock()
 	w.pending[id] = p
 	w.permMu.Unlock()
 
-	title := ""
-	if v, ok := req.ToolCall.Title.Value(); ok {
-		title = v
-	}
-	path := ""
-	if locs, ok := req.ToolCall.Locations.Value(); ok && len(locs) > 0 {
-		path = locs[0].Path
-	}
 	w.emit(pubsub.Event[permission.PermissionRequest]{
-		Type: pubsub.CreatedEvent,
-		Payload: permission.PermissionRequest{
-			ID:          id,
-			SessionID:   string(req.SessionId),
-			ToolCallID:  id,
-			ToolName:    title,
-			Description: title,
-			Path:        path,
-		},
+		Type:    pubsub.CreatedEvent,
+		Payload: acpPermissionRequest(id, req),
 	})
 
-	var allow bool
+	var resolution permissionResolution
 	timedOut := false
 	select {
-	case allow = <-p.result:
+	case resolution = <-p.result:
 	case <-time.After(w.permissionTimeout):
 		// Nobody answered: deny rather than block the agent forever. The
 		// modal may have been dismissed without resolving the request.
@@ -1055,7 +1083,17 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 	if timedOut {
 		slog.Warn("ACP permission request timed out; denying", "toolCall", id)
 	}
-	option := pickPermissionOption(req.Options, allow)
+	option := resolution.optionID
+	if option == "" {
+		option = acpOptionForDecision(req.Options, resolution.allow, false)
+	}
+	allow := resolution.allow
+	if selected, ok := acpOptionByID(req.Options, string(option)); ok {
+		// The advertised option is the authority on what the selection
+		// means; a fallback bool is only a tiebreaker for clients that
+		// cannot express an option.
+		allow = acpOptionAllows(selected)
+	}
 	w.emit(pubsub.Event[permission.PermissionNotification]{
 		Type: pubsub.UpdatedEvent,
 		Payload: permission.PermissionNotification{
@@ -1070,23 +1108,6 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 			Selected: &acpsdk.RequestPermissionOutcomeSelected{OptionId: option},
 		},
 	}, nil
-}
-
-// pickPermissionOption chooses the option matching the user's decision.
-func pickPermissionOption(options []acpsdk.PermissionOption, allow bool) acpsdk.PermissionOptionId {
-	want := "reject"
-	if allow {
-		want = "allow"
-	}
-	for _, opt := range options {
-		if strings.Contains(string(opt.Kind), want) {
-			return opt.OptionId
-		}
-	}
-	if len(options) > 0 {
-		return options[0].OptionId
-	}
-	return ""
 }
 
 // --- Host context / questions / pinentry / ssh ---

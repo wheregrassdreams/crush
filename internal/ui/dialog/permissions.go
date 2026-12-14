@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/crush/internal/diff"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/stringext"
@@ -53,6 +54,9 @@ const (
 	minWindowWidth = 77
 	// minWindowHeight is the minimum window height before forcing fullscreen.
 	minWindowHeight = 20
+	// maxVisibleFileRows caps the file navigator so a request touching many
+	// files cannot crowd out the diff itself.
+	maxVisibleFileRows = 6
 )
 
 // Permissions represents a dialog for permission requests.
@@ -62,12 +66,22 @@ type Permissions struct {
 	windowHeight int
 	fullscreen   bool // true when dialog is fullscreen
 
-	permission     permission.PermissionRequest
-	selectedOption int // 0: Allow, 1: Allow for session, 2: Deny
+	permission permission.PermissionRequest
+	// options are the buttons shown for this request: the agent's own
+	// options when it advertised any, otherwise the built-in allow/deny
+	// fallback. The slice index is what selectedOption holds.
+	options        []permissionOption
+	selectedOption int
 	// hoverButton is the button under the pointer (-1 when none). It never
 	// changes selectedOption, so the keyboard cursor stays where it was.
 	hoverButton int
 	buttonRects []image.Rectangle
+
+	// files are the diffs in the agent's tool-call content, in its order.
+	// selectedFile is the one whose diff the viewport shows.
+	files        []diffFile
+	selectedFile int
+	fileRects    []fileHit
 	// lastViewHeight is the rendered dialog height at the previous Draw,
 	// used to drop a stale hover when the layout changes.
 	lastViewHeight int
@@ -102,6 +116,8 @@ type permissionsKeyMap struct {
 	ScrollDown       key.Binding
 	ScrollLeft       key.Binding
 	ScrollRight      key.Binding
+	NextFile         key.Binding
+	PrevFile         key.Binding
 	Choose           key.Binding
 	Scroll           key.Binding
 }
@@ -164,6 +180,14 @@ func defaultPermissionsKeyMap() permissionsKeyMap {
 			key.WithKeys("shift+right", "L"),
 			key.WithHelp("shift+→", "scroll right"),
 		),
+		NextFile: key.NewBinding(
+			key.WithKeys("down"),
+			key.WithHelp("↓", "next file"),
+		),
+		PrevFile: key.NewBinding(
+			key.WithKeys("up"),
+			key.WithHelp("↑", "previous file"),
+		),
 		Choose: key.NewBinding(
 			key.WithKeys("left", "right"),
 			key.WithHelp("←/→", "choose"),
@@ -182,16 +206,83 @@ type permissionOption struct {
 	text           string
 	underlineIndex int
 	action         PermissionAction
+	// optionID is the agent's exact option ID to put on the wire. It is
+	// empty for the built-in fallback buttons.
+	optionID string
 }
 
-// permissionOptions are the dialog's buttons in display order.
+// permissionOptions are the fallback buttons shown when the agent
+// advertises no options of its own.
 var permissionOptions = []permissionOption{
-	{"Allow", 0, PermissionAllow},
-	{"Allow for Session", 10, PermissionAllowForSession},
-	{"Deny", 0, PermissionDeny},
+	{"Allow", 0, PermissionAllow, ""},
+	{"Allow for Session", 10, PermissionAllowForSession, ""},
+	{"Deny", 0, PermissionDeny, ""},
 }
 
-// optionIndex returns the position of the button that resolves to action.
+// permissionOptionsFor returns the buttons to display. Agent-advertised
+// options win, preserving the agent's order and labels; otherwise the
+// built-in three-button fallback is used.
+func permissionOptionsFor(perm permission.PermissionRequest) []permissionOption {
+	if len(perm.Options) == 0 {
+		return permissionOptions
+	}
+	options := make([]permissionOption, len(perm.Options))
+	for i, opt := range perm.Options {
+		text := strings.TrimSpace(opt.Name)
+		if text == "" {
+			text = string(opt.Kind)
+		}
+		if text == "" {
+			text = fmt.Sprintf("Option %d", i+1)
+		}
+		underline := -1
+		if text != "" {
+			underline = 0
+		}
+		options[i] = permissionOption{
+			text:           text,
+			underlineIndex: underline,
+			action:         optionAction(opt),
+			optionID:       opt.ID,
+		}
+	}
+	return options
+}
+
+// optionAction maps an agent option to the semantic action used for
+// keyboard shortcuts, danger styling and the starting selection.
+func optionAction(opt permission.PermissionOption) PermissionAction {
+	switch opt.Kind {
+	case permission.OptionKindAllowOnce:
+		return PermissionAllow
+	case permission.OptionKindAllowAlways:
+		return PermissionAllowForSession
+	case permission.OptionKindRejectOnce, permission.OptionKindRejectAlways:
+		return PermissionDeny
+	}
+	text := strings.ToLower(string(opt.Kind) + " " + opt.Name)
+	switch {
+	case strings.Contains(text, "always") && strings.Contains(text, "allow"):
+		return PermissionAllowForSession
+	case strings.Contains(text, "allow") || strings.Contains(text, "approve"):
+		return PermissionAllow
+	default:
+		// An unknown option must not look or start as an approval.
+		return PermissionDeny
+	}
+}
+
+// optionsList returns the buttons for this request. It guards against a
+// zero-value dialog that never ran [NewPermissions].
+func (p *Permissions) optionsList() []permissionOption {
+	if len(p.options) > 0 {
+		return p.options
+	}
+	return permissionOptions
+}
+
+// optionIndex returns the position of the built-in button that resolves to
+// action.
 func optionIndex(action PermissionAction) int {
 	for i, o := range permissionOptions {
 		if o.action == action {
@@ -205,10 +296,58 @@ func optionIndex(action PermissionAction) int {
 // request starts on Deny so that answering the prompt by reflex refuses
 // instead of approving.
 func defaultSelectedOption(perm permission.PermissionRequest) int {
+	options := permissionOptionsFor(perm)
+	action := PermissionAllow
 	if perm.Danger != "" {
-		return optionIndex(PermissionDeny)
+		action = PermissionDeny
 	}
-	return optionIndex(PermissionAllow)
+	for i, opt := range options {
+		if opt.action == action {
+			return i
+		}
+	}
+	return 0
+}
+
+// diffFile is one file diff from the agent's tool-call content, with the
+// change counts shown in the file navigator.
+type diffFile struct {
+	path      string
+	oldText   string
+	newText   string
+	additions int
+	removals  int
+}
+
+// fileHit is one clickable row of the file navigator.
+type fileHit struct {
+	index int
+	rect  image.Rectangle
+}
+
+// diffFilesFor collects the file diffs in the agent's tool-call content,
+// preserving the agent's order.
+func diffFilesFor(perm permission.PermissionRequest) []diffFile {
+	if perm.ToolCall == nil {
+		return nil
+	}
+	var files []diffFile
+	for _, content := range perm.ToolCall.Content {
+		if content.Type != permission.ToolCallContentDiff || content.Diff == nil {
+			continue
+		}
+		_, additions, removals := diff.GenerateDiff(
+			content.Diff.OldText, content.Diff.NewText, content.Diff.Path,
+		)
+		files = append(files, diffFile{
+			path:      content.Diff.Path,
+			oldText:   content.Diff.OldText,
+			newText:   content.Diff.NewText,
+			additions: additions,
+			removals:  removals,
+		})
+	}
+	return files
 }
 
 var _ Dialog = (*Permissions)(nil)
@@ -247,8 +386,10 @@ func NewPermissions(com *common.Common, perm permission.PermissionRequest, opts 
 	p := &Permissions{
 		com:            com,
 		permission:     perm,
+		options:        permissionOptionsFor(perm),
 		selectedOption: defaultSelectedOption(perm),
 		hoverButton:    -1,
+		files:          diffFilesFor(perm),
 		viewport:       vp,
 		help:           h,
 		keyMap:         km,
@@ -291,21 +432,31 @@ func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 		switch {
 		case key.Matches(msg, p.keyMap.Close):
 			// Escape denies the permission request.
-			return p.respond(PermissionDeny)
+			return p.respondOrFallback(PermissionDeny)
 		case key.Matches(msg, p.keyMap.Right), key.Matches(msg, p.keyMap.Tab):
-			p.selectedOption = (p.selectedOption + 1) % len(permissionOptions)
+			options := p.optionsList()
+			p.selectedOption = (p.selectedOption + 1) % len(options)
 		case key.Matches(msg, p.keyMap.Left):
 			// Step forward by one short of a full cycle to avoid negative
 			// modulo.
-			p.selectedOption = (p.selectedOption + len(permissionOptions) - 1) % len(permissionOptions)
+			options := p.optionsList()
+			p.selectedOption = (p.selectedOption + len(options) - 1) % len(options)
+		case key.Matches(msg, p.keyMap.NextFile):
+			if !p.selectFile(p.selectedFile + 1) {
+				p.viewport, _ = p.viewport.Update(msg)
+			}
+		case key.Matches(msg, p.keyMap.PrevFile):
+			if !p.selectFile(p.selectedFile - 1) {
+				p.viewport, _ = p.viewport.Update(msg)
+			}
 		case key.Matches(msg, p.keyMap.Select):
 			return p.selectCurrentOption()
 		case key.Matches(msg, p.keyMap.Allow):
-			return p.respond(PermissionAllow)
+			return p.respondAction(PermissionAllow)
 		case key.Matches(msg, p.keyMap.AllowSession):
-			return p.respond(PermissionAllowForSession)
+			return p.respondAction(PermissionAllowForSession)
 		case key.Matches(msg, p.keyMap.Deny):
-			return p.respond(PermissionDeny)
+			return p.respondOrFallback(PermissionDeny)
 		case key.Matches(msg, p.keyMap.ToggleDiffMode):
 			if p.hasDiffView() {
 				newMode := !p.isSplitMode()
@@ -337,8 +488,12 @@ func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 		p.hoverButton = p.buttonAt(msg.X, msg.Y)
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft {
+			if index, ok := p.fileAt(msg.X, msg.Y); ok {
+				p.selectFile(index)
+				return nil
+			}
 			if index := p.buttonAt(msg.X, msg.Y); index >= 0 {
-				return p.respond(permissionOptions[index].action)
+				return p.respondOption(p.optionsList()[index])
 			}
 		}
 	case common.CoalescedWheelMsg:
@@ -365,12 +520,13 @@ func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 }
 
 func (p *Permissions) selectCurrentOption() tea.Msg {
-	if p.selectedOption < 0 || p.selectedOption >= len(permissionOptions) {
+	options := p.optionsList()
+	if p.selectedOption < 0 || p.selectedOption >= len(options) {
 		// Only reachable through a bug, and refusing is the safe way to
 		// be wrong.
-		return p.respond(PermissionDeny)
+		return p.respondOrFallback(PermissionDeny)
 	}
-	return p.respond(permissionOptions[p.selectedOption].action)
+	return p.respondOption(options[p.selectedOption])
 }
 
 func (p *Permissions) respond(action PermissionAction) tea.Msg {
@@ -380,12 +536,84 @@ func (p *Permissions) respond(action PermissionAction) tea.Msg {
 	}
 }
 
+// respondOption answers with one specific button, carrying the agent's
+// option ID when there is one.
+func (p *Permissions) respondOption(option permissionOption) tea.Msg {
+	return ActionPermissionResponse{
+		Permission: p.permission,
+		Action:     option.action,
+		OptionID:   option.optionID,
+	}
+}
+
+// respondAction answers with the first displayed option that has the given
+// semantic action, or nil when the agent offered no such option.
+func (p *Permissions) respondAction(action PermissionAction) tea.Msg {
+	for _, option := range p.optionsList() {
+		if option.action == action {
+			return p.respondOption(option)
+		}
+	}
+	return nil
+}
+
+// respondOrFallback answers with a matching displayed option, falling back
+// to a binary decision when the agent did not advertise one. Escape and
+// deny use it so the dialog can always be dismissed.
+func (p *Permissions) respondOrFallback(action PermissionAction) tea.Msg {
+	if msg := p.respondAction(action); msg != nil {
+		return msg
+	}
+	return p.respond(action)
+}
+
 func (p *Permissions) hasDiffView() bool {
+	if len(p.files) > 0 {
+		return true
+	}
 	switch p.permission.ToolName {
 	case tools.EditToolName, tools.WriteToolName, tools.MultiEditToolName:
 		return true
 	}
 	return false
+}
+
+// hasToolCallContent reports whether the agent sent content worth showing
+// before approval.
+func (p *Permissions) hasToolCallContent() bool {
+	return p.permission.ToolCall != nil && len(p.permission.ToolCall.Content) > 0
+}
+
+// selectFile moves the diff viewport to another file, wrapping around.
+// It reports whether the selection changed; a single-file request has
+// nowhere to go.
+func (p *Permissions) selectFile(index int) bool {
+	if len(p.files) < 2 {
+		return false
+	}
+	index = ((index % len(p.files)) + len(p.files)) % len(p.files)
+	if index == p.selectedFile {
+		return false
+	}
+	p.selectedFile = index
+	p.diffXOffset = 0
+	p.unifiedDiffContent = ""
+	p.splitDiffContent = ""
+	p.viewportDirty = true
+	p.viewport.SetYOffset(0)
+	return true
+}
+
+// fileAt returns the file index under the given screen cell, using the
+// rectangles recorded by the last Draw.
+func (p *Permissions) fileAt(x, y int) (int, bool) {
+	point := image.Pt(x, y)
+	for _, hit := range p.fileRects {
+		if point.In(hit.rect) {
+			return hit.index, true
+		}
+	}
+	return 0, false
 }
 
 func (p *Permissions) isSplitMode() bool {
@@ -452,6 +680,11 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	contentWidth := p.calculateContentWidth(width)
 	header := p.renderHeader(contentWidth)
+	navigator, fileHits := p.renderFileNavigator(contentWidth)
+	navigatorHeight := 0
+	if navigator != "" {
+		navigatorHeight = 1 + lipgloss.Height(navigator)
+	}
 	buttons, buttonRects := p.layoutButtons(contentWidth, fullscreen)
 	// Pack the hints to the content width so they truncate cleanly instead
 	// of overflowing. The dialog frame supplies the padding, so this renders
@@ -465,7 +698,7 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	// scrollable viewport into whatever height the fixed chrome leaves.
 	renderedContent := p.renderContent(contentWidth)
 	contentHeight := lipgloss.Height(renderedContent)
-	fixedHeight := lipgloss.Height(header) + lipgloss.Height(buttons) +
+	fixedHeight := lipgloss.Height(header) + navigatorHeight + lipgloss.Height(buttons) +
 		lipgloss.Height(helpView) + dialogStyle.GetVerticalFrameSize() + layoutSpacingLines
 	availableHeight := p.contentViewportHeight(forceFullscreen, maxHeight, fixedHeight, contentHeight)
 
@@ -500,6 +733,9 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 
 	parts := []string{header}
+	if navigator != "" {
+		parts = append(parts, "", navigator)
+	}
 	if content != "" {
 		parts = append(parts, "", content)
 	}
@@ -515,9 +751,12 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		p.hoverButton = -1
 	}
 
-	// The button block sits below the header, the optional blank + content,
-	// and one blank separator.
+	// The button block sits below the header, the optional blank +
+	// navigator, the optional blank + content, and one blank separator.
 	buttonsOffset := lipgloss.Height(header)
+	if navigator != "" {
+		buttonsOffset += 1 + lipgloss.Height(navigator)
+	}
 	if content != "" {
 		buttonsOffset += 1 + lipgloss.Height(content)
 	}
@@ -532,6 +771,16 @@ func (p *Permissions) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	p.buttonRects = p.buttonRects[:0]
 	for _, rect := range buttonRects {
 		p.buttonRects = append(p.buttonRects, rect.Add(image.Pt(innerX, innerY+buttonsOffset)))
+	}
+	p.fileRects = p.fileRects[:0]
+	if navigator != "" {
+		navigatorOffset := lipgloss.Height(header) + 1
+		for _, hit := range fileHits {
+			p.fileRects = append(p.fileRects, fileHit{
+				index: hit.index,
+				rect:  hit.rect.Add(image.Pt(innerX, innerY+navigatorOffset)),
+			})
+		}
 	}
 
 	DrawCenterCursor(scr, area, rendered, nil)
@@ -644,6 +893,9 @@ func prettyName(name string) string {
 }
 
 func (p *Permissions) renderContent(width int) string {
+	if p.hasToolCallContent() {
+		return p.renderToolCallContent(width)
+	}
 	switch p.permission.ToolName {
 	case tools.BashToolName:
 		return p.renderBashContent(width)
@@ -664,6 +916,95 @@ func (p *Permissions) renderContent(width int) string {
 	default:
 		return p.renderDefaultContent(width)
 	}
+}
+
+// renderToolCallContent renders what the agent attached to the tool call:
+// text and terminal references, plus the selected file's diff. The file
+// navigator above this viewport chooses which diff is shown.
+func (p *Permissions) renderToolCallContent(width int) string {
+	var parts []string
+	var texts []string
+	for _, content := range p.permission.ToolCall.Content {
+		switch content.Type {
+		case permission.ToolCallContentText:
+			if text := strings.TrimSpace(content.Text); text != "" {
+				texts = append(texts, text)
+			}
+		case permission.ToolCallContentTerminal:
+			if content.TerminalID != "" {
+				texts = append(texts, "Terminal: "+content.TerminalID)
+			}
+		}
+	}
+	if len(texts) > 0 {
+		parts = append(parts, p.renderContentPanel(strings.Join(texts, "\n\n"), width))
+	}
+	if len(p.files) > 0 {
+		if p.selectedFile >= len(p.files) {
+			p.selectedFile = 0
+		}
+		file := p.files[p.selectedFile]
+		parts = append(parts, p.renderDiff(file.path, file.oldText, file.newText, width))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// renderFileNavigator renders the per-file rows shown above the diff, with
+// each file's +N/-M change counts. It returns the clickable rows it drew.
+// Only the files around the selection are shown once there are more than
+// [maxVisibleFileRows] of them.
+func (p *Permissions) renderFileNavigator(contentWidth int) (string, []fileHit) {
+	if len(p.files) < 2 {
+		return "", nil
+	}
+
+	t := p.com.Styles
+	visible := min(len(p.files), maxVisibleFileRows)
+	start := 0
+	if p.selectedFile >= visible {
+		start = p.selectedFile - visible + 1
+	}
+	if start+visible > len(p.files) {
+		start = len(p.files) - visible
+	}
+
+	lines := make([]string, 0, visible)
+	hits := make([]fileHit, 0, visible)
+	for i := start; i < start+visible; i++ {
+		file := p.files[i]
+		style := t.Dialog.NormalItem
+		if i == p.selectedFile {
+			style = t.Dialog.SelectedItem
+		}
+		marker := "  "
+		if i == p.selectedFile {
+			marker = "▸ "
+		}
+		additions := t.Files.Additions
+		deletions := t.Files.Deletions
+		if i == p.selectedFile {
+			// Keep the selected row's background continuous behind the
+			// differently colored counts.
+			additions = additions.Background(style.GetBackground())
+			deletions = deletions.Background(style.GetBackground())
+		}
+		counts := additions.Render(fmt.Sprintf("+%d", file.additions)) +
+			" " + deletions.Render(fmt.Sprintf("-%d", file.removals))
+
+		innerWidth := contentWidth - style.GetHorizontalFrameSize()
+		pathWidth := innerWidth - ansi.StringWidth(marker) - ansi.StringWidth(counts) - 1
+		path := ansi.Truncate(fsext.PrettyPath(file.path), max(pathWidth, 1), "…")
+		line := marker + path + " " + counts
+		line = ansi.Truncate(line, innerWidth, "…")
+		line += strings.Repeat(" ", max(0, innerWidth-ansi.StringWidth(line)))
+
+		lines = append(lines, style.Width(contentWidth).Render(line))
+		hits = append(hits, fileHit{
+			index: i,
+			rect:  image.Rect(0, len(lines)-1, contentWidth, len(lines)),
+		})
+	}
+	return strings.Join(lines, "\n"), hits
 }
 
 func (p *Permissions) renderBashContent(width int) string {
@@ -851,14 +1192,15 @@ func (p *Permissions) renderButtonGroup(spacing string) string {
 		approveStyles = &danger
 	}
 
-	parts := make([]string, len(permissionOptions))
-	for i, o := range permissionOptions {
+	options := p.optionsList()
+	parts := make([]string, len(options))
+	for i, o := range options {
 		st := t
 		if o.action != PermissionDeny {
 			st = approveStyles
 		}
 		text, underline := o.text, o.underlineIndex
-		if o.action == PermissionAllowForSession {
+		if o.action == PermissionAllowForSession && o.optionID == "" {
 			text, underline = p.sessionButtonLabel(o)
 		}
 		parts[i] = common.Button(st, common.ButtonOpts{
@@ -887,10 +1229,11 @@ func (p *Permissions) sessionButtonLabel(o permissionOption) (string, int) {
 // buttonOpts returns the render options for every permission button,
 // including the pointer hover state. It never changes selectedOption.
 func (p *Permissions) buttonOpts() []common.ButtonOpts {
-	opts := make([]common.ButtonOpts, len(permissionOptions))
-	for i, o := range permissionOptions {
+	options := p.optionsList()
+	opts := make([]common.ButtonOpts, len(options))
+	for i, o := range options {
 		text, underline := o.text, o.underlineIndex
-		if o.action == PermissionAllowForSession {
+		if o.action == PermissionAllowForSession && o.optionID == "" {
 			text, underline = p.sessionButtonLabel(o)
 		}
 		opts[i] = common.ButtonOpts{
@@ -908,7 +1251,8 @@ func (p *Permissions) buttonOpts() []common.ButtonOpts {
 // choice there.
 func (p *Permissions) buttonStyleFor(index int) *styles.Styles {
 	t := p.com.Styles
-	if p.permission.Danger != "" && permissionOptions[index].action != PermissionDeny {
+	options := p.optionsList()
+	if p.permission.Danger != "" && index < len(options) && options[index].action != PermissionDeny {
 		danger := *t
 		danger.Button.Focused = danger.Button.Negative
 		return &danger
@@ -989,6 +1333,10 @@ func (p *Permissions) ShortHelp() []key.Binding {
 		p.keyMap.Choose,
 		p.keyMap.Select,
 		p.keyMap.Close,
+	}
+
+	if len(p.files) > 1 {
+		bindings = append(bindings, p.keyMap.NextFile, p.keyMap.PrevFile)
 	}
 
 	if p.canScroll() {

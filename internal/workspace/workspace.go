@@ -133,6 +133,10 @@ type Workspace interface {
 	PermissionGrant(perm permission.PermissionRequest) bool
 	PermissionGrantPersistent(perm permission.PermissionRequest) bool
 	PermissionDeny(perm permission.PermissionRequest) bool
+	// PermissionSelectOption resolves a pending request with an exact
+	// option ID the agent advertised. PermissionGrant and PermissionDeny
+	// remain the fallback for agents that send no options.
+	PermissionSelectOption(perm permission.PermissionRequest, optionID string) bool
 	PermissionMode() permission.PermissionMode
 	PermissionSetMode(mode permission.PermissionMode)
 

@@ -105,6 +105,70 @@ type ModeChangedEvent struct {
 	Mode PermissionMode `json:"mode"`
 }
 
+// OptionKind describes what an agent-advertised permission option does. It
+// mirrors the ACP permission option kinds.
+type OptionKind string
+
+const (
+	// OptionKindAllowOnce allows the operation this time only.
+	OptionKindAllowOnce OptionKind = "allow_once"
+	// OptionKindAllowAlways allows the operation and remembers the choice.
+	OptionKindAllowAlways OptionKind = "allow_always"
+	// OptionKindRejectOnce rejects the operation this time only.
+	OptionKindRejectOnce OptionKind = "reject_once"
+	// OptionKindRejectAlways rejects the operation and remembers the choice.
+	OptionKindRejectAlways OptionKind = "reject_always"
+)
+
+// PermissionOption is one choice the agent offered for a permission
+// request. Agents may send their own labels and order, which the approval
+// dialog shows as-is; ID is what goes back on the wire.
+type PermissionOption struct {
+	ID   string     `json:"id"`
+	Name string     `json:"name"`
+	Kind OptionKind `json:"kind"`
+}
+
+// ToolCallContentKind identifies the kind of content carried by a tool
+// call and shown to the user before they approve it.
+type ToolCallContentKind string
+
+const (
+	// ToolCallContentText is a text block produced by the tool call.
+	ToolCallContentText ToolCallContentKind = "text"
+	// ToolCallContentDiff is a file modification shown as a diff.
+	ToolCallContentDiff ToolCallContentKind = "diff"
+	// ToolCallContentTerminal is a reference to a terminal created by the
+	// tool call.
+	ToolCallContentTerminal ToolCallContentKind = "terminal"
+)
+
+// ToolCallDiff is one file modification reported by an agent. OldText is
+// empty for a new file and NewText is empty for a deleted one.
+type ToolCallDiff struct {
+	Path    string `json:"path"`
+	OldText string `json:"old_text"`
+	NewText string `json:"new_text"`
+}
+
+// ToolCallContent is one piece of content attached to a tool call. Exactly
+// one of Text, Diff or TerminalID is set, according to Type.
+type ToolCallContent struct {
+	Type       ToolCallContentKind `json:"type"`
+	Text       string              `json:"text,omitempty"`
+	Diff       *ToolCallDiff       `json:"diff,omitempty"`
+	TerminalID string              `json:"terminal_id,omitempty"`
+}
+
+// ToolCall is the agent's tool-call data needed to review a permission
+// request before approving it. Content keeps the agent order so the review
+// view can move through multiple files.
+type ToolCall struct {
+	Title   string            `json:"title,omitempty"`
+	Kind    string            `json:"kind,omitempty"`
+	Content []ToolCallContent `json:"content,omitempty"`
+}
+
 type PermissionRequest struct {
 	ID          string `json:"id"`
 	SessionID   string `json:"session_id"`
@@ -118,6 +182,13 @@ type PermissionRequest struct {
 	// GrantKey narrows what a session grant covers. See
 	// [CreatePermissionRequest.GrantKey].
 	GrantKey string `json:"grant_key,omitempty"`
+	// Options are the choices the agent advertised for this request, in the
+	// agent's order. An empty slice means the agent sent none and the UI
+	// should fall back to its own allow/deny buttons.
+	Options []PermissionOption `json:"options,omitempty"`
+	// ToolCall carries the tool-call content the agent wants reviewed,
+	// including diffs of every file it intends to change.
+	ToolCall *ToolCall `json:"tool_call,omitempty"`
 }
 
 type Service interface {

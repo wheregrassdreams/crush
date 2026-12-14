@@ -100,6 +100,10 @@ type (
 	ActionPermissionResponse struct {
 		Permission permission.PermissionRequest
 		Action     PermissionAction
+		// OptionID is the exact agent-advertised option the user chose. It
+		// is empty when the agent sent no options and the dialog fell back
+		// to its own buttons.
+		OptionID string
 	}
 	// ActionRunCustomCommand is a message to run a custom command.
 	ActionRunCustomCommand struct {

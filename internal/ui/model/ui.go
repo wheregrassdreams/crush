@@ -2438,6 +2438,12 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, m.authenticate(msg.MethodID))
 	case dialog.ActionPermissionResponse:
 		m.dialog.CloseDialog(dialog.PermissionsID)
+		if msg.OptionID != "" {
+			// The agent told us what its options mean; send its exact ID
+			// instead of collapsing the choice back to allow/deny.
+			m.com.Workspace.PermissionSelectOption(msg.Permission, msg.OptionID)
+			break
+		}
 		switch msg.Action {
 		case dialog.PermissionAllow:
 			m.com.Workspace.PermissionGrant(msg.Permission)
