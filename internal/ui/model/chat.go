@@ -275,7 +275,11 @@ func (m *Chat) Draw(scr uv.Screen, area uv.Rectangle) {
 				Min: image.Point{X: area.Max.X - m.scrollbarCols(), Y: area.Min.Y},
 				Max: image.Point{X: area.Max.X, Y: area.Min.Y + geo.Height},
 			}
-			scrollbar := common.ScrollbarGeometryRows(m.com.Styles, geo, m.scrollbarHovered)
+			scrollbar := common.ScrollbarGeometryRows(
+				m.com.Styles,
+				geo,
+				common.ScrollbarStateFor(m.scrollbarHovered, m.scrollbarDragging),
+			)
 			uv.NewStyledString(scrollbar).Draw(scr, m.scrollbarArea)
 		}
 	}

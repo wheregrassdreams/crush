@@ -8,6 +8,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/styles"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,4 +183,88 @@ func TestSidebarScrollbarHover(t *testing.T) {
 
 	u.Update(tea.MouseMotionMsg(tea.Mouse{X: u.layout.main.Min.X + 2, Y: thumb.Y}))
 	require.False(t, u.sidebarScrollbarHovered)
+}
+
+// chatScrollbarThumbGlyph paints the chat's scrollbar and returns the glyph
+// in the middle row of the thumb.
+func chatScrollbarThumbGlyph(t *testing.T, u *UI) string {
+	t.Helper()
+
+	scr := uv.NewScreenBuffer(u.width, u.height)
+	u.chat.Draw(scr, u.layout.main)
+	area := u.chat.ScrollbarArea()
+	geo := u.chat.scrollbarGeo
+	require.True(t, geo.Visible())
+	cell := scr.CellAt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
+	require.NotNil(t, cell)
+	return cell.Content
+}
+
+func TestChatScrollbarDragGlyph(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.mouseHover = true
+	u.chat.ScrollToTop()
+	u.chat.ScrollBy(40)
+	u.View()
+
+	area := u.chat.ScrollbarArea()
+	geo := u.chat.scrollbarGeo
+	thumb := image.Pt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
+
+	require.Equal(t, styles.ScrollbarThumb, chatScrollbarThumbGlyph(t, u),
+		"the resting thumb is a thin centre line")
+
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
+	require.True(t, u.chat.scrollbarHovered)
+	require.Equal(t, styles.ScrollbarThumbHover, chatScrollbarThumbGlyph(t, u),
+		"hovering widens the thumb without moving it")
+
+	clickScrollbar(u, thumb)
+	require.True(t, u.chat.scrollbarDragging)
+	require.Equal(t, styles.ScrollbarThumbDrag, chatScrollbarThumbGlyph(t, u),
+		"dragging fills the thumb cell")
+
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: area.Min.X - 10, Y: 0, Button: tea.MouseLeft}))
+	require.False(t, u.chat.scrollbarDragging)
+	require.Equal(t, styles.ScrollbarThumbHover, chatScrollbarThumbGlyph(t, u),
+		"release reverts to the hover glyph while the pointer stays on the bar")
+}
+
+// sidebarScrollbarThumbGlyph paints the sidebar and returns the glyph in the
+// middle row of its scrollbar thumb.
+func sidebarScrollbarThumbGlyph(t *testing.T, u *UI) string {
+	t.Helper()
+
+	scr := uv.NewScreenBuffer(u.width, u.height)
+	u.drawSidebar(scr, u.layout.sidebar)
+	area := u.sidebarScrollbarArea
+	geo := u.sidebarScrollbarGeo
+	require.True(t, geo.Visible())
+	cell := scr.CellAt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
+	require.NotNil(t, cell)
+	return cell.Content
+}
+
+func TestSidebarScrollbarDragGlyph(t *testing.T) {
+	t.Parallel()
+
+	u := newSidebarScrollTestUI(t)
+	u.mouseHover = true
+	area := u.sidebarScrollbarArea
+	geo := u.sidebarScrollbarGeo
+	thumb := image.Pt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
+
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
+	require.True(t, u.sidebarScrollbarHovered)
+	require.Equal(t, styles.ScrollbarThumbHover, sidebarScrollbarThumbGlyph(t, u))
+
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: thumb.X, Y: thumb.Y, Button: tea.MouseLeft}))
+	require.True(t, u.sidebarScrollbarDragging)
+	require.Equal(t, styles.ScrollbarThumbDrag, sidebarScrollbarThumbGlyph(t, u))
+
+	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: area.Min.X - 5, Y: 0, Button: tea.MouseLeft}))
+	require.False(t, u.sidebarScrollbarDragging)
+	require.Equal(t, styles.ScrollbarThumbHover, sidebarScrollbarThumbGlyph(t, u))
 }

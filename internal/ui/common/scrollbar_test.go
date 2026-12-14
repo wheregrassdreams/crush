@@ -30,7 +30,7 @@ func TestNewScrollbarGeometry_Invisible(t *testing.T) {
 			require.True(t, g.Track().Empty())
 			require.True(t, g.Thumb().Empty())
 			sty := styles.CharmtonePantera()
-			require.Equal(t, "", ScrollbarGeometryRows(&sty, g, false))
+			require.Equal(t, "", ScrollbarGeometryRows(&sty, g, ScrollbarIdle))
 		})
 	}
 }
@@ -151,8 +151,81 @@ func TestScrollbar_StableRendering(t *testing.T) {
 	require.Len(t, lines, height)
 	require.Equal(t, styles.ScrollbarThumb, ansi.Strip(lines[height-1]))
 
-	// Hover only changes styling, never the glyphs or the row count.
+	// Hover swaps only the thumb glyph. The row count and the track rows
+	// stay byte-identical, so the bar's footprint cannot change.
 	hovered := ScrollbarHovered(&sty, height, content, viewport, 0, true)
-	require.Equal(t, height, len(strings.Split(hovered, "\n")))
-	require.Equal(t, ansi.Strip(rendered), ansi.Strip(hovered))
+	hoveredLines := strings.Split(hovered, "\n")
+	require.Len(t, hoveredLines, height)
+	for i, line := range hoveredLines {
+		if i < 2 {
+			require.Equal(t, styles.ScrollbarThumbHover, ansi.Strip(line))
+		} else {
+			require.Equal(t, styles.ScrollbarTrack, ansi.Strip(line))
+		}
+	}
+}
+
+// TestScrollbarStateGlyphs pins the three thumb glyphs: each must occupy
+// exactly one terminal cell, and no two states may share a glyph.
+func TestScrollbarStateGlyphs(t *testing.T) {
+	t.Parallel()
+
+	states := []struct {
+		name  string
+		state ScrollbarState
+		glyph string
+	}{
+		{name: "idle", state: ScrollbarIdle, glyph: styles.ScrollbarThumb},
+		{name: "hover", state: ScrollbarHover, glyph: styles.ScrollbarThumbHover},
+		{name: "drag", state: ScrollbarDrag, glyph: styles.ScrollbarThumbDrag},
+	}
+	seen := make(map[string]string, len(states))
+	for _, tt := range states {
+		require.Equal(t, tt.glyph, tt.state.glyph())
+		require.Equal(t, 1, ansi.StringWidth(tt.glyph),
+			"scrollbar glyph %q must stay one column wide", tt.glyph)
+		seen[tt.glyph] = tt.name
+	}
+	require.Len(t, seen, len(states), "idle, hover, and drag glyphs must be distinct")
+}
+
+// TestScrollbarGeometryRows_StateKeepsShape checks that state only swaps the
+// thumb glyph: height, column width, and track glyphs are identical.
+func TestScrollbarGeometryRows_StateKeepsShape(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	g := NewScrollbarGeometry(10, 40, 10, 0)
+	rendered := make(map[ScrollbarState][]string, 3)
+	for _, state := range []ScrollbarState{ScrollbarIdle, ScrollbarHover, ScrollbarDrag} {
+		lines := strings.Split(ScrollbarGeometryRows(&sty, g, state), "\n")
+		require.Len(t, lines, g.Height, "state %d must not change the bar height", state)
+		for _, line := range lines {
+			require.Equal(t, 1, ansi.StringWidth(line), "state %d must stay one column wide", state)
+		}
+		rendered[state] = lines
+	}
+
+	for row := range g.Height {
+		switch {
+		case g.ThumbContains(row):
+			require.Equal(t, styles.ScrollbarThumb, ansi.Strip(rendered[ScrollbarIdle][row]))
+			require.Equal(t, styles.ScrollbarThumbHover, ansi.Strip(rendered[ScrollbarHover][row]))
+			require.Equal(t, styles.ScrollbarThumbDrag, ansi.Strip(rendered[ScrollbarDrag][row]))
+		default:
+			for _, state := range []ScrollbarState{ScrollbarIdle, ScrollbarHover, ScrollbarDrag} {
+				require.Equal(t, styles.ScrollbarTrack, ansi.Strip(rendered[state][row]),
+					"track row %d must be unchanged in state %d", row, state)
+			}
+		}
+	}
+}
+
+func TestScrollbarStateFor_DragWinsOverHover(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, ScrollbarIdle, ScrollbarStateFor(false, false))
+	require.Equal(t, ScrollbarHover, ScrollbarStateFor(true, false))
+	require.Equal(t, ScrollbarDrag, ScrollbarStateFor(false, true))
+	require.Equal(t, ScrollbarDrag, ScrollbarStateFor(true, true))
 }

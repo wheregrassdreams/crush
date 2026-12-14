@@ -125,29 +125,72 @@ func (g ScrollbarGeometry) PageDirection(y int) int {
 	}
 }
 
+// ScrollbarState is the pointer interaction state of a scrollbar thumb.
+// Every state paints a glyph that is exactly one cell wide, so switching
+// state never changes the bar's width or reflows the layout.
+type ScrollbarState int
+
+const (
+	// ScrollbarIdle is the resting thumb.
+	ScrollbarIdle ScrollbarState = iota
+	// ScrollbarHover is the thumb with the pointer over it, not dragging.
+	ScrollbarHover
+	// ScrollbarDrag is the thumb captured by an active drag.
+	ScrollbarDrag
+)
+
+// ScrollbarStateFor maps pointer flags to a scrollbar state. Dragging wins
+// over hover: a captured thumb keeps its drag affordance even while the
+// pointer is outside the bar.
+func ScrollbarStateFor(hovered, dragging bool) ScrollbarState {
+	if dragging {
+		return ScrollbarDrag
+	}
+	if hovered {
+		return ScrollbarHover
+	}
+	return ScrollbarIdle
+}
+
+// glyph returns the block element that fills the thumb cell for this state,
+// from a thin centre line (idle) to the full cell (drag).
+func (st ScrollbarState) glyph() string {
+	switch st {
+	case ScrollbarHover:
+		return styles.ScrollbarThumbHover
+	case ScrollbarDrag:
+		return styles.ScrollbarThumbDrag
+	default:
+		return styles.ScrollbarThumb
+	}
+}
+
 // Scrollbar renders a vertical scrollbar based on content and viewport size.
 // Returns an empty string if content fits within viewport (no scrolling needed).
 func Scrollbar(s *styles.Styles, height, contentSize, viewportSize, offset int) string {
-	return ScrollbarHovered(s, height, contentSize, viewportSize, offset, false)
+	return ScrollbarGeometryRows(s, NewScrollbarGeometry(height, contentSize, viewportSize, offset), ScrollbarIdle)
 }
 
 // ScrollbarHovered renders a scrollbar like [Scrollbar], using the hovered
 // thumb style when hovered is true so the pointer affordance is visible.
 func ScrollbarHovered(s *styles.Styles, height, contentSize, viewportSize, offset int, hovered bool) string {
-	return ScrollbarGeometryRows(s, NewScrollbarGeometry(height, contentSize, viewportSize, offset), hovered)
+	return ScrollbarGeometryRows(s, NewScrollbarGeometry(height, contentSize, viewportSize, offset), ScrollbarStateFor(hovered, false))
 }
 
 // ScrollbarGeometryRows renders a scrollbar from precomputed geometry, so a
 // caller that also hit-tests the same frame paints and tests identical rows.
-func ScrollbarGeometryRows(s *styles.Styles, g ScrollbarGeometry, hovered bool) string {
+// The state only swaps the thumb glyph and its colour: the number of rows
+// and columns is identical in every state.
+func ScrollbarGeometryRows(s *styles.Styles, g ScrollbarGeometry, state ScrollbarState) string {
 	if !g.Visible() {
 		return ""
 	}
 
 	thumbStyle := s.Dialog.ScrollbarThumb
-	if hovered {
+	if state != ScrollbarIdle {
 		thumbStyle = s.Dialog.ScrollbarThumbHover
 	}
+	thumb := state.glyph()
 
 	var sb strings.Builder
 	for i := range g.Height {
@@ -155,7 +198,7 @@ func ScrollbarGeometryRows(s *styles.Styles, g ScrollbarGeometry, hovered bool) 
 			sb.WriteString("\n")
 		}
 		if g.ThumbContains(i) {
-			sb.WriteString(thumbStyle.Render(styles.ScrollbarThumb))
+			sb.WriteString(thumbStyle.Render(thumb))
 		} else {
 			sb.WriteString(s.Dialog.ScrollbarTrack.Render(styles.ScrollbarTrack))
 		}

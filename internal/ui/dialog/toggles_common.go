@@ -48,7 +48,7 @@ func joinToggleRows(t *styles.Styles, rows []string, geo common.ScrollbarGeometr
 	// Compose line by line instead of a block-level JoinHorizontal: the
 	// scrollbar string splits into exactly len(rows) lines, so pairing
 	// them keeps every row's track glyph on the same line.
-	scroll := common.ScrollbarGeometryRows(t, geo, hovered)
+	scroll := common.ScrollbarGeometryRows(t, geo, common.ScrollbarStateFor(hovered, false))
 	scrollLines := strings.Split(scroll, "\n")
 	var b strings.Builder
 	for i, row := range rows {

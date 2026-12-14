@@ -182,7 +182,11 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 				Min: image.Point{X: area.Max.X - 1, Y: contentRect.Min.Y},
 				Max: image.Point{X: area.Max.X, Y: contentRect.Min.Y + geo.Height},
 			}
-			scrollbar := common.ScrollbarGeometryRows(m.com.Styles, geo, m.sidebarScrollbarHovered)
+			scrollbar := common.ScrollbarGeometryRows(
+				m.com.Styles,
+				geo,
+				common.ScrollbarStateFor(m.sidebarScrollbarHovered, m.sidebarScrollbarDragging),
+			)
 			uv.NewStyledString(scrollbar).Draw(scr, m.sidebarScrollbarArea)
 		}
 	}

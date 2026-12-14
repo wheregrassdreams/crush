@@ -260,7 +260,7 @@ type ListRegion struct {
 // painted rows. It is the interactive counterpart of [joinScrollbar].
 func (r *ListRegion) JoinScrollbar(t *styles.Styles, view string, height, contentSize, viewportSize, offset int) string {
 	r.geo = common.NewScrollbarGeometry(height, contentSize, viewportSize, offset)
-	if sb := common.ScrollbarGeometryRows(t, r.geo, r.hovered); sb != "" {
+	if sb := common.ScrollbarGeometryRows(t, r.geo, common.ScrollbarStateFor(r.hovered, r.dragging)); sb != "" {
 		return lipgloss.JoinHorizontal(lipgloss.Top, view, sb)
 	}
 	return view
