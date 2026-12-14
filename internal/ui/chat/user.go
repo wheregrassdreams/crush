@@ -35,6 +35,9 @@ type UserMessageItem struct {
 	imageSupport *fimage.ImageSupport
 	imageRegions []ImageRegion
 	imageHover   int
+	// hovered is the pointer-hover state. It shares the focused prefix
+	// geometry, so highlighting a card does not change its size.
+	hovered bool
 }
 
 // newAttachmentRenderer builds the renderer user messages use to draw their
@@ -63,6 +66,23 @@ func NewUserMessageItem(sty *styles.Styles, message *message.Message, attachment
 	}
 	return m
 }
+
+// SetHovered implements [Hoverable]. The hovered card gets the same
+// left-accent geometry as the focused one, so it does not reflow.
+func (m *UserMessageItem) SetHovered(hovered bool) bool {
+	if m.hovered == hovered {
+		return false
+	}
+	m.hovered = hovered
+	m.Bump()
+	return true
+}
+
+// HoverInfo implements [Hoverable]. A message has no tooltip: the accent is
+// the whole affordance, and a tooltip on every message would be noise.
+func (m *UserMessageItem) HoverInfo() HoverInfo { return HoverInfo{} }
+
+var _ Hoverable = (*UserMessageItem)(nil)
 
 // Message returns the message the item renders.
 func (m *UserMessageItem) Message() *message.Message {
@@ -155,7 +175,10 @@ func (m *UserMessageItem) Render(width int) string {
 	useCache := !m.isHighlighted()
 	var key uint64
 	if m.focused {
-		key = 1
+		key |= 1
+	}
+	if m.hovered {
+		key |= 2
 	}
 	if useCache {
 		if cached, ok := m.getCachedPrefixedRender(width, key); ok {
@@ -163,9 +186,12 @@ func (m *UserMessageItem) Render(width int) string {
 		}
 	}
 	var prefix string
-	if m.focused {
+	switch {
+	case m.focused:
 		prefix = m.sty.Messages.UserFocused.Render()
-	} else {
+	case m.hovered:
+		prefix = m.sty.Messages.UserHovered.Render()
+	default:
 		prefix = m.sty.Messages.UserBlurred.Render()
 	}
 	lines := strings.Split(m.RawRender(width), "\n")

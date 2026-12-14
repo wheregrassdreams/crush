@@ -217,3 +217,56 @@ func newToolWithContent(t *testing.T, u *UI, id, content string) chat.ToolMessag
 	)
 	return item
 }
+
+// TestChatNonLeftClickDoesNotSelect guards the transcript's button filter: a
+// right or middle click must not start a text selection or expansion.
+func TestChatNonLeftClickDoesNotSelect(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.chat.SetMessages(focusTestItem("a"), focusTestItem("b"))
+	u.updateLayoutAndSize()
+	u.chat.ScrollToTop()
+
+	point := image.Pt(u.layout.main.Min.X+2, u.layout.main.Min.Y+2)
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseRight}))
+	require.Equal(t, -1, u.chat.Selected(), "a right click must not select a message")
+	require.False(t, u.chat.IsDragging(), "a right click must not start a selection drag")
+}
+
+// TestChatDragAtTopEdgeAutoScrolls checks the drag edge test uses chat-local
+// rows. The chat starts below the header, so comparing screen Y with the
+// chat height made the top edge unreachable outside compact mode.
+func TestChatDragAtTopEdgeAutoScrolls(t *testing.T) {
+	t.Parallel()
+
+	u := newFrameTestUI(t)
+	u.updateLayoutAndSize()
+	require.Greater(t, u.layout.main.Min.Y, 0, "the chat must not start at screen row 0")
+
+	u.chat.ScrollToBottom()
+	u.chat.ScrollBy(-20)
+	beforeIdx, beforeLine := u.chat.list.ScrollPosition()
+
+	// Find a visible, selectable row instead of assuming the first rows
+	// are not a list gap or a partial item.
+	localY := -1
+	for y := range u.chat.Height() {
+		if idx, _ := u.chat.list.ItemIndexAtPosition(2, y); idx >= 0 && u.chat.isSelectable(idx) {
+			localY = y
+			break
+		}
+	}
+	require.GreaterOrEqual(t, localY, 0, "the transcript must show a selectable row")
+
+	point := image.Pt(u.layout.main.Min.X+2, u.layout.main.Min.Y+localY)
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseLeft}))
+	require.True(t, u.chat.IsDragging(), "the click must start a selection drag")
+
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: point.X, Y: u.layout.main.Min.Y}))
+	afterIdx, afterLine := u.chat.list.ScrollPosition()
+	require.True(t,
+		afterIdx < beforeIdx || (afterIdx == beforeIdx && afterLine < beforeLine),
+		"dragging to the chat's top row must scroll up, got %v -> %v",
+		[2]int{beforeIdx, beforeLine}, [2]int{afterIdx, afterLine})
+}

@@ -1227,7 +1227,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Adjust for chat area position
 			x -= m.layout.main.Min.X
 			y -= m.layout.main.Min.Y
-			if !image.Pt(msg.X, msg.Y).In(m.layout.sidebar) {
+			if msg.Button == tea.MouseLeft && !image.Pt(msg.X, msg.Y).In(m.layout.sidebar) {
 				if handled, cmd := m.chat.HandleMouseDown(x, y); handled {
 					m.lastClickTime = time.Now()
 					if cmd != nil {
@@ -1280,13 +1280,18 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// active to prevent accidental scrolling while hovering
 				// over question forms or other inline components.
 				if m.activeInline == nil || m.focus != uiFocusEditor {
-					if msg.Y <= 0 {
+					// msg.Y is a screen row; the chat's height is local.
+					// Comparing the two directly put the top edge at
+					// screen row 0 instead of the top of the chat, so
+					// upward auto-scroll never fired outside compact mode.
+					localY := msg.Y - m.layout.main.Min.Y
+					if localY <= 0 {
 						m.chat.ScrollBy(-1)
 						if !m.chat.SelectedItemInView() {
 							m.chat.SelectPrev()
 							m.chat.ScrollToSelected()
 						}
-					} else if msg.Y >= m.chat.Height()-1 {
+					} else if localY >= m.chat.Height()-1 {
 						m.chat.ScrollBy(1)
 						if !m.chat.SelectedItemInView() {
 							m.chat.SelectNext()

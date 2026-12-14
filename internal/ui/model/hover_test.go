@@ -258,3 +258,38 @@ func TestTooltipOriginClampedToEdges(t *testing.T) {
 	// top-left corner instead of running off the frame.
 	require.Equal(t, image.Pt(5, 3), tooltipOrigin(image.Pt(30, 15), 100, 30, area))
 }
+
+// TestChatHoverMessageCards checks the transcript's own message cards, not
+// just tool cards, become hover targets. They draw an accent but no tooltip.
+func TestChatHoverMessageCards(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	user := chat.NewUserMessageItem(u.com.Styles, &message.Message{
+		ID:    "user-1",
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "hello"}},
+	}, nil)
+	assistant := chat.NewAssistantMessageItem(u.com.Styles, &message.Message{
+		ID:    "assistant-1",
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "hello back"}},
+	})
+
+	u.chat.SetSize(80, 40)
+	u.chat.SetMessages(user, assistant)
+
+	require.True(t, u.chat.SetHover(2, 0), "entering a message card changes the target")
+	require.Equal(t, "user-1", u.chat.HoverTargetID())
+
+	_, ok := u.chat.HoverTooltip(80)
+	require.False(t, ok, "message cards use the accent, not a tooltip")
+
+	// Move onto the assistant card.
+	require.True(t, u.chat.SetHover(2, 2))
+	require.Equal(t, "assistant-1", u.chat.HoverTargetID())
+
+	// Leaving the transcript clears the target.
+	require.True(t, u.chat.SetHover(2, u.chat.Height()))
+	require.Empty(t, u.chat.HoverTargetID())
+}

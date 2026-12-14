@@ -267,9 +267,15 @@ type AssistantMessageItem struct {
 	imageRegions        []ImageRegion
 	// imageHover is the image index under the pointer, or -1.
 	imageHover int
+	// hovered is the pointer-hover state. It shares the focused prefix
+	// geometry, so highlighting a card does not change its size.
+	hovered bool
 }
 
-var _ Expandable = (*AssistantMessageItem)(nil)
+var (
+	_ Expandable = (*AssistantMessageItem)(nil)
+	_ Hoverable  = (*AssistantMessageItem)(nil)
+)
 
 // NewAssistantMessageItem creates a new AssistantMessageItem.
 func NewAssistantMessageItem(sty *styles.Styles, message *message.Message, opts ...ItemOptions) MessageItem {
@@ -391,13 +397,17 @@ func (a *AssistantMessageItem) Render(width int) string {
 		}
 	}
 	focused := a.sty.Messages.AssistantFocused.Render()
+	hovered := a.sty.Messages.AssistantHovered.Render()
 	blurred := a.sty.Messages.AssistantBlurred.Render()
 	rendered := a.RawRender(width)
 	lines := strings.Split(rendered, "\n")
 	for i, line := range lines {
-		if a.focused {
+		switch {
+		case a.focused:
 			lines[i] = focused + line
-		} else {
+		case a.hovered:
+			lines[i] = hovered + line
+		default:
 			lines[i] = blurred + line
 		}
 	}
@@ -441,11 +451,14 @@ func (a *AssistantMessageItem) prefixCacheKey(cappedWidth int) uint64 {
 	writeU64(imgExtra)
 	writeU64(a.compositionKey())
 	fingerprint := h.Sum64()
-	var focusBit uint64
+	var stateBits uint64
 	if a.focused {
-		focusBit = 1
+		stateBits |= 1
 	}
-	return (fingerprint &^ 1) | focusBit
+	if a.hovered {
+		stateBits |= 2
+	}
+	return (fingerprint &^ 3) | stateBits
 }
 
 // compositionKey hashes the inputs to renderMessageContent's structural
@@ -1098,6 +1111,21 @@ func (a *AssistantMessageItem) tailWindowWouldTruncate() bool {
 	lineCount := 1 + strings.Count(a.message.ReasoningContent().Thinking, "\n")
 	return lineCount > maxExpandedThinkingTailLines
 }
+
+// SetHovered implements [Hoverable]. The hovered card gets the same
+// left-accent geometry as the focused one, so it does not reflow.
+func (a *AssistantMessageItem) SetHovered(hovered bool) bool {
+	if a.hovered == hovered {
+		return false
+	}
+	a.hovered = hovered
+	a.Bump()
+	return true
+}
+
+// HoverInfo implements [Hoverable]. A message has no tooltip: the accent is
+// the whole affordance, and a tooltip on every message would be noise.
+func (a *AssistantMessageItem) HoverInfo() HoverInfo { return HoverInfo{} }
 
 // HandleMouseClick implements MouseClickable. It signals (via a true return)
 // that the click lies on the thinking box so the caller can invoke
