@@ -64,6 +64,16 @@ Known ACP/DSH constraints (not backlog bugs):
    lead reviews conflicts rather than letting agents edit the same file
    concurrently.
 
+## Adapter architecture
+
+[ACP_AGENT_ADAPTERS.md](ACP_AGENT_ADAPTERS.md) records what Orca and t3code
+learned running many agents, and the decisions that follow here: an
+ACP-pessimistic base plus a negotiated capability set, tri-state
+version-scoped capabilities instead of agent-name checks, a flavor layer with
+an explicit allowed surface, an action→strategy policy table, and one
+event/item fold shared by live turns and replay. Its first two slices (P0-6,
+P0-7) are the highest-leverage step and unblock the rest.
+
 ## Backlog
 
 ### P0 — correctness and durability
@@ -101,6 +111,20 @@ Known ACP/DSH constraints (not backlog bugs):
 | P2-6 | `!` command risk warning | M | — | Conservative analyzer highlights destructive commands before execution; no hard block. |
 | P2-7 | Searchable context help | M | — | Grouped, filterable help dialog; status bar still shows short help. |
 | P2-8 | `@` tree view | S | — | Tab swaps fuzzy list and project tree while preserving query and selection. |
+
+### Planned adapter slices
+
+Planned, not in flight; IDs continue the numbering above and map one-to-one to
+the implementation sequence in
+[ACP_AGENT_ADAPTERS.md](ACP_AGENT_ADAPTERS.md#implementation-sequence).
+
+| ID | Item | Effort | Depends on | Acceptance |
+| --- | --- | --- | --- | --- |
+| P0-6 | Capability set with provenance | M | — | Every capability carries value (advertised/denied/unknown), source and scope (`name@version`); existing bool call sites keep working; queue/steer read the set; no agent-name check can change an answer. |
+| P0-7 | Action→strategy policy table | M | P0-6 | Resume, fork, cancel, compact, queue, steer, prompt images and system prompt each resolve through one table; an unavailable strategy reports a reason instead of emulating a method. |
+| P1-9 | Flavor layer responsibilities | S | P0-6 | `agents.Profile` states its allowed and forbidden surface; a test proves hints cannot change the capability set. |
+| P1-10 | Single event/item fold | L | P0-6 | Turn-item taxonomy with stable IDs and order; live and replayed updates share it; the cache stores items; unknown update kinds stay visible. |
+| P2-9 | Client-hosted MCP tools | L | decision | One Crush-local tool reaches the agent through `mcpServers`, exposed only when the agent accepts stdio MCP; no protocol method invented. |
 
 ## Goal support (decision pending)
 
@@ -270,6 +294,9 @@ Dates are targets, not commitments. Each row is one integration batch.
 | Dec 20 | Agents and goals | P2-1, P1-5, P2-2 | Goal decision confirmed (A or C) and scoped into slices; discovery done; child sessions openable. |
 | Dec 21 | Polish | P2-3, P2-4, P2-5 | Failure expansion, priorities, terminal title. |
 | Dec 22 | Frontier | P2-6, P2-7, P2-8 | Bang warnings, searchable help, unified `@`. |
+
+The planned adapter slices (P0-6, P0-7, P1-9, P1-10, P2-9) have no window
+yet; P0-6 and P0-7 slot in once the Dec 19 batch frees capacity.
 
 If capacity is short, drop in this order: P2-8, P2-7, P2-2, P2-1.
 
