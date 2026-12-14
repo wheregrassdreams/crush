@@ -44,6 +44,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/dialog"
 	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	"github.com/charmbracelet/crush/internal/ui/logo"
+	"github.com/charmbracelet/crush/internal/ui/mouse"
 	"github.com/charmbracelet/crush/internal/ui/notification"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
@@ -243,6 +244,10 @@ type UI struct {
 	// completionsArea is the @ popup's screen rectangle, refreshed on every
 	// Draw so hover, wheel and click can be mapped back to a row.
 	completionsArea image.Rectangle
+	// mouseRouter holds the pointer targets of the last painted frame, in
+	// paint order. Only the surfaces migrated onto it are registered; the
+	// rest keep using the legacy mouse handlers.
+	mouseRouter *mouse.Router
 
 	focus uiFocusState
 	state uiState
@@ -559,6 +564,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		completions:         comp,
 		attachments:         attachments,
 		todoSpinner:         todoSpinner,
+		mouseRouter:         mouse.NewRouter(),
 		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
 		notifyBackend:       notification.NoopBackend{},
 		notifyWindowFocused: true,
@@ -1151,6 +1157,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handle delayed single-click action (e.g., expansion).
 		m.chat.HandleDelayedClick(msg)
 	case tea.MouseClickMsg:
+		// Migrated surfaces (modal, popup, pill, sidebar rows) get first
+		// refusal from the z-ordered router; an opaque modal claims clicks
+		// anywhere so nothing underneath reacts to them.
+		if handled, cmd := m.router().Press(tea.Mouse(msg)); handled {
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 		// Pass mouse events to dialogs first if any are open.
 		if m.dialog.HasDialogs() {
 			if cmd := m.handleDialogMsg(msg); cmd != nil {
@@ -1201,7 +1217,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Route clicks to inline editors that support mouse interaction.
-		if m.activeInline != nil {
+		// Only the left button activates a button or starts a selection;
+		// right and middle belong to the transcript context menu.
+		if m.activeInline != nil && isLeftClick(msg.Button) {
 			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok &&
 				selectable.HandleMouseDown(msg.X, msg.Y) {
 				return m, tea.Batch(cmds...)
@@ -1224,8 +1242,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		if cmd := m.handleClickFocus(msg); cmd != nil {
-			cmds = append(cmds, cmd)
+		// Focus follows the left button only: a right or middle click must
+		// not pull keyboard focus out of the editor or chat.
+		if isLeftClick(msg.Button) {
+			if cmd := m.handleClickFocus(msg); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 
 		// Check if the click landed in the attachment band: a remove
@@ -1272,6 +1294,25 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMotionMsg:
+		// A router-captured press owns its drag, even across regions.
+		if m.router().Drag(tea.Mouse(msg)) {
+			return m, tea.Batch(cmds...)
+		}
+
+		// Hover over a migrated region replaces the legacy chat hover
+		// handling for that cell. An opaque region (an open modal) also
+		// claims the motion, so nothing beneath it highlights. An active
+		// selection drag owns the motion instead: routing it to hover would
+		// steal the drag from the chat or the textarea.
+		selecting := (m.chat != nil && m.chat.IsDragging()) ||
+			(m.activeInline == nil && m.textareaMouseSelecting)
+		wantsMotion := m.mouseHover || m.dialog.HasDialogs() || m.completionsOpen
+		if !selecting && wantsMotion {
+			if handled, _ := m.router().Motion(tea.Mouse(msg)); handled {
+				return m, tea.Batch(cmds...)
+			}
+		}
+
 		// Pass mouse events to dialogs first if any are open. Anything
 		// sitting under a dialog is no longer hoverable.
 		if m.dialog.HasDialogs() {
@@ -1363,6 +1404,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseReleaseMsg:
+		// End a press the router captured (the modal, popup, pill or a
+		// sidebar row) before the legacy paths see it.
+		if handled, cmd := m.router().Release(tea.Mouse(msg)); handled {
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 		// Pass mouse events to dialogs first if any are open.
 		if m.dialog.HasDialogs() {
 			m.dialog.Update(msg)
@@ -1409,6 +1459,24 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// hover highlight and tooltip no longer describe what is visible.
 		m.clearChatHover()
 
+		// Migrated surfaces (the modal, @ popup, jump-to-end pill) get the
+		// wheel first. The modal's full-screen opaque region is what keeps
+		// a wheel over it from scrolling the editor or chat behind it.
+		if handled, cmd := m.router().Wheel(msg.Mouse, msg.DeltaX, msg.DeltaY); handled {
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return m, tea.Batch(cmds...)
+		}
+
+		// Pass mouse events to dialogs first if any are open. This is also
+		// the fallback for a dialog that opened before the first Draw, so
+		// the wheel never reaches the inline editor under the overlay.
+		if m.dialog.HasDialogs() {
+			m.dialog.Update(msg)
+			return m, tea.Batch(cmds...)
+		}
+
 		// Route wheel events to active inline editor only when the
 		// mouse is over the editor area, so scrolling over the chat
 		// still scrolls the chat.
@@ -1417,12 +1485,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				we.HandleWheel(msg.DeltaX, msg.DeltaY)
 				return m, tea.Batch(cmds...)
 			}
-		}
-
-		// Pass mouse events to dialogs first if any are open.
-		if m.dialog.HasDialogs() {
-			m.dialog.Update(msg)
-			return m, tea.Batch(cmds...)
 		}
 
 		// The @ popup scrolls its own rows without moving the selection.
@@ -2000,6 +2062,13 @@ func (m *UI) takeLiveBangRun(msg message.Message) bool {
 	}
 	m.liveBangRuns[run]--
 	return true
+}
+
+// isLeftClick reports whether a click should activate a control or move
+// focus. Synthetic click messages without a button are treated as left, but
+// right and middle clicks never activate anything.
+func isLeftClick(button tea.MouseButton) bool {
+	return button == tea.MouseLeft || button == tea.MouseNone
 }
 
 func (m *UI) handleClickFocus(msg tea.MouseClickMsg) (cmd tea.Cmd) {
@@ -3358,6 +3427,11 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		})
 	}
 
+	// Publish this frame's pointer targets. The dialog region is pushed
+	// last, so its full-screen opaque rectangle is on top of every
+	// migrated surface below it.
+	m.registerMouseRegions(scr.Bounds())
+
 	// This needs to come last to overlay on top of everything. We always pass
 	// the full screen bounds because the dialogs will position themselves
 	// accordingly.
@@ -3427,6 +3501,194 @@ const hoverThrottle = 30 * time.Millisecond
 // events for chat hover.
 func (m *UI) wantsChatHover() bool {
 	return m.mouseHover && m.state == uiChat && m.chat != nil && m.chat.HasContent() && !m.dialog.HasDialogs()
+}
+
+// router returns the pointer router, creating it lazily for models built
+// directly in tests that bypass New.
+func (m *UI) router() *mouse.Router {
+	if m.mouseRouter == nil {
+		m.mouseRouter = mouse.NewRouter()
+	}
+	return m.mouseRouter
+}
+
+// viewMouseMode is the mouse reporting mode for the frame that was just
+// painted. It must run after Draw (or on a cache hit, after the previous
+// frame's regions were kept) so the mode reflects the regions on screen and
+// the terminal starts reporting hover in the same frame the popup appears.
+func (m *UI) viewMouseMode() tea.MouseMode {
+	wantsHover := m.wantsChatHover()
+	if m.mouseHover {
+		wantsHover = wantsHover || m.router().WantsHover() ||
+			(m.completionsOpen && m.completions != nil && m.completions.HasItems())
+	}
+	return mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover(), wantsHover)
+}
+
+// registerMouseRegions publishes the pointer targets of this frame in paint
+// order. Only the surfaces migrated to the router are registered; widgets
+// that still own their mouse handling (chat text selection, image regions,
+// question compositors) keep using the legacy paths.
+func (m *UI) registerMouseRegions(screen image.Rectangle) {
+	r := m.router()
+	r.BeginFrame()
+
+	if m.state == uiChat && !m.isCompact && m.hasSession() {
+		m.registerSidebarMouseRegions(r)
+	}
+
+	if m.state == uiChat && m.chat != nil && m.backToBottomVisible() {
+		r.Push(mouse.Region{
+			ID:   "back-to-bottom",
+			Rect: m.backToBottomArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setBackToBottomHover(!e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				m.clearChatHover()
+				m.chat.ClearMessageFocus()
+				m.chat.ScrollToBottom()
+				m.chat.SelectLast()
+				m.backToBottomHovered = false
+				m.invalidateFrames()
+				return nil
+			},
+		})
+	}
+
+	if m.completionsOpen && m.completions != nil && m.completions.HasItems() && !m.completionsArea.Empty() {
+		r.Push(mouse.Region{
+			ID:     "completions",
+			Rect:   m.completionsArea,
+			Opaque: true,
+			Hover: func(e mouse.HoverEvent) bool {
+				if e.Leave {
+					return m.completions.ClearHover()
+				}
+				return m.completions.HoverAt(e.Point.X, e.Point.Y)
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				if m.completions.SelectAt(e.Point.X, e.Point.Y) {
+					m.invalidateFrames()
+				}
+				return nil
+			},
+			Wheel: func(e mouse.Event) tea.Cmd {
+				m.completions.ScrollBy(int(e.DeltaY))
+				m.invalidateFrames()
+				return nil
+			},
+		})
+	}
+
+	if m.dialog.HasDialogs() {
+		// The front dialog is opaque over the whole screen: any click,
+		// wheel or hover that reaches it is consumed here, so nothing
+		// underneath the overlay can react to it.
+		r.Push(mouse.Region{
+			ID:      "dialog",
+			Rect:    screen,
+			Buttons: mouse.ButtonLeft | mouse.ButtonMiddle | mouse.ButtonRight,
+			Opaque:  true,
+			Hover: func(e mouse.HoverEvent) bool {
+				m.clearChatHover()
+				m.dialog.Update(tea.MouseMotionMsg(e.Mouse))
+				return false
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				return m.handleDialogMsg(tea.MouseClickMsg(e.Mouse))
+			},
+			Drag: func(e mouse.Event) {
+				m.clearChatHover()
+				m.dialog.Update(tea.MouseMotionMsg(e.Mouse))
+			},
+			Release: func(e mouse.Event) tea.Cmd {
+				m.dialog.Update(tea.MouseReleaseMsg(e.Mouse))
+				return nil
+			},
+			Wheel: func(e mouse.Event) tea.Cmd {
+				return m.handleDialogMsg(common.CoalescedWheelMsg{
+					Mouse:  e.Mouse,
+					DeltaX: e.DeltaX,
+					DeltaY: e.DeltaY,
+				})
+			},
+		})
+	}
+}
+
+// registerSidebarMouseRegions publishes the visible modified-file rows so
+// hover and clicks land on the row under the pointer without re-deriving the
+// virtual scroll geometry in the event handlers.
+func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
+	if m.sidebarContentRect.Empty() {
+		return
+	}
+	for i, row := range m.sidebarFileRows {
+		if i >= len(m.sessionFiles) {
+			break
+		}
+		line := row - m.sidebarOffset
+		if line < 0 || line >= m.sidebarContentRect.Dy() {
+			continue
+		}
+		y := m.sidebarContentRect.Min.Y + line
+		index := i
+		r.Push(mouse.Region{
+			ID:   "sidebar-file-" + strconv.Itoa(i),
+			Rect: image.Rect(m.sidebarContentRect.Min.X, y, m.sidebarContentRect.Max.X, y+1),
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setSidebarFileHover(index, e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				m.clearChatHover()
+				if m.chat != nil {
+					m.chat.ClearMessageFocus()
+				}
+				return m.openSessionFile(index)
+			},
+		})
+	}
+}
+
+// setBackToBottomHover updates the jump-to-end highlight, reporting whether
+// it changed. The chat hover is cleared when the pill takes over, matching
+// the legacy hover path.
+func (m *UI) setBackToBottomHover(hovered bool) bool {
+	changed := false
+	if hovered && m.chat != nil && m.chat.ClearHover() {
+		changed = true
+	}
+	if m.backToBottomHovered != hovered {
+		m.backToBottomHovered = hovered
+		changed = true
+	}
+	if changed {
+		m.invalidateFrames()
+	}
+	return changed
+}
+
+// setSidebarFileHover updates the highlighted modified-file row (1-based,
+// zero for none), reporting whether it changed.
+func (m *UI) setSidebarFileHover(index int, leave bool) bool {
+	changed := false
+	if m.chat != nil && m.chat.ClearHover() {
+		changed = true
+	}
+	m.lastHover = time.Time{}
+	hover := index + 1
+	if leave {
+		hover = 0
+	}
+	if hover != m.sidebarHoverFile {
+		m.sidebarHoverFile = hover
+		changed = true
+	}
+	if changed {
+		m.invalidateFrames()
+	}
+	return changed
 }
 
 // handleChatHover maps a motion event to a chat item and updates the hover
@@ -3628,7 +3890,6 @@ func (m *UI) View() tea.View {
 	if !m.isTransparent {
 		v.BackgroundColor = m.com.Styles.Background
 	}
-	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover(), m.wantsChatHover())
 	v.ReportFocus = m.caps.ReportFocusEvents
 	v.WindowTitle = "crush " + home.Short(m.com.Workspace.WorkingDir())
 
@@ -3637,6 +3898,9 @@ func (m *UI) View() tea.View {
 		if content, cursor, ok := m.frames.get(key); ok {
 			v.Content = content
 			v.Cursor = cursor
+			// Serve the mode from the regions kept by the frame this hit
+			// was rendered from; no Draw runs for a cached frame.
+			v.MouseMode = m.viewMouseMode()
 			m.applyTerminalStatus(&v)
 			return v
 		}
@@ -3644,6 +3908,9 @@ func (m *UI) View() tea.View {
 
 	canvas := uv.NewScreenBuffer(m.width, m.height)
 	v.Cursor = m.Draw(canvas, canvas.Bounds())
+	// Decide the reporting mode after Draw so it describes this frame's
+	// regions instead of lagging one frame behind.
+	v.MouseMode = m.viewMouseMode()
 
 	content := strings.ReplaceAll(canvas.Render(), "\r\n", "\n") // normalize newlines
 	contentLines := strings.Split(content, "\n")
