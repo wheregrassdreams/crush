@@ -679,6 +679,7 @@ type Styles struct {
 	Completions struct {
 		Normal  lipgloss.Style
 		Focused lipgloss.Style
+		Hovered lipgloss.Style
 		Match   lipgloss.Style
 	}
 

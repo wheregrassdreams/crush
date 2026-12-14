@@ -29,8 +29,7 @@ const (
 
 // SelectionMsg is sent when a completion is selected.
 type SelectionMsg[T any] struct {
-	Value    T
-	KeepOpen bool // If true, insert without closing.
+	Value T
 }
 
 // ClosedMsg is sent when the completions are closed.
@@ -60,6 +59,7 @@ type Completions struct {
 	// Styling
 	normalStyle  lipgloss.Style
 	focusedStyle lipgloss.Style
+	hoverStyle   lipgloss.Style
 	matchStyle   lipgloss.Style
 
 	allItems []list.FilterableItem
@@ -93,7 +93,7 @@ var namePriorityRules = []namePriorityRule{
 }
 
 // New creates a new completions component.
-func New(normalStyle, focusedStyle, matchStyle lipgloss.Style) *Completions {
+func New(normalStyle, focusedStyle, hoverStyle, matchStyle lipgloss.Style) *Completions {
 	l := list.NewFilterableList()
 	l.SetGap(0)
 	l.SetReverse(true)
@@ -103,6 +103,7 @@ func New(normalStyle, focusedStyle, matchStyle lipgloss.Style) *Completions {
 		list:         l,
 		normalStyle:  normalStyle,
 		focusedStyle: focusedStyle,
+		hoverStyle:   hoverStyle,
 		matchStyle:   matchStyle,
 	}
 }
@@ -110,14 +111,15 @@ func New(normalStyle, focusedStyle, matchStyle lipgloss.Style) *Completions {
 // SetStyles updates the styles used when rendering completion items.
 // Existing items are not restyled; subsequent SetItems calls pick up the
 // new styles.
-func (c *Completions) SetStyles(normalStyle, focusedStyle, matchStyle lipgloss.Style) {
+func (c *Completions) SetStyles(normalStyle, focusedStyle, hoverStyle, matchStyle lipgloss.Style) {
 	c.normalStyle = normalStyle
 	c.focusedStyle = focusedStyle
+	c.hoverStyle = hoverStyle
 	c.matchStyle = matchStyle
 	// Items loaded already copied the old styles.
 	for _, item := range c.allItems {
 		if ci, ok := item.(*CompletionItem); ok {
-			ci.setStyles(normalStyle, focusedStyle, matchStyle)
+			ci.setStyles(normalStyle, focusedStyle, hoverStyle, matchStyle)
 		}
 	}
 }
@@ -171,6 +173,7 @@ func (c *Completions) SetItems(files []FileCompletionValue) {
 			file,
 			c.normalStyle,
 			c.focusedStyle,
+			c.hoverStyle,
 			c.matchStyle,
 		)
 		items = append(items, item)
@@ -263,6 +266,46 @@ func hasPathSegment(pathLower, queryLower string) bool {
 	}), queryLower)
 }
 
+// HoverAt moves the pointer highlight to the row at viewport cell (x, y).
+// It reports whether the highlighted row changed.
+func (c *Completions) HoverAt(x, y int) bool {
+	if !c.open {
+		return false
+	}
+	return c.list.HoverAt(x, y)
+}
+
+// ClearHover removes the pointer highlight from the list. It reports whether
+// anything was highlighted.
+func (c *Completions) ClearHover() bool {
+	return c.list.ClearHover()
+}
+
+// ScrollBy moves the visible window by lines without moving the selected
+// row, so the wheel cannot change what Enter inserts. The list renders
+// bottom-up, so the direction is inverted from the pointer's.
+func (c *Completions) ScrollBy(lines int) {
+	if !c.open || lines == 0 {
+		return
+	}
+	c.list.ScrollBy(-lines)
+}
+
+// SelectAt selects the row at viewport cell (x, y) without inserting it.
+// Clicks only move the selection; Enter or Tab confirms.
+func (c *Completions) SelectAt(x, y int) bool {
+	if !c.open {
+		return false
+	}
+	index, _ := c.list.ItemIndexAtPosition(x, y)
+	if index < 0 {
+		return false
+	}
+	c.list.SetSelected(index)
+	c.list.ScrollToSelected()
+	return true
+}
+
 func (c *Completions) updateSize() {
 	items := c.filtered
 	start, end := c.list.VisibleItemIndices()
@@ -302,16 +345,8 @@ func (c *Completions) Update(msg tea.KeyPressMsg) (tea.Msg, bool) {
 		c.selectNext()
 		return nil, true
 
-	case key.Matches(msg, c.keyMap.UpInsert):
-		c.selectPrev()
-		return c.selectCurrent(true), true
-
-	case key.Matches(msg, c.keyMap.DownInsert):
-		c.selectNext()
-		return c.selectCurrent(true), true
-
 	case key.Matches(msg, c.keyMap.Select):
-		return c.selectCurrent(false), true
+		return c.selectCurrent(), true
 
 	case key.Matches(msg, c.keyMap.Cancel):
 		c.Close()
@@ -345,8 +380,9 @@ func (c *Completions) selectNext() {
 	c.list.ScrollToSelected()
 }
 
-// selectCurrent returns a command with the currently selected item.
-func (c *Completions) selectCurrent(keepOpen bool) tea.Msg {
+// selectCurrent returns the completion for the selected item and closes the
+// popup. Navigation keys only move the selection.
+func (c *Completions) selectCurrent() tea.Msg {
 	items := c.filtered
 	if len(items) == 0 {
 		return nil
@@ -362,16 +398,11 @@ func (c *Completions) selectCurrent(keepOpen bool) tea.Msg {
 		return nil
 	}
 
-	if !keepOpen {
-		c.open = false
-	}
+	c.open = false
 
 	switch item := item.Value().(type) {
 	case FileCompletionValue:
-		return SelectionMsg[FileCompletionValue]{
-			Value:    item,
-			KeepOpen: keepOpen,
-		}
+		return SelectionMsg[FileCompletionValue]{Value: item}
 	default:
 		return nil
 	}

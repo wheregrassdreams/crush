@@ -31,6 +31,7 @@ func newThemeTestUI(t testing.TB, cfg *config.Config) *UI {
 		completions: completions.New(
 			com.Styles.Completions.Normal,
 			com.Styles.Completions.Focused,
+			com.Styles.Completions.Hovered,
 			com.Styles.Completions.Match,
 		),
 		attachments: attachments.New(attachments.NewRenderer(com.Styles.Attachments), attachments.Keymap{

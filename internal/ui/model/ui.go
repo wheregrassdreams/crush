@@ -240,6 +240,9 @@ type UI struct {
 	// pointer over it so the pill can brighten without a chat hover.
 	backToBottomArea    image.Rectangle
 	backToBottomHovered bool
+	// completionsArea is the @ popup's screen rectangle, refreshed on every
+	// Draw so hover, wheel and click can be mapped back to a row.
+	completionsArea image.Rectangle
 
 	focus uiFocusState
 	state uiState
@@ -525,6 +528,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	comp := completions.New(
 		com.Styles.Completions.Normal,
 		com.Styles.Completions.Focused,
+		com.Styles.Completions.Hovered,
 		com.Styles.Completions.Match,
 	)
 
@@ -1161,6 +1165,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		// The @ popup selects the clicked row without inserting it.
+		if m.completionsOpen && msg.Button == tea.MouseLeft && image.Pt(msg.X, msg.Y).In(m.completionsArea) {
+			localX := msg.X - m.completionsArea.Min.X
+			localY := msg.Y - m.completionsArea.Min.Y
+			if m.completions.SelectAt(localX, localY) {
+				m.invalidateFrames()
+			}
+			return m, tea.Batch(cmds...)
+		}
+
 		// A click starts a selection/focus interaction; it is not hover.
 		// Drop the keyboard message cursor first: a click on a message
 		// re-establishes it on that item, a click elsewhere leaves none.
@@ -1264,6 +1278,21 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.clearChatHover()
 			m.dialog.Update(msg)
 			return m, tea.Batch(cmds...)
+		}
+
+		// The @ popup owns pointer motion over its rows.
+		if m.completionsOpen {
+			if image.Pt(msg.X, msg.Y).In(m.completionsArea) {
+				localX := msg.X - m.completionsArea.Min.X
+				localY := msg.Y - m.completionsArea.Min.Y
+				if m.completions.HoverAt(localX, localY) {
+					m.invalidateFrames()
+				}
+				return m, tea.Batch(cmds...)
+			}
+			if m.completions.ClearHover() {
+				m.invalidateFrames()
+			}
 		}
 
 		// Track hover position for inline editors.
@@ -1393,6 +1422,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Pass mouse events to dialogs first if any are open.
 		if m.dialog.HasDialogs() {
 			m.dialog.Update(msg)
+			return m, tea.Batch(cmds...)
+		}
+
+		// The @ popup scrolls its own rows without moving the selection.
+		if m.completionsOpen && image.Pt(msg.Mouse.X, msg.Mouse.Y).In(m.completionsArea) {
+			m.completions.ScrollBy(int(msg.DeltaY))
+			m.invalidateFrames()
 			return m, tea.Batch(cmds...)
 		}
 
@@ -2787,9 +2823,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					switch msg := msg.(type) {
 					case completions.SelectionMsg[completions.FileCompletionValue]:
 						cmds = append(cmds, m.insertFileCompletion(msg.Value.Path))
-						if !msg.KeepOpen {
-							m.closeCompletions()
-						}
+						m.closeCompletions()
 					case completions.ClosedMsg:
 						m.completionsOpen = false
 					}
@@ -3287,6 +3321,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	m.status.Draw(scr, layout.status)
 
 	// Draw completions popup if open
+	m.completionsArea = image.Rectangle{}
 	if m.completionsOpen && m.completions.HasItems() {
 		w, h := m.completions.Size()
 		x := m.completionsPositionStart.X
@@ -3299,11 +3334,9 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		x = max(0, x)
 		y = max(0, y+1) // Offset for attachments row
 
+		m.completionsArea = image.Rect(x, y, x+w, y+h)
 		completionsView := uv.NewStyledString(m.completions.Render())
-		completionsView.Draw(scr, image.Rectangle{
-			Min: image.Pt(x, y),
-			Max: image.Pt(x+w, y+h),
-		})
+		completionsView.Draw(scr, m.completionsArea)
 	}
 
 	// Debugging rendering (visually see when the tui rerenders)
@@ -4965,7 +4998,7 @@ func (m *UI) refreshStyles() {
 		m.cacheSidebarLogo(m.layout.sidebar.Dx())
 	}
 	m.textarea.SetStyles(t.Editor.Textarea)
-	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Match)
+	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Hovered, t.Completions.Match)
 	m.attachments.SetStyles(t.Attachments)
 	m.todoSpinner.Style = t.Pills.TodoSpinner
 	m.status.help.Styles = t.Help

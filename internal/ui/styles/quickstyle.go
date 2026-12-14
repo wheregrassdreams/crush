@@ -1311,6 +1311,7 @@ func quickStyle(o quickStyleOpts) Styles {
 	// Completions styles
 	s.Completions.Normal = base.Background(o.bgLessVisible).Foreground(o.fgBase)
 	s.Completions.Focused = base.Background(o.primary).Foreground(o.onPrimary)
+	s.Completions.Hovered = base.Background(o.bgMostVisible).Foreground(o.fgBase)
 	s.Completions.Match = base.Underline(true)
 
 	// Attachments styles

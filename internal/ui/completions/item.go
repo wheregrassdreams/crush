@@ -28,17 +28,20 @@ type CompletionItem struct {
 	// Styles
 	normalStyle  lipgloss.Style
 	focusedStyle lipgloss.Style
+	hoverStyle   lipgloss.Style
 	matchStyle   lipgloss.Style
+	hovered      bool
 }
 
 // NewCompletionItem creates a new completion item.
-func NewCompletionItem(text string, value any, normalStyle, focusedStyle, matchStyle lipgloss.Style) *CompletionItem {
+func NewCompletionItem(text string, value any, normalStyle, focusedStyle, hoverStyle, matchStyle lipgloss.Style) *CompletionItem {
 	return &CompletionItem{
 		Versioned:    list.NewVersioned(),
 		text:         text,
 		value:        value,
 		normalStyle:  normalStyle,
 		focusedStyle: focusedStyle,
+		hoverStyle:   hoverStyle,
 		matchStyle:   matchStyle,
 	}
 }
@@ -90,10 +93,22 @@ func (c *CompletionItem) SetFocused(focused bool) {
 	c.Bump()
 }
 
+// SetHovered implements [list.Hoverable]. Hover only changes the row tint;
+// it never changes the selected row.
+func (c *CompletionItem) SetHovered(hovered bool) {
+	if c.hovered == hovered {
+		return
+	}
+	c.cache = nil
+	c.hovered = hovered
+	c.Bump()
+}
+
 // setStyles replaces the item's styles and drops its cached renders.
-func (c *CompletionItem) setStyles(normalStyle, focusedStyle, matchStyle lipgloss.Style) {
+func (c *CompletionItem) setStyles(normalStyle, focusedStyle, hoverStyle, matchStyle lipgloss.Style) {
 	c.normalStyle = normalStyle
 	c.focusedStyle = focusedStyle
+	c.hoverStyle = hoverStyle
 	c.matchStyle = matchStyle
 	c.cache = nil
 	c.Bump()
@@ -104,9 +119,11 @@ func (c *CompletionItem) Render(width int) string {
 	return renderItem(
 		c.normalStyle,
 		c.focusedStyle,
+		c.hoverStyle,
 		c.matchStyle,
 		c.text,
 		c.focused,
+		c.hovered,
 		width,
 		c.cache,
 		&c.match,
@@ -114,9 +131,9 @@ func (c *CompletionItem) Render(width int) string {
 }
 
 func renderItem(
-	normalStyle, focusedStyle, matchStyle lipgloss.Style,
+	normalStyle, focusedStyle, hoverStyle, matchStyle lipgloss.Style,
 	text string,
-	focused bool,
+	focused, hovered bool,
 	width int,
 	cache map[int]string,
 	match *fuzzy.Match,
@@ -141,6 +158,9 @@ func renderItem(
 	// Otherwise a theme whose foreground matches the focused background
 	// (e.g. a monochrome green palette) renders matched text invisibly.
 	style := normalStyle
+	if hovered {
+		style = hoverStyle
+	}
 	matchStyle = matchStyle.Background(style.GetBackground())
 	if focused {
 		style = focusedStyle

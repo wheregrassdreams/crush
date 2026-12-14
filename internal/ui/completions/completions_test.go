@@ -1,9 +1,11 @@
 package completions
 
 import (
+	"fmt"
 	"io"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/sahilm/fuzzy"
@@ -13,7 +15,7 @@ import (
 func TestFilterPrefersExactBasenameStem(t *testing.T) {
 	t.Parallel()
 
-	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
 	c.SetItems([]FileCompletionValue{
 		{Path: "internal/ui/chat/search.go"},
 		{Path: "internal/ui/chat/user.go"},
@@ -32,7 +34,7 @@ func TestFilterPrefersExactBasenameStem(t *testing.T) {
 func TestFilterPrefersBasenamePrefix(t *testing.T) {
 	t.Parallel()
 
-	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
 	c.SetItems([]FileCompletionValue{
 		{Path: "internal/ui/chat/mcp.go"},
 		{Path: "internal/ui/model/chat.go"},
@@ -95,7 +97,7 @@ func TestNamePriorityTier(t *testing.T) {
 func TestFilterPrefersPathSegmentExact(t *testing.T) {
 	t.Parallel()
 
-	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
 	c.SetItems([]FileCompletionValue{
 		{Path: "internal/ui/model/xychat.go"},
 		{Path: "internal/ui/chat/mcp.go"},
@@ -130,7 +132,7 @@ func TestRenderItem_FocusedMatchUsesFocusedForeground(t *testing.T) {
 	match := lipgloss.NewStyle().Foreground(lipgloss.Color("#555555")).Underline(true)
 
 	item := NewCompletionItem("pricing_plans.go",
-		FileCompletionValue{Path: "pricing_plans.go"}, normal, focused, match)
+		FileCompletionValue{Path: "pricing_plans.go"}, normal, focused, focused, match)
 	item.SetMatch(fuzzy.Match{Str: "pricing_plans.go", MatchedIndexes: []int{0, 1, 2}})
 
 	// On the focused row the match highlight must not keep the match
@@ -153,8 +155,63 @@ func TestRenderItem_FocusedMatchUsesFocusedForeground(t *testing.T) {
 func TestOpenWithoutHostFiles(t *testing.T) {
 	t.Parallel()
 
-	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
 	msg, ok := c.Open(1, 10, nil)().(CompletionItemsLoadedMsg)
 	require.True(t, ok, "Open must still load filesystem completions")
 	require.NotNil(t, msg)
+}
+
+// TestNavigationKeysDoNotInsertCompletion guards the ctrl+n/p contract: they
+// move the selection and leave the popup open. Only Enter/Tab inserts.
+func TestNavigationKeysDoNotInsertCompletion(t *testing.T) {
+	t.Parallel()
+
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	c.SetItems([]FileCompletionValue{{Path: "a.go"}, {Path: "b.go"}})
+
+	msg, handled := c.Update(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
+	require.True(t, handled)
+	require.Nil(t, msg, "ctrl+n must not insert a completion")
+	require.True(t, c.IsOpen())
+	require.Equal(t, 1, c.list.Selected())
+
+	msg, handled = c.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	require.True(t, handled)
+	require.Nil(t, msg, "ctrl+p must not insert a completion")
+	require.True(t, c.IsOpen())
+	require.Equal(t, 0, c.list.Selected())
+
+	msg, handled = c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	require.True(t, handled)
+	selection, ok := msg.(SelectionMsg[FileCompletionValue])
+	require.True(t, ok, "Enter must select the hovered item")
+	require.Equal(t, "a.go", selection.Value.Path)
+	require.False(t, c.IsOpen())
+}
+
+// TestCompletionMouseHoverScrollAndClick covers the popup's pointer surface:
+// hover tints a row, the wheel scrolls the window, and a click moves the
+// selection without inserting.
+func TestCompletionMouseHoverScrollAndClick(t *testing.T) {
+	t.Parallel()
+
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	items := make([]FileCompletionValue, 20)
+	for i := range items {
+		items[i] = FileCompletionValue{Path: fmt.Sprintf("file-%02d.go", i)}
+	}
+	c.SetItems(items)
+
+	require.True(t, c.HoverAt(1, 0), "hover must land on a row")
+	require.NotNil(t, c.list.HoverItem())
+	require.True(t, c.ClearHover())
+
+	before := c.list.Offset()
+	c.ScrollBy(3)
+	require.Equal(t, before+3, c.list.Offset(), "the wheel scrolls without moving the selection")
+
+	selected := c.list.Selected()
+	require.True(t, c.SelectAt(1, 2), "a click selects the row under the pointer")
+	require.NotEqual(t, selected, c.list.Selected())
+	require.True(t, c.IsOpen(), "a click only selects; Enter inserts")
 }

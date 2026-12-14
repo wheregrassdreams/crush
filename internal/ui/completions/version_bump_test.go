@@ -24,6 +24,7 @@ func TestCompletionItem_MutatorsBumpVersion(t *testing.T) {
 			lipgloss.NewStyle(),
 			lipgloss.NewStyle(),
 			lipgloss.NewStyle(),
+			lipgloss.NewStyle(),
 		)
 	}
 
@@ -97,12 +98,12 @@ func TestCompletions_SetStylesRestylesLoadedItems(t *testing.T) {
 	newNormal := lipgloss.NewStyle().Foreground(lipgloss.Color("#aa0000"))
 	newFocused := lipgloss.NewStyle().Foreground(lipgloss.Color("#00aa00"))
 
-	c := New(normal, focused, match)
+	c := New(normal, focused, focused, match)
 	c.SetItems(files)
 	before := c.Render()
 
-	c.SetStyles(newNormal, newFocused, match)
-	fresh := New(newNormal, newFocused, match)
+	c.SetStyles(newNormal, newFocused, newFocused, match)
+	fresh := New(newNormal, newFocused, newFocused, match)
 	fresh.SetItems(files)
 	require.NotEqual(t, before, fresh.Render())
 	require.Equal(t, fresh.Render(), c.Render())
