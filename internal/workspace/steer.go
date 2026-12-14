@@ -7,7 +7,6 @@ import (
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
-	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -18,12 +17,15 @@ import (
 // queue. It does not create a new user message or a new assistant turn; the
 // agent is responsible for folding the steer into the running turn.
 func (w *ACPWorkspace) AgentSteer(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error {
-	obs := w.capabilitySet().Get(capability.Steer)
-	if obs.State != capability.Advertised {
-		return &capability.UnavailableError{
-			Capability:  capability.Steer,
-			Observation: obs,
-		}
+	strategy, err := w.Resolve(ActionSteer)
+	if err != nil {
+		return err
+	}
+	if strategy.Kind != StrategySteer {
+		// The table's client-queue fallback belongs to the queue admission
+		// path; a direct steer call must report the honest failure with the
+		// negotiated capability's provenance instead of emulating a steer.
+		return w.preferredUnavailable(ActionSteer, "")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -36,7 +38,11 @@ func (w *ACPWorkspace) AgentSteer(ctx context.Context, sessionID, prompt string,
 		return fmt.Errorf("steer session %s: no turn is in flight to steer", sessionID)
 	}
 
-	payload := buildPromptPayload(prompt, attachments, w.capabilitySet().Bool(capability.PromptImages))
+	images, err := w.resolveAction(ActionPromptImages, sessionID)
+	if err != nil {
+		images = Strategy{Kind: StrategyPromptImagePaths}
+	}
+	payload := buildPromptPayload(prompt, attachments, images)
 
 	if _, err := w.sendPrompt(ctx, acpsdk.PromptRequest{
 		SessionId: acpsdk.SessionId(sessionID),

@@ -29,14 +29,16 @@ type fakeConfigIO struct {
 	base     []acpsdk.SessionConfigOption
 	session  map[acpsdk.SessionId][]acpsdk.SessionConfigOption
 	newCalls int
+	newReqs  []acpsdk.NewSessionRequest
 	sets     []acpsdk.SetSessionConfigOptionRequest
 	setErr   error
 }
 
-func (f *fakeConfigIO) NewSession(context.Context, acpsdk.NewSessionRequest) (acpsdk.NewSessionResponse, error) {
+func (f *fakeConfigIO) NewSession(_ context.Context, req acpsdk.NewSessionRequest) (acpsdk.NewSessionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.newCalls++
+	f.newReqs = append(f.newReqs, req)
 	id := acpsdk.SessionId(fmt.Sprintf("session-%d", f.newCalls))
 	options := cloneSessionConfigOptions(f.base)
 	f.session[id] = options
@@ -76,6 +78,12 @@ func (f *fakeConfigIO) SetConfigOption(_ context.Context, req acpsdk.SetSessionC
 	return acpsdk.SetSessionConfigOptionResponse{
 		ConfigOptions: cloneSessionConfigOptions(options),
 	}, nil
+}
+
+func (f *fakeConfigIO) newRequests() []acpsdk.NewSessionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]acpsdk.NewSessionRequest(nil), f.newReqs...)
 }
 
 func (f *fakeConfigIO) setCalls() []acpsdk.SetSessionConfigOptionRequest {

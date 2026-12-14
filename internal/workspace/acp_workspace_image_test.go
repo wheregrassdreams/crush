@@ -146,7 +146,7 @@ func TestBuildPromptPayloadImages(t *testing.T) {
 	t.Parallel()
 
 	att := imageAttachment(t, "/tmp/red.png")
-	payload := buildPromptPayload("look at this", []message.Attachment{att}, true)
+	payload := buildPromptPayload("look at this", []message.Attachment{att}, Strategy{Kind: StrategyPromptImages})
 
 	require.Empty(t, payload.ImageFallbacks)
 	require.Equal(t, "look at this", payload.Text, "supported images must not degrade to @paths")
@@ -178,7 +178,7 @@ func TestBuildPromptPayloadImagesUnsupported(t *testing.T) {
 	t.Parallel()
 
 	att := imageAttachment(t, "/tmp/red.png")
-	payload := buildPromptPayload("look at this", []message.Attachment{att}, false)
+	payload := buildPromptPayload("look at this", []message.Attachment{att}, Strategy{Kind: StrategyPromptImagePaths})
 
 	require.Equal(t, 1, payload.ImageFallbacks)
 	require.Contains(t, payload.Text, "@"+att.FilePath)
@@ -194,7 +194,7 @@ func TestBuildPromptPayloadImageWithoutContent(t *testing.T) {
 	t.Parallel()
 
 	att := message.Attachment{FilePath: "/tmp/red.png", FileName: "red.png", MimeType: "image/png"}
-	payload := buildPromptPayload("x", []message.Attachment{att}, true)
+	payload := buildPromptPayload("x", []message.Attachment{att}, Strategy{Kind: StrategyPromptImages})
 
 	require.Equal(t, 1, payload.ImageFallbacks)
 	require.Len(t, payload.Blocks, 1)
@@ -213,7 +213,7 @@ func TestBuildPromptPayloadHugeUnknownMime(t *testing.T) {
 		MimeType: "application/x-unknown",
 		Content:  data,
 	}
-	payload := buildPromptPayload("huge", []message.Attachment{att}, true)
+	payload := buildPromptPayload("huge", []message.Attachment{att}, Strategy{Kind: StrategyPromptImages})
 
 	require.Len(t, payload.Blocks, 1)
 	require.Contains(t, payload.Text, "@"+att.FilePath)
@@ -231,7 +231,7 @@ func TestBuildPromptPayloadHugeImage(t *testing.T) {
 		MimeType: "image/png",
 		Content:  data,
 	}
-	payload := buildPromptPayload("huge", []message.Attachment{att}, true)
+	payload := buildPromptPayload("huge", []message.Attachment{att}, Strategy{Kind: StrategyPromptImages})
 
 	require.Len(t, payload.Blocks, 2)
 	require.NotNil(t, payload.Blocks[1].Image)

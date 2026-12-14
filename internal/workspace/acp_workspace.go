@@ -164,6 +164,8 @@ type ACPWorkspace struct {
 	sessionCaps map[string]capability.Set
 	// promptCall overrides the ACP client for session/prompt in tests.
 	promptCall promptCall
+	// cancelCall overrides the ACP client for session/cancel in tests.
+	cancelCall func(context.Context, acpsdk.CancelNotification) error
 
 	// bang runs the local `!` shell. It lives in the frontend: a bang
 	// command never reaches the agent, sends no session/prompt and asks no
@@ -173,6 +175,9 @@ type ACPWorkspace struct {
 	// promptWarnOnce keeps the "agent cannot take a system prompt" warning
 	// to one line per workspace instead of one per session.
 	promptWarnOnce sync.Once
+	// resumeWarnOnce keeps the "open as new" warning to one line per
+	// workspace when the agent can neither load nor resume a session.
+	resumeWarnOnce sync.Once
 
 	// agentName is the display name the agent reported during initialize.
 	agentName string
@@ -538,18 +543,8 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	}
 	// Context files are re-read on every session creation so edits to
 	// AGENTS.md and friends are picked up without a restart.
-	systemPromptSent := false
-	if prompt := w.systemPromptBlock(); prompt != "" {
-		if w.capabilitySet().Bool(capability.SystemPrompt) {
-			req.SystemPrompt = &acpsdk.SystemPrompt{
-				Mode:    acpsdk.SystemPromptModeAppend,
-				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
-			}
-			systemPromptSent = true
-		} else {
-			w.warnSystemPromptUnsupported()
-		}
-	}
+	systemPrompt, systemPromptSent := w.buildSystemPrompt("")
+	req.SystemPrompt = systemPrompt
 	client := w.configOptionClient()
 	if client == nil {
 		return session.Session{}, errors.New("ACP client is not running")
@@ -949,14 +944,16 @@ type promptPayload struct {
 }
 
 // buildPromptPayload translates a prompt and its attachments into ACP
-// content blocks. Image attachments become base64 ImageBlock blocks when the
-// agent advertised promptCapabilities.image; otherwise they keep the text
-// @path fallback so an agent with file access can still open them.
-func buildPromptPayload(prompt string, attachments []message.Attachment, imagesSupported bool) promptPayload {
+// content blocks according to the resolved prompt-images strategy. Image
+// attachments become base64 ImageBlock blocks when the strategy is
+// StrategyPromptImages; otherwise they keep the text @path fallback so an
+// agent with file access can still open them.
+func buildPromptPayload(prompt string, attachments []message.Attachment, strategy Strategy) promptPayload {
 	text := prompt
 	var imageBlocks []acpsdk.ContentBlock
 	var imageParts []message.ContentPart
 	fallbacks := 0
+	imagesSupported := strategy.Kind == StrategyPromptImages
 
 	for _, att := range attachments {
 		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
@@ -1027,11 +1024,12 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 
 	w.mu.Lock()
 	if w.busy[sessionID] {
-		// Branch on the negotiated queue capability (declared by this
-		// client and echoed by the agent). When it was advertised the agent
-		// owns queueing, so submit directly; otherwise hold the prompt in
-		// the client queue until the running turn returns.
-		if w.nativeQueueEnabled() {
+		// Resolve the queue action through the strategy table. When the
+		// agent negotiated the queue extension it owns queueing, so submit
+		// directly; otherwise hold the prompt in the client queue until the
+		// running turn returns.
+		queue, err := w.Resolve(ActionQueue)
+		if err == nil && queue.Kind == StrategyNativeQueue {
 			w.mu.Unlock()
 			w.rememberPromptTitle(sessionID, prompt)
 			// The first turn holds the admission lock until beginTurn marks
@@ -1115,7 +1113,11 @@ func (w *ACPWorkspace) finishNativeTurn(sessionID string, current turn) {
 // beginTurn builds the prompt payload, echoes the user message, and creates
 // the assistant message the agent will stream into.
 func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message.Attachment) turn {
-	payload := buildPromptPayload(prompt, attachments, w.capabilitySet().Bool(capability.PromptImages))
+	images, err := w.resolveAction(ActionPromptImages, sessionID)
+	if err != nil {
+		images = Strategy{Kind: StrategyPromptImagePaths}
+	}
+	payload := buildPromptPayload(prompt, attachments, images)
 	if payload.ImageFallbacks > 0 {
 		// Keep a breadcrumb: the agent sees only paths, so it cannot look
 		// at the image itself.
@@ -1362,6 +1364,26 @@ func (w *ACPWorkspace) systemPromptBlock() string {
 	return block
 }
 
+// buildSystemPrompt resolves the system-prompt action through the strategy
+// table and builds the append-only system prompt request when that strategy
+// is selected. When context files exist but the agent cannot accept a system
+// prompt, the strategy falls back to dropping them with a one-time warning.
+func (w *ACPWorkspace) buildSystemPrompt(sessionID string) (*acpsdk.SystemPrompt, bool) {
+	prompt := w.systemPromptBlock()
+	if prompt == "" {
+		return nil, false
+	}
+	strategy, err := w.resolveAction(ActionSystemPrompt, sessionID)
+	if err == nil && strategy.Kind == StrategySystemPromptAppend {
+		return &acpsdk.SystemPrompt{
+			Mode:    acpsdk.SystemPromptModeAppend,
+			Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
+		}, true
+	}
+	w.warnSystemPromptUnsupported()
+	return nil, false
+}
+
 // warnSystemPromptUnsupported reports, once, that context files are being
 // dropped because the agent did not advertise systemPrompt support.
 func (w *ACPWorkspace) warnSystemPromptUnsupported() {
@@ -1371,9 +1393,43 @@ func (w *ACPWorkspace) warnSystemPromptUnsupported() {
 	})
 }
 
+// warnResumeAsNew reports, once, that the agent can neither replay nor
+// reattach a session, so it opens as a new session without agent history.
+func (w *ACPWorkspace) warnResumeAsNew() {
+	w.resumeWarnOnce.Do(func() {
+		set := w.capabilitySet()
+		load := set.Get(capability.LoadSession)
+		resume := set.Get(capability.ResumeSession)
+		slog.Warn("ACP agent cannot load or resume sessions; opening as new",
+			"loadState", load.State.String(),
+			"loadReason", load.Reason,
+			"resumeState", resume.State.String(),
+			"resumeReason", resume.Reason)
+	})
+}
+
 // AgentCancel asks the agent to stop the current turn.
 func (w *ACPWorkspace) AgentCancel(sessionID string) {
-	_ = w.client.Cancel(w.ctx, acpsdk.CancelNotification{SessionId: acpsdk.SessionId(sessionID)})
+	strategy, err := w.Resolve(ActionCancel)
+	if err != nil {
+		slog.Warn("ACP cancel unavailable", "sessionId", sessionID, "error", err)
+		return
+	}
+	if strategy.Kind != StrategySessionCancel {
+		slog.Warn("ACP cancel strategy is not supported", "sessionId", sessionID, "strategy", strategy.Kind)
+		return
+	}
+	cancel := w.cancelCall
+	if cancel == nil {
+		if w.client == nil {
+			slog.Warn("ACP cancel failed", "sessionId", sessionID, "error", "ACP client is not running")
+			return
+		}
+		cancel = w.client.Cancel
+	}
+	if err := cancel(w.ctx, acpsdk.CancelNotification{SessionId: acpsdk.SessionId(sessionID)}); err != nil {
+		slog.Warn("ACP cancel failed", "sessionId", sessionID, "error", err)
+	}
 }
 
 // AgentIsBusy reports whether any session is running a turn.
@@ -2585,10 +2641,15 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		w.mu.Unlock()
 		return
 	}
-	if !w.caps.LoadSession && !w.caps.ResumeSession {
-		// The agent can neither replay history nor reattach. Mark it loaded
-		// so the call is not repeated for every read; there is no
-		// transcript to show.
+	resume, err := w.Resolve(ActionResume)
+	if err != nil {
+		resume = Strategy{Kind: StrategyOpenNew}
+	}
+	if resume.Kind == StrategyOpenNew {
+		// The agent can neither replay history nor reattach. Warn once and
+		// mark it loaded so the call is not repeated for every read; there
+		// is no transcript to show.
+		w.warnResumeAsNew()
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		return
@@ -2610,7 +2671,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	}
 	w.logMCPWarnings(warnings)
 
-	if !w.caps.LoadSession {
+	if resume.Kind == StrategySessionResume {
 		// session/resume reattaches without replaying anything (DSH
 		// advertises this instead of session/load). Restore the rendered
 		// transcript this frontend persisted; with no cache the session
@@ -2624,12 +2685,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 			Cwd:        w.cwd,
 			McpServers: servers,
 		}
-		if prompt := w.systemPromptBlock(); prompt != "" && w.caps.SystemPrompt {
-			req.SystemPrompt = &acpsdk.SystemPrompt{
-				Mode:    acpsdk.SystemPromptModeAppend,
-				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
-			}
-		}
+		req.SystemPrompt, _ = w.buildSystemPrompt(sessionID)
 		resp, err := io.ResumeSession(ctx, req)
 		if err != nil {
 			slog.Warn("ACP resume session failed; will retry", "error", err, "sessionId", sessionID)

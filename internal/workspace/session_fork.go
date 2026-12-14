@@ -27,8 +27,12 @@ type SessionForkHost interface {
 	ForkSession(ctx context.Context, sessionID string) (session.Session, error)
 }
 
-// CanForkSession implements [SessionForkHost].
-func (w *ACPWorkspace) CanForkSession() bool { return w.caps.Fork }
+// CanForkSession implements [SessionForkHost] by resolving the fork action
+// through the strategy table.
+func (w *ACPWorkspace) CanForkSession() bool {
+	strategy, err := w.Resolve(ActionFork)
+	return err == nil && strategy.Kind == StrategySessionFork
+}
 
 // ForkSession asks the agent to create a new session from an existing one.
 //
@@ -44,7 +48,12 @@ func (w *ACPWorkspace) CanForkSession() bool { return w.caps.Fork }
 // remains the source of truth for future turns. The copy is marked dirty so
 // the transcript cache persists it like any other rendered transcript.
 func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (session.Session, error) {
-	if !w.caps.Fork {
+	strategy, err := w.Resolve(ActionFork)
+	if err != nil {
+		return session.Session{}, fmt.Errorf("fork session: %w: %w", ErrACPUnsupported, err)
+	}
+	if strategy.Kind != StrategySessionFork {
+		// Portable fork is future work; never invent one here.
 		return session.Session{}, fmt.Errorf("fork session: %w", ErrACPUnsupported)
 	}
 
@@ -69,17 +78,7 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	}
 	// Re-read context files, exactly like session/new: edits to AGENTS.md
 	// and friends should reach a fork without restarting the frontend.
-	if prompt := w.systemPromptBlock(); prompt != "" {
-		if w.caps.SystemPrompt {
-			req.SystemPrompt = &acpsdk.SystemPrompt{
-				Mode:    acpsdk.SystemPromptModeAppend,
-				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
-			}
-		} else {
-			w.warnSystemPromptUnsupported()
-		}
-	}
-
+	req.SystemPrompt, _ = w.buildSystemPrompt(sessionID)
 	io := w.sessionIOClient()
 	if io == nil {
 		return session.Session{}, errors.New("ACP client is not running")

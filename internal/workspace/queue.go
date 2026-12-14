@@ -3,7 +3,6 @@ package workspace
 import (
 	"context"
 
-	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -22,11 +21,12 @@ const (
 	queueNative
 )
 
-// queueStrategy resolves the busy-prompt strategy from the capability set.
+// queueStrategy resolves the busy-prompt strategy from the strategy table.
 // Unknown and Denied both select the client-queue fallback; never treat an
 // unobserved queue capability as native.
 func (w *ACPWorkspace) queueStrategy() queueStrategy {
-	if w.capabilitySet().Get(capability.Queue).State == capability.Advertised {
+	strategy, err := w.Resolve(ActionQueue)
+	if err == nil && strategy.Kind == StrategyNativeQueue {
 		return queueNative
 	}
 	return queueClient

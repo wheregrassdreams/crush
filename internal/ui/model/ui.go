@@ -6473,6 +6473,15 @@ func (m *UI) forkSession() tea.Cmd {
 	if !m.hasSession() {
 		return util.ReportWarn("No active session to fork.")
 	}
+	if host, ok := m.com.Workspace.(workspace.StrategyHost); ok {
+		strategy, err := host.Resolve(workspace.ActionFork)
+		if err != nil {
+			return util.ReportWarn("The connected agent does not support forking sessions: " + err.Error())
+		}
+		if strategy.Kind != workspace.StrategySessionFork {
+			return util.ReportWarn("The connected agent does not support forking sessions (session/fork is not advertised).")
+		}
+	}
 	host, ok := m.com.Workspace.(workspace.SessionForkHost)
 	if !ok {
 		return util.ReportWarn("This workspace does not support forking sessions.")

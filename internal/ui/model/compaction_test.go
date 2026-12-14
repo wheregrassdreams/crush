@@ -1,8 +1,10 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/chat"
@@ -136,6 +138,39 @@ type commandHostCompactionWorkspace struct {
 
 func (w *commandHostCompactionWorkspace) Commands(string) []workspace.AgentCommand {
 	return w.commands
+}
+
+func (w *commandHostCompactionWorkspace) Resolve(action workspace.Action) (workspace.Strategy, error) {
+	return w.ResolveForSession(action, "")
+}
+
+func (w *commandHostCompactionWorkspace) ResolveForSession(action workspace.Action, _ string) (workspace.Strategy, error) {
+	if action != workspace.ActionCompact {
+		return workspace.Strategy{}, &capability.UnavailableError{
+			Capability: string(action),
+			Observation: capability.Observation{
+				State:  capability.Unknown,
+				Source: capability.SourceDefault,
+				Reason: "not expected in this test",
+			},
+		}
+	}
+	for _, command := range w.commands {
+		if strings.EqualFold(strings.TrimSpace(command.Name), "compact") {
+			return workspace.Strategy{
+				Kind:    workspace.StrategyCompactCommand,
+				Command: command.Name,
+			}, nil
+		}
+	}
+	return workspace.Strategy{}, &capability.UnavailableError{
+		Capability: "command.compact",
+		Observation: capability.Observation{
+			State:  capability.Denied,
+			Source: capability.SourceSession,
+			Reason: "no compaction command",
+		},
+	}
 }
 
 func newCommandUI(ws *commandHostCompactionWorkspace) *UI {

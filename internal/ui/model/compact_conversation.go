@@ -1,8 +1,6 @@
 package model
 
 import (
-	"strings"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/charmbracelet/crush/internal/ui/util"
@@ -28,14 +26,16 @@ func (m *UI) insertAgentCommand(text string) tea.Cmd {
 // prompt for an agent that never opted into one.
 func (m *UI) compactConversation() tea.Cmd {
 	sessionID := m.currentSessionID()
-	host, ok := m.com.Workspace.(workspace.CommandHost)
+	host, ok := m.com.Workspace.(workspace.StrategyHost)
 	if !ok || sessionID == "" {
 		return util.ReportWarn("The connected agent does not expose a compaction command.")
 	}
-	for _, command := range host.Commands(sessionID) {
-		if strings.EqualFold(strings.TrimSpace(command.Name), "compact") {
-			return m.insertAgentCommand("/" + command.Name + " ")
-		}
+	strategy, err := host.ResolveForSession(workspace.ActionCompact, sessionID)
+	if err != nil {
+		return util.ReportWarn("The connected agent does not expose a compaction command: " + err.Error())
 	}
-	return util.ReportWarn("The connected agent does not expose a compaction command.")
+	if strategy.Kind != workspace.StrategyCompactCommand || strategy.Command == "" {
+		return util.ReportWarn("The connected agent does not expose a compaction command.")
+	}
+	return m.insertAgentCommand("/" + strategy.Command + " ")
 }
