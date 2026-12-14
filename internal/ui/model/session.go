@@ -165,6 +165,15 @@ func (m *UI) handleSubagentsUpdate(update workspace.SubagentsUpdate) {
 	m.sessionSubagents = m.loadSessionSubagents(update.SessionID)
 }
 
+// handleSessionCacheWarning surfaces a read-only transcript cache warning in
+// the status bar so a second frontend owner is never silent.
+func (m *UI) handleSessionCacheWarning(warning workspace.SessionCacheWarning) tea.Cmd {
+	if warning.Message == "" {
+		return nil
+	}
+	return util.ReportWarn(warning.Message)
+}
+
 // handleFileChanges refreshes the modified-file list after the workspace
 // reports a tool-call change for the current session.
 func (m *UI) handleFileChanges(update workspace.FileChangesUpdate) tea.Cmd {

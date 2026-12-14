@@ -1129,6 +1129,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// there is a number of things that could change the pills here so we want to re-render
 		m.renderPills()
+	case workspace.SessionCacheWarning:
+		if cmd := m.handleSessionCacheWarning(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case workspace.FileChangesUpdate:
 		cmds = append(cmds, m.handleFileChanges(msg))
 	case workspace.SubagentsUpdate:
