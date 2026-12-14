@@ -1,6 +1,7 @@
 package model
 
 import (
+	"image"
 	"strings"
 	"time"
 
@@ -36,6 +37,14 @@ type Status struct {
 	// hints.
 	inputMode uiInputMode
 	permMode  permission.PermissionMode
+
+	// helpArea and noticeArea are the painted screen rects of the help
+	// hints and the notification line, refreshed on every Draw so pointer
+	// hits map onto what is visible. helpHovered tracks the pointer over
+	// the help hints.
+	helpArea    image.Rectangle
+	noticeArea  image.Rectangle
+	helpHovered bool
 }
 
 // NewStatus creates a new status bar and help model.
@@ -116,10 +125,36 @@ func (s *Status) SetHideHelp(hideHelp bool) {
 	s.hideHelp = hideHelp
 }
 
+// HelpArea returns the painted rect of the help hints, zero when hidden.
+func (s *Status) HelpArea() image.Rectangle {
+	return s.helpArea
+}
+
+// NoticeArea returns the painted rect of the notification line, zero when
+// no message is shown.
+func (s *Status) NoticeArea() image.Rectangle {
+	return s.noticeArea
+}
+
+// SetHelpHover updates the help hints' pointer affordance and reports
+// whether it changed.
+func (s *Status) SetHelpHover(hovered bool) bool {
+	if s.helpHovered == hovered {
+		return false
+	}
+	s.helpHovered = hovered
+	return true
+}
+
 // Draw draws the status bar onto the screen.
 func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
+	s.helpArea = image.Rectangle{}
+	s.noticeArea = image.Rectangle{}
 	if !s.hideHelp {
 		helpStyle := s.com.Styles.Status.Help
+		if s.helpHovered {
+			helpStyle = helpStyle.Underline(true)
+		}
 		helpWidth := area.Dx() - helpStyle.GetPaddingLeft() - helpStyle.GetPaddingRight()
 		badge := s.modeBadge()
 		if badge != "" {
@@ -136,6 +171,11 @@ func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
 			helpView = strings.ReplaceAll(helpView, "\n", "\n"+indent)
 			helpView = strings.Repeat(" ", badgeLeftInset) + badge + " " + helpView
 		}
+		s.helpArea = image.Rect(
+			area.Min.X, area.Min.Y,
+			area.Min.X+min(lipgloss.Width(helpView), area.Dx()),
+			area.Min.Y+min(lipgloss.Height(helpView), area.Dy()),
+		)
 		uv.NewStyledString(helpView).Draw(scr, area)
 	}
 
@@ -143,6 +183,7 @@ func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
 	if s.msg.IsEmpty() {
 		return
 	}
+	s.noticeArea = image.Rect(area.Min.X, area.Min.Y, area.Max.X, area.Min.Y+1)
 
 	var indStyle lipgloss.Style
 	var msgStyle lipgloss.Style

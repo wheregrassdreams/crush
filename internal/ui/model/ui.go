@@ -241,6 +241,13 @@ type UI struct {
 	// pointer over it so the pill can brighten without a chat hover.
 	backToBottomArea    image.Rectangle
 	backToBottomHovered bool
+	// pillsRowArea is the screen rect of the painted pill row (not the
+	// expanded list), zero when no pills are visible. pillsHovered tracks
+	// the pointer over it.
+	pillsRowArea image.Rectangle
+	pillsHovered bool
+	// headerHintHovered tracks the pointer over the compact ctrl+d hint.
+	headerHintHovered bool
 	// completionsArea is the @ popup's screen rectangle, refreshed on every
 	// Draw so hover, wheel and click can be mapped back to a row.
 	completionsArea image.Rectangle
@@ -408,6 +415,13 @@ type UI struct {
 
 	// detailsOpen tracks whether the details panel is open (in compact mode)
 	detailsOpen bool
+	// detailsPanelArea and detailsFileRects capture the painted details
+	// overlay so pointer hits map onto the panel and its file rows. Both
+	// are empty while the overlay is closed.
+	detailsPanelArea image.Rectangle
+	detailsFileRects []image.Rectangle
+	// detailsHoverFile is 1-based so zero means "no row".
+	detailsHoverFile int
 
 	// pills state
 	pillsExpanded      bool
@@ -3318,6 +3332,7 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		m.session,
 		m.isCompact,
 		m.detailsOpen,
+		m.headerHintHovered,
 		area.Dx(),
 		m.gitBranchLabel(),
 	)
@@ -3341,6 +3356,21 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	if m.state == uiChat && m.hasSession() && !m.isCompact {
 		m.updateSidebarScrollState()
+	}
+
+	// Capture the pointer targets painted this frame.
+	m.pillsRowArea = image.Rectangle{}
+	if m.state == uiChat && layout.pills.Dy() > 0 && m.pillsView != "" {
+		rowHeight := min(pillHeightWithBorder, layout.pills.Dy())
+		m.pillsRowArea = image.Rect(
+			layout.pills.Min.X, layout.pills.Min.Y,
+			layout.pills.Max.X, layout.pills.Min.Y+rowHeight,
+		)
+	}
+	if !(m.state == uiChat && m.isCompact && m.detailsOpen) {
+		m.detailsPanelArea = image.Rectangle{}
+		m.detailsFileRects = m.detailsFileRects[:0]
+		m.detailsHoverFile = 0
 	}
 
 	// Clear the screen first
@@ -3573,6 +3603,93 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 		})
 	}
 
+	if !m.pillsRowArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "pills",
+			Rect: m.pillsRowArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setPillsHover(!e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				return m.togglePillsExpanded()
+			},
+		})
+	}
+
+	if m.state == uiChat && m.isCompact && m.header != nil && !m.header.detailsHintArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "header-hint",
+			Rect: m.header.detailsHintArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setHeaderHintHover(!e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				m.detailsOpen = !m.detailsOpen
+				m.headerHintHovered = false
+				m.updateLayoutAndSize()
+				m.invalidateFrames()
+				return nil
+			},
+		})
+	}
+
+	if helpRect := m.statusHelpRegion(); !helpRect.Empty() {
+		r.Push(mouse.Region{
+			ID:   "status-help",
+			Rect: helpRect,
+			Hover: func(e mouse.HoverEvent) bool {
+				changed := m.status.SetHelpHover(!e.Leave)
+				if changed {
+					m.invalidateFrames()
+				}
+				return changed
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				m.status.ToggleHelp()
+				m.updateLayoutAndSize()
+				m.invalidateFrames()
+				return nil
+			},
+		})
+	}
+
+	if m.state == uiChat && m.isCompact && m.detailsOpen {
+		// The open overlay is opaque over the whole screen so a click
+		// outside its panel closes it instead of reaching the chat or the
+		// editor underneath. Inside, only the modified-file rows act.
+		r.Push(mouse.Region{
+			ID:      "session-details",
+			Rect:    screen,
+			Buttons: mouse.ButtonLeft | mouse.ButtonMiddle | mouse.ButtonRight,
+			Opaque:  true,
+			Hover: func(e mouse.HoverEvent) bool {
+				if e.Leave {
+					return m.setDetailsFileHover(-1, true)
+				}
+				return m.setDetailsFileHover(m.detailsFileAt(e.Mouse.X, e.Mouse.Y), false)
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				p := image.Pt(e.Mouse.X, e.Mouse.Y)
+				if !p.In(m.detailsPanelArea) {
+					m.closeSessionDetails()
+					return nil
+				}
+				if e.Mouse.Button != tea.MouseLeft {
+					return nil
+				}
+				if index := m.detailsFileAt(p.X, p.Y); index >= 0 {
+					return m.openSessionFile(index)
+				}
+				return nil
+			},
+			Wheel: func(mouse.Event) tea.Cmd {
+				// The details panel has no scroll offset; claim the wheel
+				// so it cannot scroll the transcript behind the overlay.
+				return nil
+			},
+		})
+	}
+
 	if m.completionsOpen && m.completions != nil && m.completions.HasItems() && !m.completionsArea.Empty() {
 		r.Push(mouse.Region{
 			ID:     "completions",
@@ -3795,6 +3912,70 @@ func (m *UI) setSidebarFileHover(index int, leave bool) bool {
 		m.invalidateFrames()
 	}
 	return changed
+}
+
+// statusHelpRegion returns the clickable part of the help hints. A
+// notification line is painted over the first status row, so it is carved
+// out: those notices must keep any pointer behavior of their own instead of
+// being swallowed by the help target.
+func (m *UI) statusHelpRegion() image.Rectangle {
+	if m.status == nil {
+		return image.Rectangle{}
+	}
+	rect := m.status.HelpArea()
+	notice := m.status.NoticeArea()
+	if !notice.Empty() && rect.Min.Y < notice.Max.Y {
+		rect.Min.Y = min(max(rect.Min.Y, notice.Max.Y), rect.Max.Y)
+	}
+	return rect
+}
+
+// setHeaderHintHover updates the compact ctrl+d hint's pointer affordance,
+// reporting whether it changed.
+func (m *UI) setHeaderHintHover(hovered bool) bool {
+	if m.headerHintHovered == hovered {
+		return false
+	}
+	m.headerHintHovered = hovered
+	m.invalidateFrames()
+	return true
+}
+
+// detailsFileAt maps a screen point onto the modified-file row painted by
+// the details overlay, or -1 when it hits none.
+func (m *UI) detailsFileAt(x, y int) int {
+	p := image.Pt(x, y)
+	for i, rect := range m.detailsFileRects {
+		if p.In(rect) {
+			return i
+		}
+	}
+	return -1
+}
+
+// setDetailsFileHover updates the highlighted details file row (0-based,
+// -1 for none), reporting whether it changed.
+func (m *UI) setDetailsFileHover(index int, leave bool) bool {
+	hover := index + 1
+	if leave {
+		hover = 0
+	}
+	if hover == m.detailsHoverFile {
+		return false
+	}
+	m.detailsHoverFile = hover
+	m.invalidateFrames()
+	return true
+}
+
+// closeSessionDetails dismisses the compact details overlay and relays out.
+func (m *UI) closeSessionDetails() {
+	m.detailsOpen = false
+	m.detailsHoverFile = 0
+	m.detailsPanelArea = image.Rectangle{}
+	m.detailsFileRects = m.detailsFileRects[:0]
+	m.updateLayoutAndSize()
+	m.invalidateFrames()
 }
 
 // handleChatHover maps a motion event to a chat item and updates the hover
@@ -6481,6 +6662,8 @@ func (m *UI) pasteIdx() int {
 
 // drawSessionDetails draws the session details in compact mode.
 func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
+	m.detailsPanelArea = image.Rectangle{}
+	m.detailsFileRects = m.detailsFileRects[:0]
 	if m.session == nil {
 		return
 	}
@@ -6513,9 +6696,38 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	sectionWidth := max(1, min(maxSectionWidth, width))
 	maxItemsPerSection := max(0, remainingHeight-3) // Account for section title and spacing
 
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false, -1)
+	hovered := m.detailsHoverFile - 1
+	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false, hovered)
 	sections := filesSection
 	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
+
+	// Record where the file rows land so pointer hits map back to a file.
+	// The section starts with its heading and a blank line, and rows that
+	// the height clamp hides are skipped.
+	m.detailsPanelArea = area
+	contentX := area.Min.X + s.CompactDetails.View.GetPaddingLeft()
+	contentY := area.Min.Y + s.CompactDetails.View.GetPaddingTop()
+	if s.CompactDetails.View.GetBorderLeft() {
+		contentX++
+	}
+	if s.CompactDetails.View.GetBorderTop() {
+		contentY++
+	}
+	sectionBottom := contentY + lipgloss.Height(detailsHeader) + max(0, remainingHeight)
+	fileTop := contentY + lipgloss.Height(detailsHeader) + 2 // heading + blank line
+	for i := range m.sessionFiles {
+		if i >= maxItemsPerSection {
+			break
+		}
+		y := fileTop + i
+		if y >= sectionBottom {
+			break
+		}
+		m.detailsFileRects = append(m.detailsFileRects, image.Rect(
+			contentX, y, contentX+sectionWidth, y+1,
+		))
+	}
+
 	uv.NewStyledString(
 		s.CompactDetails.View.
 			Width(area.Dx()).

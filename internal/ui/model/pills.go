@@ -205,6 +205,17 @@ func (m *UI) togglePillsExpanded() tea.Cmd {
 	return nil
 }
 
+// setPillsHover updates the pill row's pointer affordance, reporting
+// whether it changed.
+func (m *UI) setPillsHover(hovered bool) bool {
+	changed := m.pillsHovered != hovered
+	if changed {
+		m.pillsHovered = hovered
+		m.invalidateFrames()
+	}
+	return changed
+}
+
 // switchPillSection changes focus between todo and queue sections.
 func (m *UI) switchPillSection(dir int) tea.Cmd {
 	if !m.pillsExpanded || !m.hasSession() {
@@ -380,8 +391,16 @@ func (m *UI) renderPills() {
 	if m.pillsExpanded {
 		helpDesc = "close"
 	}
-	helpKey := t.Pills.HelpKey.Render("ctrl+t")
-	helpText := t.Pills.HelpText.Render(helpDesc)
+	helpKeyStyle := t.Pills.HelpKey
+	helpTextStyle := t.Pills.HelpText
+	if m.pillsHovered {
+		// The ctrl+t hint is the pill row's pointer affordance; underline
+		// it rather than restyling the pills themselves.
+		helpKeyStyle = helpKeyStyle.Underline(true)
+		helpTextStyle = helpTextStyle.Underline(true)
+	}
+	helpKey := helpKeyStyle.Render("ctrl+t")
+	helpText := helpTextStyle.Render(helpDesc)
 	helpHint := lipgloss.JoinHorizontal(lipgloss.Center, helpKey, " ", helpText)
 	pillsRow = lipgloss.JoinHorizontal(lipgloss.Center, pillsRow, " ", helpHint)
 

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"image"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -24,6 +25,9 @@ type header struct {
 	// cached logo and compact logo
 	logo        string
 	compactLogo string
+	// detailsHintArea is the painted screen rect of the compact ctrl+d
+	// hint, zero when the hint is absent or truncated away.
+	detailsHintArea image.Rectangle
 
 	com     *common.Common
 	width   int
@@ -57,6 +61,7 @@ func (h *header) drawHeader(
 	session *session.Session,
 	compact bool,
 	detailsOpen bool,
+	hintHovered bool,
 	width int,
 	gitBranch string,
 ) {
@@ -67,6 +72,7 @@ func (h *header) drawHeader(
 
 	h.width = width
 	h.compact = compact
+	h.detailsHintArea = image.Rectangle{}
 
 	if !compact || session == nil {
 		uv.NewStyledString(h.logo).Draw(scr, area)
@@ -81,10 +87,11 @@ func (h *header) drawHeader(
 	b.WriteString(h.compactLogo)
 
 	availDetailWidth := width - leftPadding - rightPadding - lipgloss.Width(b.String()) - minHeaderDiags - diagToDetailsSpacing
-	details := renderHeaderDetails(
+	details, hintOffset := renderHeaderDetails(
 		h.com,
 		session,
 		detailsOpen,
+		hintHovered,
 		availDetailWidth,
 		gitBranch,
 	)
@@ -96,14 +103,24 @@ func (h *header) drawHeader(
 		rightPadding -
 		diagToDetailsSpacing
 
+	detailsStart := lipgloss.Width(b.String())
 	if remainingWidth > 0 {
 		b.WriteString(t.Header.Diagonals.Render(
 			strings.Repeat(headerDiag, max(minHeaderDiags, remainingWidth)),
 		))
 		b.WriteString(" ")
+		detailsStart += max(minHeaderDiags, remainingWidth) + 1
 	}
 
 	b.WriteString(details)
+
+	if hintOffset >= 0 {
+		hintWidth := headerHintWidth(t, detailsOpen)
+		x := area.Min.X + leftPadding + detailsStart + hintOffset
+		if x+hintWidth <= area.Max.X-rightPadding {
+			h.detailsHintArea = image.Rect(x, area.Min.Y, x+hintWidth, area.Min.Y+1)
+		}
+	}
 
 	view := uv.NewStyledString(
 		t.Header.Wrapper.Padding(0, rightPadding, 0, leftPadding).Render(b.String()),
@@ -111,31 +128,47 @@ func (h *header) drawHeader(
 	view.Draw(scr, area)
 }
 
-// renderHeaderDetails renders the details section of the header.
+// headerHintWidth returns the painted width of the compact ctrl+d hint.
+func headerHintWidth(t *styles.Styles, detailsOpen bool) int {
+	keystroke := t.Header.Keystroke.Render("ctrl+d")
+	tip := t.Header.KeystrokeTip.Render(" open ")
+	if detailsOpen {
+		tip = t.Header.KeystrokeTip.Render(" close")
+	}
+	return lipgloss.Width(keystroke) + lipgloss.Width(tip)
+}
+
+// renderHeaderDetails renders the details section of the header. It returns
+// the hint's cell offset from the start of the section, or -1 when the hint
+// was truncated away.
 func renderHeaderDetails(
 	com *common.Common,
 	session *session.Session,
 	detailsOpen bool,
+	hintHovered bool,
 	availWidth int,
 	gitBranch string,
-) string {
+) (string, int) {
 	t := com.Styles
-
-	var parts []string
 
 	// Context usage is the agent's to report; ACP has no context-window
 	// advertisement, so the header omits a percentage instead of inventing
 	// one.
 	const keystroke = "ctrl+d"
-	if detailsOpen {
-		parts = append(parts, t.Header.Keystroke.Render(keystroke)+t.Header.KeystrokeTip.Render(" close"))
-	} else {
-		parts = append(parts, t.Header.Keystroke.Render(keystroke)+t.Header.KeystrokeTip.Render(" open "))
+	keyStyle := t.Header.Keystroke
+	tipStyle := t.Header.KeystrokeTip
+	if hintHovered {
+		keyStyle = keyStyle.Underline(true)
+		tipStyle = tipStyle.Underline(true)
 	}
+	tip := " open "
+	if detailsOpen {
+		tip = " close"
+	}
+	hint := keyStyle.Render(keystroke) + tipStyle.Render(tip)
 
 	dot := t.Header.Separator.Render(" • ")
-	metadata := strings.Join(parts, dot)
-	metadata = dot + metadata
+	metadata := dot + hint
 
 	const dirTrimLimit = 4
 	workingDir := com.Workspace.WorkingDir()
@@ -154,5 +187,11 @@ func renderHeaderDetails(
 	}
 
 	result := cwd + metadata
-	return ansi.Truncate(result, max(0, availWidth), "…")
+	fullWidth := lipgloss.Width(result)
+	avail := max(0, availWidth)
+	result = ansi.Truncate(result, avail, "…")
+	if fullWidth > avail {
+		return result, -1
+	}
+	return result, fullWidth - lipgloss.Width(hint)
 }
