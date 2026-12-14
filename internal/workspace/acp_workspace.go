@@ -1042,8 +1042,7 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 	})
 	complete.SessionID = sessionID
 	if complete.Text == "" {
-		am := w.messageByID(sessionID, current.assistant.ID)
-		complete.Text = am.Content().Text
+		complete.Text = w.turnAssistantText(sessionID, current.assistant.ID)
 	}
 	w.emit(pubsub.Event[RunComplete]{
 		Type:    pubsub.UpdatedEvent,
@@ -1063,6 +1062,29 @@ func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
 		}
 	}
 	return message.Message{ID: id, SessionID: sessionID, Role: message.Assistant}
+}
+
+// turnAssistantText joins the text of every assistant message the turn
+// streamed, starting at firstAssistantID. A turn can now end in a message
+// split off after its tools, so reading only the message created at prompt
+// time would lose the conclusion (and a ready-plan marker in it).
+func (w *ACPWorkspace) turnAssistantText(sessionID, firstAssistantID string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var b strings.Builder
+	started := false
+	for _, m := range w.messages[sessionID] {
+		if !started {
+			if m.ID != firstAssistantID {
+				continue
+			}
+			started = true
+		}
+		if m.Role == message.Assistant {
+			b.WriteString(m.Content().Text)
+		}
+	}
+	return b.String()
 }
 
 // AgentRunShellCommand runs a `!` command in the local shell. It never
@@ -1975,9 +1997,17 @@ func (w *ACPWorkspace) applyReplayUserChunk(sessionID string, block acpsdk.Conte
 func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, image message.BinaryContent, emit bool) {
 	w.mu.Lock()
 	var idx int
+	created := false
 	switch role {
 	case message.Assistant:
 		idx = w.lastAssistantLocked(sessionID)
+		// An image streamed after tool activity belongs to a new assistant
+		// message, for the same reason text does: the projection renders
+		// an assistant item before its own tool cards.
+		if idx >= 0 && assistantHasToolActivity(&w.messages[sessionID][idx]) {
+			idx = w.newAssistantLocked(sessionID)
+			created = true
+		}
 	case message.User:
 		idx = w.lastUserLocked(sessionID)
 	default:
@@ -1992,6 +2022,7 @@ func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, i
 			CreatedAt: time.Now().Unix(),
 		})
 		idx = len(w.messages[sessionID]) - 1
+		created = true
 	}
 	if idx < 0 {
 		w.mu.Unlock()
@@ -2003,9 +2034,7 @@ func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, i
 	snapshot := *msg
 	w.mu.Unlock()
 	w.markTranscriptDirty(sessionID)
-	if emit {
-		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
-	}
+	w.emitStreamedMessage(sessionID, snapshot, created, emit)
 }
 
 // lastUserLocked returns the index of the most recent user message.
@@ -2030,20 +2059,83 @@ func (w *ACPWorkspace) lastAssistantLocked(sessionID string) int {
 	return -1
 }
 
+// assistantHasToolActivity reports whether msg already carries a tool call or
+// result. A content chunk that arrives afterwards starts a new assistant
+// message, because the projection renders an assistant item before the tool
+// items of the same message: without the split, post-tool text (the model's
+// conclusion) would render above the tool cards.
+func assistantHasToolActivity(msg *message.Message) bool {
+	for _, part := range msg.Parts {
+		switch part.(type) {
+		case message.ToolCall, message.ToolResult:
+			return true
+		}
+	}
+	return false
+}
+
+// newAssistantLocked appends a fresh assistant message and returns its index.
+// The caller must hold w.mu.
+func (w *ACPWorkspace) newAssistantLocked(sessionID string) int {
+	w.messages[sessionID] = append(w.messages[sessionID], message.Message{
+		ID:        w.nextID("msg"),
+		Role:      message.Assistant,
+		SessionID: sessionID,
+		CreatedAt: time.Now().Unix(),
+	})
+	return len(w.messages[sessionID]) - 1
+}
+
+// emitStreamedMessage publishes a message a chunk was folded into. A message
+// created mid-turn needs a CreatedEvent so the UI appends it at the end of
+// the transcript, after the tool cards of the previous message.
+func (w *ACPWorkspace) emitStreamedMessage(sessionID string, snapshot message.Message, created, emit bool) {
+	if !emit {
+		return
+	}
+	eventType := pubsub.UpdatedEvent
+	if created {
+		eventType = pubsub.CreatedEvent
+	}
+	w.emit(pubsub.Event[message.Message]{Type: eventType, Payload: snapshot})
+}
+
+// assistantWithToolCallLocked returns the index of the assistant message that
+// owns toolCallID, newest first, or -1 when no message carries it. A late
+// tool_call_update must land on the message with the call, never on a newer
+// conclusion message that was split off after the tools finished.
+func (w *ACPWorkspace) assistantWithToolCallLocked(sessionID, toolCallID string) int {
+	msgs := w.messages[sessionID]
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != message.Assistant {
+			continue
+		}
+		for _, part := range msgs[i].Parts {
+			if tc, ok := part.(message.ToolCall); ok && tc.ID == toolCallID {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, text string, reasoning bool, emit bool) {
 	w.mu.Lock()
 	var idx int
+	created := false
 	if role == message.Assistant {
 		idx = w.lastAssistantLocked(sessionID)
+		// Text or reasoning streamed after tool activity starts a new
+		// assistant message, so the projection keeps the preamble above
+		// the tool cards and renders the conclusion below them.
+		if idx >= 0 && assistantHasToolActivity(&w.messages[sessionID][idx]) {
+			idx = w.newAssistantLocked(sessionID)
+			created = true
+		}
 	}
 	if idx < 0 && w.replay[sessionID] {
-		w.messages[sessionID] = append(w.messages[sessionID], message.Message{
-			ID:        w.nextID("msg"),
-			Role:      message.Assistant,
-			SessionID: sessionID,
-			CreatedAt: time.Now().Unix(),
-		})
-		idx = len(w.messages[sessionID]) - 1
+		idx = w.newAssistantLocked(sessionID)
+		created = true
 	}
 	if idx < 0 {
 		w.mu.Unlock()
@@ -2075,9 +2167,7 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 	snapshot := *msg
 	w.mu.Unlock()
 	w.markTranscriptDirty(sessionID)
-	if emit {
-		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
-	}
+	w.emitStreamedMessage(sessionID, snapshot, created, emit)
 }
 
 func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdateToolCall, emit bool) {
@@ -2095,6 +2185,9 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 		name = call.Title
 	}
 	w.mu.Lock()
+	// A new call attaches to the message currently streaming. That is the
+	// split conclusion message when the agent starts another tool after
+	// some text, and the call belongs after that text.
 	idx := w.lastAssistantLocked(sessionID)
 	if idx < 0 {
 		w.mu.Unlock()
@@ -2144,7 +2237,16 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 
 	id := string(update.ToolCallId)
 	w.mu.Lock()
-	idx := w.lastAssistantLocked(sessionID)
+	// The update belongs to the message that owns the call. A conclusion
+	// message split off after the tools finished is newer, so it must not
+	// collect results for calls it never made.
+	idx := w.assistantWithToolCallLocked(sessionID, id)
+	if idx < 0 {
+		// The call was never recorded (it arrived before any assistant
+		// message existed): keep folding the result into the message being
+		// streamed, as before.
+		idx = w.lastAssistantLocked(sessionID)
+	}
 	if idx < 0 {
 		w.mu.Unlock()
 		if filesChanged {
