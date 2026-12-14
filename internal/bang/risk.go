@@ -56,10 +56,10 @@ var systemDirs = []string{
 // reason about. It errs toward silence, because a warning the user
 // learns to ignore is worse than no warning at all. The rules cover the
 // common foot-guns: recursive removal, privilege escalation, raw device
-// writes, downloads piped into a shell, recursive git clean, find
-// -delete, world-writable chmod, and output redirection into a system
-// path. The verdict is advisory only; the shell still receives exactly
-// what the user typed.
+// writes, downloads piped into a shell, recursive git clean, hard resets,
+// force pushes, find -delete, world-writable chmod, and output redirection
+// into a system path. The verdict is advisory only; the shell still receives
+// exactly what the user typed.
 //
 // Known limits:
 //   - quoted text is not interpreted, which keeps strings such as
@@ -356,7 +356,7 @@ func assessCommand(name string, args []string) Assessment {
 	case name == "mv":
 		return assessMV(args)
 	case name == "dd":
-		return Assessment{Level: RiskDangerous, Reason: "dd writes raw data to devices"}
+		return assessDD(args)
 	case strings.HasPrefix(name, "mkfs"):
 		return Assessment{Level: RiskDangerous, Reason: "mkfs formats a filesystem"}
 	case name == "chmod":
@@ -365,6 +365,27 @@ func assessCommand(name string, args []string) Assessment {
 		return assessGit(args)
 	case name == "find":
 		return assessFind(args)
+	}
+	return Assessment{}
+}
+
+// assessDD flags dd only when it writes to an output file. A plain
+// `dd --version` or a read piped to stdout is not destructive on its own.
+// Writing to a system/device path is dangerous; any other output target gets
+// a warning because dd overwrites it in place.
+func assessDD(args []string) Assessment {
+	for _, arg := range args {
+		target, ok := strings.CutPrefix(arg, "of=")
+		if !ok {
+			continue
+		}
+		if target == "" || isSafeRedirectTarget(target) {
+			return Assessment{}
+		}
+		if isSystemPath(target) {
+			return Assessment{Level: RiskDangerous, Reason: "dd writes raw data to a system path"}
+		}
+		return Assessment{Level: RiskWarning, Reason: "dd overwrites its output file"}
 	}
 	return Assessment{}
 }
@@ -432,17 +453,53 @@ func assessChmod(args []string) Assessment {
 }
 
 func assessGit(args []string) Assessment {
-	idx := -1
-	for i, a := range args {
-		if a == "clean" {
-			idx = i
-			break
+	sub, rest := gitSubcommand(args)
+	switch sub {
+	case "clean":
+		return assessGitClean(rest)
+	case "reset":
+		return assessGitReset(rest)
+	case "push":
+		return assessGitPush(rest)
+	}
+	return Assessment{}
+}
+
+// gitSubcommand finds the git subcommand after any global git options.
+// Options that consume a separate value are skipped so `git -C repo clean`
+// still recognizes clean as the subcommand.
+func gitSubcommand(args []string) (string, []string) {
+	valueOpts := []string{
+		"-C", "-c", "--git-dir", "--work-tree", "--namespace",
+		"--super-prefix", "--config-env", "--exec-path", "--attr-source",
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return commandName(args[i+1]), args[i+2:]
+			}
+			return "", nil
 		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			name, _, hasValue := strings.Cut(arg, "=")
+			if !hasValue {
+				for _, opt := range valueOpts {
+					if name == opt {
+						i++
+						break
+					}
+				}
+			}
+			continue
+		}
+		return commandName(arg), args[i+1:]
 	}
-	if idx < 0 {
-		return Assessment{}
-	}
-	long, short, _ := splitFlags(args[idx+1:])
+	return "", nil
+}
+
+func assessGitClean(args []string) Assessment {
+	long, short, _ := splitFlags(args)
 	if long["dry-run"] || short['n'] {
 		return Assessment{}
 	}
@@ -453,6 +510,25 @@ func assessGit(args []string) Assessment {
 		return Assessment{Level: RiskDangerous, Reason: "git clean -fd/x removes untracked and ignored files"}
 	}
 	return Assessment{Level: RiskWarning, Reason: "git clean -f removes untracked files"}
+}
+
+func assessGitReset(args []string) Assessment {
+	long, _, _ := splitFlags(args)
+	if long["hard"] {
+		return Assessment{Level: RiskDangerous, Reason: "git reset --hard discards uncommitted changes"}
+	}
+	return Assessment{}
+}
+
+func assessGitPush(args []string) Assessment {
+	long, short, _ := splitFlags(args)
+	switch {
+	case long["force"] || short['f']:
+		return Assessment{Level: RiskDangerous, Reason: "git push --force rewrites remote history"}
+	case long["force-with-lease"]:
+		return Assessment{Level: RiskDangerous, Reason: "git push --force-with-lease rewrites remote history"}
+	}
+	return Assessment{}
 }
 
 func assessFind(args []string) Assessment {

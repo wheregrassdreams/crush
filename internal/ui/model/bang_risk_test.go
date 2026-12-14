@@ -235,3 +235,61 @@ func TestBangRiskStripKeepsComposerAligned(t *testing.T) {
 	require.Equal(t, 0, u.textarea.Cursor().Position.Y,
 		"a click on the first painted textarea row must land on the first buffer row")
 }
+
+// TestBangRiskPatternsInComposer checks every destructive pattern the
+// analyzer is expected to flag appears in the live composer strip with the
+// right severity label, and that benign commands show no warning at all.
+func TestBangRiskPatternsInComposer(t *testing.T) {
+	t.Parallel()
+
+	flagged := []struct {
+		name    string
+		command string
+		level   bang.Risk
+		label   string
+		reason  string
+	}{
+		{name: "rm recursive root", command: "rm -rf /", level: bang.RiskDangerous, label: "DANGER", reason: "system or home path"},
+		{name: "rm recursive scoped", command: "rm -rf ./build", level: bang.RiskWarning, label: "WARNING", reason: "recursively"},
+		{name: "git reset hard", command: "git reset --hard", level: bang.RiskDangerous, label: "DANGER", reason: "git reset --hard"},
+		{name: "git push force", command: "git push --force", level: bang.RiskDangerous, label: "DANGER", reason: "remote history"},
+		{name: "mkfs", command: "mkfs.ext4 /dev/sda1", level: bang.RiskDangerous, label: "DANGER", reason: "mkfs"},
+		{name: "dd of device", command: "dd if=/dev/zero of=/dev/sda", level: bang.RiskDangerous, label: "DANGER", reason: "dd"},
+		{name: "chmod recursive 777 root", command: "chmod -R 777 /", level: bang.RiskDangerous, label: "DANGER", reason: "world-writable"},
+		{name: "truncate passwd", command: "echo x > /etc/passwd", level: bang.RiskDangerous, label: "DANGER", reason: "system path"},
+	}
+	for _, tc := range flagged {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			u := newBusyUI(&countingWorkspace{ready: true})
+			u.textarea.Focus()
+			typeBangText(u, "!"+tc.command)
+			require.Equal(t, tc.level, u.bangRisk.Level)
+			editor := ansi.Strip(u.renderEditorView(160))
+			require.Contains(t, editor, tc.label)
+			require.Contains(t, editor, tc.reason)
+		})
+	}
+
+	benign := []string{
+		"rm notes.txt",
+		"git reset --soft HEAD~1",
+		"git push origin main",
+		"dd if=image.bin bs=4k",
+		"chmod 644 notes.txt",
+		"echo hi > notes.txt",
+		`git commit -m "git push --force and git reset --hard"`,
+	}
+	for _, command := range benign {
+		t.Run("benign "+command, func(t *testing.T) {
+			t.Parallel()
+			u := newBusyUI(&countingWorkspace{ready: true})
+			u.textarea.Focus()
+			typeBangText(u, "!"+command)
+			require.Equal(t, bang.RiskSafe, u.bangRisk.Level, "Assess(%q)", command)
+			editor := ansi.Strip(u.renderEditorView(160))
+			require.NotContains(t, editor, "DANGER")
+			require.NotContains(t, editor, "WARNING")
+		})
+	}
+}
