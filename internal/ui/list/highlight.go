@@ -25,6 +25,28 @@ type Highlighter func(x, y int, c *uv.Cell) *uv.Cell
 
 // HighlightContent returns the content with highlighted regions based on the specified parameters.
 func HighlightContent(content string, area image.Rectangle, startLine, startCol, endLine, endCol int) string {
+	return highlightContent(content, area, startLine, startCol, endLine, endCol, "")
+}
+
+// HighlightContentWithSource is [HighlightContent] for content rendered from a
+// known source text (for example the Markdown of a chat message). The source
+// tells the join whether a row boundary was a renderer word wrap or a real
+// newline in the source, so copied prose keeps the shape of the text the user
+// wrote instead of the shape of the terminal.
+//
+// The source-aware join is conservative: it only applies when every selected
+// row maps to a single line of source, and falls back to [HighlightContent]'s
+// heuristic otherwise. See [joinRowsFromSource].
+func HighlightContentWithSource(content string, area image.Rectangle, startLine, startCol, endLine, endCol int, source string) string {
+	if source == "" {
+		return HighlightContent(content, area, startLine, startCol, endLine, endCol)
+	}
+	return highlightContent(content, area, startLine, startCol, endLine, endCol, source)
+}
+
+// highlightContent extracts the selected rows and joins them, preferring the
+// source-aware join when source is known.
+func highlightContent(content string, area image.Rectangle, startLine, startCol, endLine, endCol int, source string) string {
 	content = stringext.NormalizeSpace(content)
 
 	if startLine < 0 || startCol < 0 {
@@ -43,6 +65,11 @@ func HighlightContent(content string, area image.Rectangle, startLine, startCol,
 	}
 
 	rows := extractRows(buf, startLine, startCol, endLine, endCol, height)
+	if source != "" {
+		if text, ok := joinRowsFromSource(rows, source); ok {
+			return text + "\n"
+		}
+	}
 	return joinRows(rows, width) + "\n"
 }
 

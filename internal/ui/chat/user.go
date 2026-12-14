@@ -89,6 +89,15 @@ func (m *UserMessageItem) Message() *message.Message {
 	return m.message
 }
 
+// SourceText implements [SelectionSource] with the prompt text, which the
+// rendered rows wrap.
+func (m *UserMessageItem) SourceText() string {
+	if m.message == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.message.Content().Text)
+}
+
 // BlockText implements [BlockCopyable]. Attachments are not copied: their
 // binary payload has no useful text form, and an image-only prompt returns
 // an empty string so the menu omits copy actions.

@@ -49,6 +49,12 @@ func (n *NoticeItem) BlockText() string {
 	return n.text
 }
 
+// SourceText implements [SelectionSource]. The notice is wrapped as plain
+// text, so the source is exactly what the rows were wrapped from.
+func (n *NoticeItem) SourceText() string {
+	return n.text
+}
+
 // RawRender implements [list.RawRenderable].
 func (n *NoticeItem) RawRender(width int) string {
 	innerWidth := max(0, width-MessageLeftPaddingTotal)

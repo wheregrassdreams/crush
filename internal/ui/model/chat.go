@@ -1719,19 +1719,61 @@ func (m *Chat) HighlightContent() string {
 			} else {
 				rendered = item.Render(listWidth)
 			}
-			sb.WriteString(list.HighlightContent(
+
+			// A selection that covers the whole item is copied from the
+			// item's source text. That is exact: the rendered rows wrap at
+			// the renderer's width and drop Markdown, so rejoining them can
+			// only approximate what the user wrote.
+			if mi, ok := item.(chat.MessageItem); ok && selectionCoversWholeItem(hi, rendered) {
+				if text, ok := chat.BlockText(mi); ok {
+					sb.WriteString(text)
+					sb.WriteString(strings.Repeat("\n", m.list.Gap()))
+					continue
+				}
+			}
+
+			sb.WriteString(list.HighlightContentWithSource(
 				rendered,
 				uv.Rect(0, 0, listWidth, lipgloss.Height(rendered)),
 				startLine,
 				startCol,
 				endLine,
 				endCol,
+				chat.SelectionSourceText(item),
 			))
 			sb.WriteString(strings.Repeat("\n", m.list.Gap()))
 		}
 	}
 
 	return strings.TrimSpace(sb.String())
+}
+
+// selectionCoversWholeItem reports whether the highlight range stored in hi
+// covers every row of an item's rendered output. A drag that runs past the item
+// leaves its far end open (-1); a drag that ends on the item's last content row
+// counts as whole when it also reached the end of that row.
+func selectionCoversWholeItem(hi list.Highlightable, rendered string) bool {
+	startLine, startCol, endLine, endCol := hi.Highlight()
+	if startLine != 0 || startCol != 0 {
+		return false
+	}
+	if endLine < 0 || endCol < 0 {
+		return true
+	}
+
+	lines := strings.Split(rendered, "\n")
+	last := len(lines) - 1
+	for last >= 0 && strings.TrimSpace(ansi.Strip(lines[last])) == "" {
+		last--
+	}
+	if last < 0 {
+		return true
+	}
+	if endLine < last {
+		return false
+	}
+	lastWidth := ansi.StringWidth(strings.TrimRight(ansi.Strip(lines[last]), " "))
+	return endCol >= lastWidth
 }
 
 // ClearMouse clears the current mouse interaction state.

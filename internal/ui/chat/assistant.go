@@ -1014,6 +1014,16 @@ func (a *AssistantMessageItem) Message() *message.Message {
 	return a.message
 }
 
+// SourceText implements [SelectionSource] with the response body: the
+// rendered rows are a wrap of this Markdown, so a partial selection can use it
+// to recover the source's real newlines.
+func (a *AssistantMessageItem) SourceText() string {
+	if a.message == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.message.Content().Text)
+}
+
 // BlockText implements [BlockCopyable]. The response body wins; a
 // thinking-only turn falls back to its reasoning so the block is not
 // silently uncopyable.
