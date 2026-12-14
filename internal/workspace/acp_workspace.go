@@ -37,6 +37,7 @@ import (
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/sessioncache"
 )
 
 // ErrACPUnsupported is returned by operations the external agent cannot
@@ -72,6 +73,16 @@ type pendingPermission struct {
 	result  chan permissionResolution
 }
 
+// acpSessionIO is the slice of the ACP client that owns a session's
+// lifecycle. *acp.Client implements it; tests provide a fake so ensureLoaded
+// can be exercised without spawning an agent.
+type acpSessionIO interface {
+	ResumeSession(context.Context, acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error)
+	LoadSessionReplay(context.Context, acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, []acpsdk.SessionUpdate, error)
+	Subscribe(acpsdk.SessionId) (<-chan acpsdk.SessionUpdate, error)
+	CloseSession(context.Context, acpsdk.CloseSessionRequest) error
+}
+
 // permissionResolution is the answer to a pending request: the exact option
 // to put on the wire, plus the binary decision used for notifications and
 // for agents that advertised no options.
@@ -83,11 +94,14 @@ type permissionResolution struct {
 // ACPWorkspace drives a TUI against an external ACP agent.
 type ACPWorkspace struct {
 	client *acp.Client
-	store  *config.ConfigStore
-	cfg    *config.Config
-	cwd    string
-	ctx    context.Context
-	cancel context.CancelFunc
+	// sessionIO handles session lifecycle calls. It is nil in production and
+	// then falls back to the ACP client; tests set a fake.
+	sessionIO acpSessionIO
+	store     *config.ConfigStore
+	cfg       *config.Config
+	cwd       string
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	// caps holds what the agent advertised. It is written once during the
 	// handshake, before the workspace is shared, and read-only afterwards.
@@ -134,7 +148,18 @@ type ACPWorkspace struct {
 	order    []string
 	messages map[string][]message.Message
 	current  string
-	busy     map[string]bool
+
+	// cache keeps the rendered transcript on disk so session/resume can
+	// restore it after a restart. It is nil when no data directory is
+	// configured. cacheMu guards only the dirty set; cacheFlushMu serializes
+	// snapshotting and writing so an older snapshot can never win a race
+	// with a newer one.
+	cache        *sessioncache.Store
+	cacheMu      sync.Mutex
+	cacheDirty   map[string]struct{}
+	cacheFlushMu sync.Mutex
+	cacheDone    chan struct{}
+	busy         map[string]bool
 	// queued holds prompts submitted while a session was running a turn.
 	// ACP has no queue: the client starts the next session/prompt when the
 	// running one returns.
@@ -212,7 +237,15 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		events:            make(chan tea.Msg, 512),
 		permissionTimeout: permissionTimeoutFromEnv(),
 	}
+	if dataDir != "" {
+		w.cache = sessioncache.New(dataDir)
+		w.cacheDirty = make(map[string]struct{})
+	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
+	if w.cache != nil {
+		w.cacheDone = make(chan struct{})
+		go w.runTranscriptCache()
+	}
 	if cfg != nil && cfg.Options != nil {
 		for id, title := range cfg.Options.SessionTitles {
 			if title = strings.TrimSpace(title); title != "" {
@@ -303,6 +336,15 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 // Callers use it to hide affordances the agent cannot serve instead of
 // calling a method that answers with method-not-found.
 func (w *ACPWorkspace) Capabilities() Capabilities { return w.caps }
+
+// sessionIOClient returns the session lifecycle transport, falling back to
+// the real ACP client outside tests.
+func (w *ACPWorkspace) sessionIOClient() acpSessionIO {
+	if w.sessionIO != nil {
+		return w.sessionIO
+	}
+	return w.client
+}
 
 // clientCapabilities returns what this frontend advertises during
 // initialize. ACP defines no client-side prompt capabilities: the agent
@@ -577,7 +619,9 @@ func sessionTitleFromPrompt(prompt string) string {
 
 // DeleteSession closes the agent-side session and forgets it.
 func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) error {
-	_ = w.client.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)})
+	if io := w.sessionIOClient(); io != nil {
+		_ = io.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(sessionID)})
+	}
 	w.mu.Lock()
 	delete(w.sessions, sessionID)
 	delete(w.messages, sessionID)
@@ -603,6 +647,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	titles := w.sessionTitlesLocked()
 	w.mu.Unlock()
 	w.persistSessionTitles(titles)
+	w.deleteCachedTranscript(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	return nil
 }
@@ -832,6 +877,7 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
+	w.markTranscriptDirty(sessionID)
 	return turn{payload: payload, assistant: assistant}
 }
 
@@ -870,6 +916,9 @@ func (w *ACPWorkspace) finishTurn(sessionID string, current turn) {
 		Type:    pubsub.UpdatedEvent,
 		Payload: complete,
 	})
+	// A completed turn is the most important write: the next process must
+	// see it even if it arrives before the next periodic flush.
+	w.flushTranscript(sessionID)
 }
 
 func (w *ACPWorkspace) messageByID(sessionID, id string) message.Message {
@@ -922,6 +971,7 @@ func (w *ACPWorkspace) appendLocalShell(sessionID, command, output string, exitC
 	w.messages[sessionID] = append(w.messages[sessionID], msg)
 	w.mu.Unlock()
 	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: msg})
+	w.markTranscriptDirty(sessionID)
 }
 
 // systemPromptBlock renders the project and user context files for the
@@ -1573,6 +1623,15 @@ func (w *ACPWorkspace) Shutdown() {
 	w.closeOnce.Do(func() {
 		w.cancel()
 		_ = w.client.Close()
+		if w.cacheDone != nil {
+			// The cache goroutine flushes dirty sessions on cancellation.
+			// Wait briefly so the last turn is on disk before the process
+			// exits, but never hang shutdown on a slow disk.
+			select {
+			case <-w.cacheDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
 	})
 }
 
@@ -1580,7 +1639,11 @@ func (w *ACPWorkspace) Shutdown() {
 
 // pump consumes session updates for one session and folds them into messages.
 func (w *ACPWorkspace) pump(sessionID string) {
-	ch, err := w.client.Subscribe(acpsdk.SessionId(sessionID))
+	io := w.sessionIOClient()
+	if io == nil {
+		return
+	}
+	ch, err := io.Subscribe(acpsdk.SessionId(sessionID))
 	if err != nil {
 		return
 	}
@@ -1784,6 +1847,7 @@ func (w *ACPWorkspace) appendImage(sessionID string, role message.MessageRole, i
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
 	}
@@ -1855,6 +1919,7 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
 	}
@@ -1893,6 +1958,7 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
 	}
@@ -1963,6 +2029,7 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.UpdatedEvent, Payload: snapshot})
 	}
@@ -1979,15 +2046,21 @@ func (w *ACPWorkspace) isReplaying(sessionID string) bool {
 	return w.replay[sessionID]
 }
 
-// ensureLoaded replays a session's history from the agent the first time the
-// UI opens it, then keeps streaming its updates.
+// ensureLoaded restores a session's history the first time the UI opens it,
+// then keeps streaming its updates.
 //
-// The replay is collected by the client and applied here in one pass: the
-// transcript is complete when ListMessages returns, and no live update can
-// interleave with it. The session is only marked loaded after a successful
-// load, so a failure is retried on the next call instead of leaving an empty
-// session behind.
+// When the agent advertises session/load, the replay is collected by the
+// client and applied here in one pass: the transcript is complete when
+// ListMessages returns, no live update can interleave with it, and the cache
+// is deliberately ignored because the agent is the source of truth.
+//
+// When the agent only advertises session/resume (DSH), reattaching replays
+// nothing, so the client-local transcript is loaded instead. A session with
+// no cache still opens empty, exactly as before. In both cases the session is
+// only marked loaded after a successful attach, so a failure is retried on
+// the next call instead of leaving an empty session behind.
 func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
+	io := w.sessionIOClient()
 	w.mu.Lock()
 	lock, ok := w.loadLocks[sessionID]
 	if !ok {
@@ -2011,6 +2084,11 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		w.mu.Unlock()
 		return
 	}
+	if io == nil {
+		w.loaded[sessionID] = true
+		w.mu.Unlock()
+		return
+	}
 	w.replay[sessionID] = false
 	w.mu.Unlock()
 
@@ -2025,8 +2103,9 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 
 	if !w.caps.LoadSession {
 		// session/resume reattaches without replaying anything (DSH
-		// advertises this instead of session/load). The transcript cannot
-		// be rebuilt, so the session starts with no history.
+		// advertises this instead of session/load). Restore the rendered
+		// transcript this frontend persisted; with no cache the session
+		// stays empty.
 		req := acpsdk.ResumeSessionRequest{
 			SessionId:  acpsdk.SessionId(sessionID),
 			Cwd:        w.cwd,
@@ -2038,13 +2117,16 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
 			}
 		}
-		resp, err := w.client.ResumeSession(ctx, req)
+		resp, err := io.ResumeSession(ctx, req)
 		if err != nil {
 			slog.Warn("ACP resume session failed; will retry", "error", err, "sessionId", sessionID)
 			return
 		}
+		// Read before swapping the slice in: a periodic cache flush of the
+		// in-memory transcript can then never delete the only copy first.
+		cached := w.cachedTranscript(sessionID)
 		w.mu.Lock()
-		w.messages[sessionID] = nil
+		w.messages[sessionID] = cached
 		delete(w.files, sessionID)
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
@@ -2058,7 +2140,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		return
 	}
 
-	_, updates, err := w.client.LoadSessionReplay(ctx, acpsdk.LoadSessionRequest{
+	_, updates, err := io.LoadSessionReplay(ctx, acpsdk.LoadSessionRequest{
 		SessionId:  acpsdk.SessionId(sessionID),
 		Cwd:        w.cwd,
 		McpServers: servers,
@@ -2069,7 +2151,9 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	}
 
 	w.mu.Lock()
-	// The agent is the source of truth for a resumed transcript.
+	// The agent is the source of truth for a replayed transcript. Do not
+	// merge the local cache into it: a stale cached turn would show up
+	// twice next to the replay.
 	w.messages[sessionID] = nil
 	// session/load replays no tool-call history, so a resumed session
 	// starts with no modified files. Never reconstruct one from the cache.
@@ -2204,6 +2288,7 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
 	w.mu.Lock()
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
 	if emit {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
