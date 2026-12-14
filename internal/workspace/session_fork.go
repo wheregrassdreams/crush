@@ -1,0 +1,165 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	acpsdk "github.com/coder/acp-go-sdk"
+
+	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/session"
+)
+
+// SessionForkHost is the optional capability for workspaces whose agent can
+// fork a session. The command stays visible in the palette even when this is
+// unavailable, so the user can discover why: ACP's session/fork method is
+// unstable and most agents, DSH included, do not advertise it.
+type SessionForkHost interface {
+	// CanForkSession reports whether the connected agent advertised
+	// sessionCapabilities.fork.
+	CanForkSession() bool
+	// ForkSession creates a new session from sourceSessionID's context.
+	// The returned session is already registered locally.
+	ForkSession(ctx context.Context, sessionID string) (session.Session, error)
+}
+
+// CanForkSession implements [SessionForkHost].
+func (w *ACPWorkspace) CanForkSession() bool { return w.caps.Fork }
+
+// ForkSession asks the agent to create a new session from an existing one.
+//
+// ACP's session/fork is unstable and capability-gated, so it is only called
+// when the agent advertised sessionCapabilities.fork. The request carries the
+// same working directory, MCP servers, and append-only system prompt that
+// session/new uses, because the forked session is a first-class session the
+// agent may run tools for.
+//
+// The fork response contains no transcript replay. This frontend copies the
+// parent's local, already-rendered transcript so the UI does not show an
+// empty conversation for a session that visibly inherits context. The agent
+// remains the source of truth for future turns. The copy is marked dirty so
+// the transcript cache persists it like any other rendered transcript.
+func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (session.Session, error) {
+	if !w.caps.Fork {
+		return session.Session{}, fmt.Errorf("fork session: %w", ErrACPUnsupported)
+	}
+
+	w.mu.Lock()
+	parent, ok := w.sessions[sessionID]
+	parentMessages := append([]message.Message(nil), w.messages[sessionID]...)
+	w.mu.Unlock()
+	if !ok {
+		return session.Session{}, fmt.Errorf("fork session %s: session not found", sessionID)
+	}
+
+	servers, warnings, err := w.mcpServers()
+	if err != nil {
+		return session.Session{}, fmt.Errorf("mcp servers: %w", err)
+	}
+	w.logMCPWarnings(warnings)
+
+	req := acpsdk.UnstableForkSessionRequest{
+		SessionId:  acpsdk.SessionId(sessionID),
+		Cwd:        w.cwd,
+		McpServers: servers,
+	}
+	// Re-read context files, exactly like session/new: edits to AGENTS.md
+	// and friends should reach a fork without restarting the frontend.
+	if prompt := w.systemPromptBlock(); prompt != "" {
+		if w.caps.SystemPrompt {
+			req.SystemPrompt = &acpsdk.SystemPrompt{
+				Mode:    acpsdk.SystemPromptModeAppend,
+				Content: []acpsdk.ContentBlock{acpsdk.TextBlock(prompt)},
+			}
+		} else {
+			w.warnSystemPromptUnsupported()
+		}
+	}
+
+	io := w.sessionIOClient()
+	if io == nil {
+		return session.Session{}, errors.New("ACP client is not running")
+	}
+	resp, err := io.ForkSession(ctx, req)
+	if err != nil {
+		return session.Session{}, err
+	}
+	id := string(resp.SessionId)
+	if id == "" {
+		return session.Session{}, errors.New("fork session: agent returned an empty session ID")
+	}
+	if id == sessionID {
+		// Never let a buggy agent overwrite the source session.
+		return session.Session{}, fmt.Errorf("fork session: agent returned the source session ID %q", id)
+	}
+
+	w.unhideSession(id)
+	now := time.Now().Unix()
+	title := strings.TrimSpace(parent.Title)
+	if title != "" {
+		title += " (fork)"
+	} else {
+		title = "Forked session"
+	}
+	sess := session.Session{
+		ID:        id,
+		Title:     title,
+		Cwd:       w.cwd,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	// The response carries no replay, so inherit the parent's local
+	// transcript for display. Rewriting SessionID keeps the copied
+	// messages consistent with the session they now belong to.
+	transcript := transcriptForSession(parentMessages, id)
+
+	w.mu.Lock()
+	_, known := w.sessions[id]
+	w.sessions[id] = sess
+	if !known {
+		w.order = append(w.order, id)
+	}
+	w.messages[id] = transcript
+	w.loaded[id] = true
+	w.replay[id] = false
+	w.mu.Unlock()
+
+	// Take the transcript write lock before updates can arrive, then mark
+	// the copied transcript dirty so the cache persists what the UI shows.
+	w.ensureCacheWritable(id)
+	if len(transcript) > 0 {
+		w.markTranscriptDirty(id)
+	}
+
+	w.applyConfigOptions(id, resp.ConfigOptions)
+	if resp.Modes != nil {
+		w.mu.Lock()
+		w.modes[id] = string(resp.Modes.CurrentModeId)
+		w.mu.Unlock()
+	}
+	go w.pump(id)
+	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
+	return sess, nil
+}
+
+// transcriptForSession copies a rendered transcript for a forked session and
+// points every message at the new session ID.
+func transcriptForSession(messages []message.Message, sessionID string) []message.Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	out := make([]message.Message, len(messages))
+	for i, msg := range messages {
+		msg.SessionID = sessionID
+		// Tool updates replace parts in place on the stored message, so
+		// give the fork its own parts slice instead of sharing the
+		// parent's backing array.
+		msg.Parts = append([]message.ContentPart(nil), msg.Parts...)
+		out[i] = msg
+	}
+	return out
+}

@@ -21,6 +21,11 @@ type fakeSessionIO struct {
 	resumeResp  acpsdk.ResumeSessionResponse
 	resumeErr   error
 
+	forkCalls int
+	forkReq   acpsdk.UnstableForkSessionRequest
+	forkResp  acpsdk.UnstableForkSessionResponse
+	forkErr   error
+
 	loadCalls   int
 	loadUpdates []acpsdk.SessionUpdate
 	loadErr     error
@@ -33,6 +38,9 @@ type fakeSessionIO struct {
 	listCalls int
 	listResp  acpsdk.ListSessionsResponse
 	listErr   error
+
+	subMu      sync.Mutex
+	subscribed []acpsdk.SessionId
 }
 
 func (f *fakeSessionIO) ListSessions(context.Context, acpsdk.ListSessionsRequest) (acpsdk.ListSessionsResponse, error) {
@@ -45,15 +53,32 @@ func (f *fakeSessionIO) ResumeSession(context.Context, acpsdk.ResumeSessionReque
 	return f.resumeResp, f.resumeErr
 }
 
+func (f *fakeSessionIO) ForkSession(_ context.Context, req acpsdk.UnstableForkSessionRequest) (acpsdk.UnstableForkSessionResponse, error) {
+	f.forkCalls++
+	f.forkReq = req
+	return f.forkResp, f.forkErr
+}
+
 func (f *fakeSessionIO) LoadSessionReplay(context.Context, acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, []acpsdk.SessionUpdate, error) {
 	f.loadCalls++
 	return acpsdk.LoadSessionResponse{}, f.loadUpdates, f.loadErr
 }
 
-func (f *fakeSessionIO) Subscribe(acpsdk.SessionId) (<-chan acpsdk.SessionUpdate, error) {
+func (f *fakeSessionIO) Subscribe(sessionID acpsdk.SessionId) (<-chan acpsdk.SessionUpdate, error) {
+	f.subMu.Lock()
+	f.subscribed = append(f.subscribed, sessionID)
+	f.subMu.Unlock()
 	ch := make(chan acpsdk.SessionUpdate)
 	close(ch)
 	return ch, nil
+}
+
+// subscribedIDs copies the session IDs Subscribe was called with. Pump
+// goroutines call Subscribe concurrently, so tests read through this.
+func (f *fakeSessionIO) subscribedIDs() []acpsdk.SessionId {
+	f.subMu.Lock()
+	defer f.subMu.Unlock()
+	return append([]acpsdk.SessionId(nil), f.subscribed...)
 }
 
 func (f *fakeSessionIO) CloseSession(context.Context, acpsdk.CloseSessionRequest) error {

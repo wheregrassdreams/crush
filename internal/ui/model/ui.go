@@ -987,6 +987,19 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyReset()
 		m.updateLayoutAndSize()
 
+	case forkSessionMsg:
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(msg.err))
+			break
+		}
+		if msg.session == nil || msg.session.ID == "" {
+			cmds = append(cmds, util.ReportWarn("The agent returned no forked session."))
+			break
+		}
+		// Land in the fork: loading it also reports it as the current
+		// session and refreshes the transcript the workspace copied.
+		cmds = append(cmds, m.loadSession(msg.session.ID))
+
 	case sessionFilesUpdatesMsg:
 		// A refresh for a session the user already left must not clobber
 		// the new session's list.
@@ -2310,6 +2323,9 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if cmd := m.newSession(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionForkSession:
+		cmds = append(cmds, m.forkSession())
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleHelp:
 		m.status.ToggleHelp()
@@ -4574,7 +4590,11 @@ func (m *UI) attachmentsLimitReached() bool {
 	return max > 0 && len(m.attachments.List()) >= max
 }
 
-// toggleCompactMode toggles compact mode between uiChat and uiChatCompact states.
+// toggleCompactMode toggles compact mode between uiChat and uiChatCompact
+// states. It is purely a client layout preference: ACP has no
+// client-requested context compaction, so this never sends anything to the
+// agent. If the agent ever exposes compaction, that must be a separate
+// command and action.
 func (m *UI) toggleCompactMode() tea.Cmd {
 	m.forceCompactMode = !m.forceCompactMode
 
@@ -6404,6 +6424,31 @@ func (m *UI) openPlanHandoff() {
 	m.activeInline.SetFocused(true)
 	if m.status != nil {
 		m.updateLayoutAndSize()
+	}
+}
+
+// forkSession asks the workspace to create a new session from the current
+// one. The command stays visible in the palette even when the agent does not
+// advertise ACP's unstable session/fork capability; in that case this reports
+// a warning instead of doing nothing, so the reason is discoverable.
+func (m *UI) forkSession() tea.Cmd {
+	if !m.hasSession() {
+		return util.ReportWarn("No active session to fork.")
+	}
+	host, ok := m.com.Workspace.(workspace.SessionForkHost)
+	if !ok {
+		return util.ReportWarn("This workspace does not support forking sessions.")
+	}
+	if !host.CanForkSession() {
+		return util.ReportWarn("The connected agent does not support forking sessions (session/fork is not advertised).")
+	}
+	sessionID := m.session.ID
+	return func() tea.Msg {
+		forked, err := host.ForkSession(context.Background(), sessionID)
+		if err != nil {
+			return forkSessionMsg{err: err}
+		}
+		return forkSessionMsg{session: &forked}
 	}
 }
 

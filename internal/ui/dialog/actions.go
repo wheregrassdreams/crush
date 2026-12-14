@@ -47,8 +47,13 @@ type ActionAuthenticate struct {
 
 // Messages for commands
 type (
-	ActionNewSession         struct{}
-	ActionToggleHelp         struct{}
+	ActionNewSession struct{}
+	ActionToggleHelp struct{}
+	// ActionToggleCompactMode switches the client's dense chat layout. It
+	// is a UI preference only: ACP has no client-requested context
+	// compaction, and an agent that compacts its own context reports it
+	// through a compaction update. If the agent ever exposes a compaction
+	// request, that must be a separate command and action.
 	ActionToggleCompactMode  struct{}
 	ActionTogglePills        struct{}
 	ActionExternalEditor     struct{}
@@ -137,6 +142,11 @@ type (
 	ActionRenameSession struct {
 		Title string
 	}
+	// ActionForkSession asks the workspace's optional SessionForkHost to
+	// create a new session from the current one. The palette keeps the
+	// entry visible when the agent does not support session/fork; the
+	// action reports a warning instead of failing silently.
+	ActionForkSession struct{}
 	// ActionShowAgentIdentity asks the frontend to show the connected
 	// agent's negotiated identity as a local, non-destructive note.
 	ActionShowAgentIdentity struct{}

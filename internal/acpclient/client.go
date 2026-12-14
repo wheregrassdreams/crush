@@ -280,6 +280,41 @@ func (c *Client) NewSession(ctx context.Context, req acp.NewSessionRequest) (acp
 	return resp, nil
 }
 
+// ForkSession creates a new session from an existing session's context. It
+// wraps the unstable session/fork method, which an agent must advertise
+// through sessionCapabilities.fork before the workspace calls it.
+//
+// The new session gets its own live update channel here, before the caller
+// subscribes. Agents may announce commands or a mode immediately after the
+// response, and those updates would otherwise be dropped.
+func (c *Client) ForkSession(ctx context.Context, req acp.UnstableForkSessionRequest) (acp.UnstableForkSessionResponse, error) {
+	c.clearPermissionCancel("")
+	if req.SystemPrompt == nil && c.systemPrompt != "" {
+		if c.systemPromptOK {
+			req.SystemPrompt = &acp.SystemPrompt{
+				Mode:    acp.SystemPromptModeAppend,
+				Content: []acp.ContentBlock{acp.TextBlock(c.systemPrompt)},
+			}
+		} else {
+			c.promptWarnOnce.Do(func() {
+				c.log.Warn("ACP agent does not accept systemPrompt; the client system prompt is not sent")
+			})
+		}
+	}
+	resp, err := c.conn.UnstableForkSession(ctx, req)
+	if err != nil {
+		return acp.UnstableForkSessionResponse{}, fmt.Errorf("fork session: %w", err)
+	}
+	c.sessMu.Lock()
+	if _, ok := c.sessionChs[resp.SessionId]; !ok {
+		c.sessionChs[resp.SessionId] = make(chan acp.SessionUpdate, 64)
+	}
+	c.sessMu.Unlock()
+	c.clearPermissionCancel(resp.SessionId)
+	c.log.Info("ACP client: forked session", "sessionId", resp.SessionId, "sourceSessionId", req.SessionId)
+	return resp, nil
+}
+
 // ListSessions lists active sessions on the agent.
 func (c *Client) ListSessions(ctx context.Context, req acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
 	return c.conn.ListSessions(ctx, req)

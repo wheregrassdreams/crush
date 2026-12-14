@@ -53,6 +53,10 @@ type Capabilities struct {
 	// reattach to an existing session but does not replay its transcript.
 	// DSH advertises this instead of session/load.
 	ResumeSession bool
+	// Fork reports sessionCapabilities.fork: the agent can create a new
+	// session from an existing one through the unstable session/fork
+	// method. The method is unstable, so it is only called when advertised.
+	Fork          bool
 	ListSessions  bool
 	DeleteSession bool
 	// SystemPrompt reports whether the agent accepts a client-provided
@@ -79,6 +83,7 @@ type pendingPermission struct {
 type acpSessionIO interface {
 	ListSessions(context.Context, acpsdk.ListSessionsRequest) (acpsdk.ListSessionsResponse, error)
 	ResumeSession(context.Context, acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error)
+	ForkSession(context.Context, acpsdk.UnstableForkSessionRequest) (acpsdk.UnstableForkSessionResponse, error)
 	LoadSessionReplay(context.Context, acpsdk.LoadSessionRequest) (acpsdk.LoadSessionResponse, []acpsdk.SessionUpdate, error)
 	Subscribe(acpsdk.SessionId) (<-chan acpsdk.SessionUpdate, error)
 	CloseSession(context.Context, acpsdk.CloseSessionRequest) error
@@ -312,6 +317,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	w.caps = Capabilities{
 		LoadSession:   resp.AgentCapabilities.LoadSession,
 		ResumeSession: resp.AgentCapabilities.SessionCapabilities.Resume != nil,
+		Fork:          resp.AgentCapabilities.SessionCapabilities.Fork != nil,
 		ListSessions:  resp.AgentCapabilities.SessionCapabilities.List != nil,
 		DeleteSession: resp.AgentCapabilities.SessionCapabilities.Delete != nil,
 		// A non-nil pointer is the agent's "I accept systemPrompt" signal;

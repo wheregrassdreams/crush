@@ -472,6 +472,13 @@ func (c *Commands) defaultCommands() []ListItem {
 		NewCommandItem(c.com.Styles, "token_usage", "Token Usage", "", ActionShowUsage{}).WithAliases("usage", "cost", "tokens"),
 		NewCommandItem(c.com.Styles, "attach_image", "Attach Image…", "", ActionAttachImage{}).WithAliases("image"),
 		NewCommandItem(c.com.Styles, "rename_session", "Rename Session", "", ActionOpenRenameSession{}).WithAliases("rename"),
+		// Forking is an ACP session capability. The entry stays visible even
+		// when the connected agent does not advertise it, so activating it
+		// can explain why the command is unavailable instead of hiding the
+		// feature behind an unexplained absence.
+		NewCommandItem(c.com.Styles, "fork_session", "Fork Session", "", ActionForkSession{}).
+			WithAliases("fork", "branch", "duplicate").
+			WithDescription("Copy this session's context into a new session"),
 	)
 
 	// The agent owns authentication, so the entry only appears when it
@@ -488,6 +495,19 @@ func (c *Commands) defaultCommands() []ListItem {
 	}
 
 	cfg := c.com.Config()
+	// The compact layout toggle is a client preference, not agent context
+	// compaction: ACP has no client-requested compaction method, and
+	// agent-initiated compaction arrives as a session update. A future
+	// agent-facing compaction command must be added separately.
+	//
+	// Compact is the general entry and works on the landing screen too.
+	// Toggle Sidebar stays for a wide terminal with an active session; both
+	// drive the same action, so there is no second layout implementation.
+	if c.windowWidth >= sidebarCompactModeBreakpoint {
+		commands = append(commands, NewCommandItem(c.com.Styles, "compact", "Compact", "", ActionToggleCompactMode{}).
+			WithAliases("compact", "layout", "sidebar").
+			WithDescription("Toggle the compact chat layout"))
+	}
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
 	if c.windowWidth >= sidebarCompactModeBreakpoint && c.hasSession {
 		commands = append(commands, NewCommandItem(c.com.Styles, "toggle_sidebar", "Toggle Sidebar", "ctrl+b", ActionToggleCompactMode{}))

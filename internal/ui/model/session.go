@@ -33,6 +33,13 @@ type loadSessionMsg struct {
 	model workspace.AgentModel
 }
 
+// forkSessionMsg carries the result of a session/fork request. The update
+// loop loads and selects the returned session so the user lands in the fork.
+type forkSessionMsg struct {
+	session *session.Session
+	err     error
+}
+
 // SessionFile is one file the agent reported as modified in a session.
 type SessionFile struct {
 	// Path is the absolute path the agent reported.
