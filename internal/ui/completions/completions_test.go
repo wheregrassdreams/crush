@@ -146,3 +146,15 @@ func TestRenderItem_FocusedMatchUsesFocusedForeground(t *testing.T) {
 	blurredOut := item.Render(30)
 	require.Contains(t, blurredOut, "38;2;85;85;85")
 }
+
+// TestOpenWithoutHostFiles covers the plain filesystem path: @ in the ACP
+// frontend passes no host-file callback, so Open must not call a nil
+// function.
+func TestOpenWithoutHostFiles(t *testing.T) {
+	t.Parallel()
+
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	msg, ok := c.Open(1, 10, nil)().(CompletionItemsLoadedMsg)
+	require.True(t, ok, "Open must still load filesystem completions")
+	require.NotNil(t, msg)
+}

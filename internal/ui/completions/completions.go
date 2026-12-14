@@ -148,8 +148,14 @@ func (c *Completions) KeyMap() KeyMap {
 // is called off the UI goroutine.
 func (c *Completions) Open(depth, limit int, hostFiles func() []string) tea.Cmd {
 	return func() tea.Msg {
+		// hostFiles is optional: the ACP frontend has no host application
+		// list, and callers that only need filesystem completions pass nil.
+		var open []string
+		if hostFiles != nil {
+			open = hostFiles()
+		}
 		return CompletionItemsLoadedMsg{
-			Files: loadFiles(depth, limit, hostFiles()),
+			Files: loadFiles(depth, limit, open),
 		}
 	}
 }
