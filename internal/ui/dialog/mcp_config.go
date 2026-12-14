@@ -2,9 +2,11 @@ package dialog
 
 import (
 	"fmt"
+	"image"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -22,6 +24,16 @@ const MCPConfigID = "mcp_config"
 // mcpConfigDialogWidth is wide enough for a name, a transport and a
 // command/url without wrapping the help line.
 const mcpConfigDialogWidth = 78
+
+// mcpFormLabelWidth is the fixed label column of an edit-form row.
+const mcpFormLabelWidth = 11
+
+// mcpFormValueOffset is the number of columns before a form row's value: the
+// row's one-column padding, the selection marker and the label column.
+const mcpFormValueOffset = 1 + 2 + mcpFormLabelWidth
+
+// mcpConfigButtonGap separates the dialog's action buttons.
+const mcpConfigButtonGap = "  "
 
 // mcpConfigNote is the contract shown on every screen: this editor writes
 // config, and the agent only reads it at session/new.
@@ -93,6 +105,26 @@ const (
 	mcpFieldHeaders
 )
 
+// mcpConfigButton identifies one clickable action button. Each button maps
+// onto an existing key binding; the pointer never gets its own action.
+type mcpConfigButton int
+
+const (
+	mcpButtonNone mcpConfigButton = iota
+	mcpButtonAdd
+	mcpButtonToggle
+	mcpButtonDelete
+	mcpButtonSave
+	mcpButtonApply
+	mcpButtonCancel
+)
+
+// mcpConfigButtonHit is a painted button's screen rectangle.
+type mcpConfigButtonHit struct {
+	kind mcpConfigButton
+	rect image.Rectangle
+}
+
 // MCPConfig edits the MCP server list in the config store. It is a
 // session-config editor, not a runtime manager: the connected agent keeps
 // the servers it was handed at session/new, so a change only reaches the
@@ -117,6 +149,31 @@ type MCPConfig struct {
 	editingFor mcpConfigField
 	err        string
 
+	// Pointer geometry, refreshed on every Draw so hit-testing uses the
+	// rows that were actually painted. rowsArea/rowRects cover the server
+	// list, fieldRects the form rows and buttons the action buttons.
+	rowsArea   image.Rectangle
+	rowsFirst  int
+	rowRects   []image.Rectangle
+	fieldRects []image.Rectangle
+	buttons    []mcpConfigButtonHit
+	scrollbar  common.ScrollbarGeometry
+
+	// hover state never moves the keyboard selection.
+	hoverRow         int // item index, -1 when none
+	hoverField       int // fields() index, -1 when none
+	hoverButton      mcpConfigButton
+	scrollbarHovered bool
+
+	// Scrollbar drag state, mirroring [ListRegion].
+	scrollDragging bool
+	scrollGrab     int
+
+	// Double-click detection for opening the edit form, like the sessions
+	// and models pickers.
+	lastClickName string
+	lastClickTime time.Time
+
 	keyMap struct {
 		Up, Down, Edit, Add, Delete, Toggle, Save, Confirm, Back key.Binding
 	}
@@ -127,9 +184,11 @@ var _ Dialog = (*MCPConfig)(nil)
 // NewMCPConfig creates the session-config editor over the given servers.
 func NewMCPConfig(com *common.Common, items []MCPConfigItem, support MCPConfigSupport) *MCPConfig {
 	m := &MCPConfig{
-		com:     com,
-		items:   slices.Clone(items),
-		support: support,
+		com:        com,
+		items:      slices.Clone(items),
+		support:    support,
+		hoverRow:   -1,
+		hoverField: -1,
 	}
 	m.help = help.New()
 	m.help.Styles = com.Styles.DialogHelpStyles()
@@ -137,6 +196,9 @@ func NewMCPConfig(com *common.Common, items []MCPConfigItem, support MCPConfigSu
 	m.input = textinput.New()
 	m.input.SetVirtualCursor(false)
 	m.input.SetStyles(com.Styles.TextInput)
+	// The form renders the value inline after its label; the prompt is
+	// never painted, so drop it to keep the real cursor over the text.
+	m.input.Prompt = ""
 
 	m.keyMap.Up = key.NewBinding(
 		key.WithKeys("up", "k"),
@@ -197,6 +259,19 @@ func (m *MCPConfig) SetSupport(support MCPConfigSupport) { m.support = support }
 
 // HandleMsg implements Dialog.
 func (m *MCPConfig) HandleMsg(msg tea.Msg) Action {
+	switch msg := msg.(type) {
+	case tea.MouseMotionMsg:
+		m.handleMouseMotion(msg)
+		return nil
+	case tea.MouseReleaseMsg:
+		m.handleMouseRelease()
+		return nil
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+	case common.CoalescedWheelMsg:
+		return m.handleWheel(msg)
+	}
+
 	switch m.mode {
 	case mcpConfigList:
 		keyMsg, ok := msg.(tea.KeyPressMsg)
@@ -216,6 +291,10 @@ func (m *MCPConfig) HandleMsg(msg tea.Msg) Action {
 		return nil
 	}
 }
+
+// HandlesHover implements [HoverDialog]. Every mode paints rows or buttons
+// that respond to the pointer, so the terminal must report all motion.
+func (*MCPConfig) HandlesHover() bool { return true }
 
 func (m *MCPConfig) handleList(msg tea.KeyPressMsg) Action {
 	switch {
@@ -238,27 +317,432 @@ func (m *MCPConfig) handleList(msg tea.KeyPressMsg) Action {
 			m.beginEdit(m.items[m.cursor])
 		}
 	case key.Matches(msg, m.keyMap.Delete):
-		if m.cursor < 0 || m.cursor >= len(m.items) {
-			return nil
-		}
-		name := m.items[m.cursor].Name
-		if m.pendingDelete != name {
-			m.pendingDelete = name
-			return nil
-		}
-		m.pendingDelete = ""
-		return ActionMCPConfigDelete{Name: name}
+		return m.deleteSelected()
 	case key.Matches(msg, m.keyMap.Toggle):
-		if m.cursor < 0 || m.cursor >= len(m.items) {
-			return nil
-		}
-		item := &m.items[m.cursor]
-		item.Disabled = !item.Disabled
-		return ActionMCPConfigToggle{Name: item.Name, Disabled: item.Disabled}
+		return m.toggleSelected()
 	default:
 		m.pendingDelete = ""
 	}
 	return nil
+}
+
+// toggleSelected flips the disabled flag of the entry under the cursor. The
+// space key and the Toggle button share it, so the list reflects the toggle
+// optimistically in both.
+func (m *MCPConfig) toggleSelected() Action {
+	if m.cursor < 0 || m.cursor >= len(m.items) {
+		return nil
+	}
+	item := &m.items[m.cursor]
+	item.Disabled = !item.Disabled
+	return ActionMCPConfigToggle{Name: item.Name, Disabled: item.Disabled}
+}
+
+// deleteSelected implements the two-step delete: the first press arms the
+// selected name, the second removes it. The Delete button reuses it so a
+// click and the "d" key cannot drift apart.
+func (m *MCPConfig) deleteSelected() Action {
+	if m.cursor < 0 || m.cursor >= len(m.items) {
+		return nil
+	}
+	name := m.items[m.cursor].Name
+	if m.pendingDelete != name {
+		m.pendingDelete = name
+		return nil
+	}
+	m.pendingDelete = ""
+	return ActionMCPConfigDelete{Name: name}
+}
+
+// resetHover clears the pointer affordances after a mode change so a stale
+// highlight cannot linger over the new screen.
+func (m *MCPConfig) resetHover() {
+	m.hoverRow = -1
+	m.hoverField = -1
+	m.hoverButton = mcpButtonNone
+	m.scrollbarHovered = false
+	m.scrollDragging = false
+	m.scrollGrab = 0
+}
+
+// resetMouseClick forgets the pending double-click.
+func (m *MCPConfig) resetMouseClick() {
+	m.lastClickName = ""
+	m.lastClickTime = time.Time{}
+}
+
+// handleMouseMotion updates hover targets and continues a captured scrollbar
+// thumb drag. Hover never moves the selection.
+func (m *MCPConfig) handleMouseMotion(msg tea.MouseMotionMsg) {
+	if m.scrollDragging {
+		first, _ := m.listWindow()
+		target := m.scrollbar.OffsetForThumbTop(msg.Y - m.rowsArea.Min.Y - m.scrollGrab)
+		if delta := target - first; delta != 0 {
+			m.scrollBy(delta)
+		}
+		return
+	}
+
+	p := image.Pt(msg.X, msg.Y)
+	m.hoverRow = -1
+	m.hoverField = -1
+	m.hoverButton = mcpButtonNone
+	m.scrollbarHovered = false
+
+	if kind := m.buttonAt(p); kind != mcpButtonNone {
+		m.hoverButton = kind
+		return
+	}
+
+	if m.mode == mcpConfigList {
+		if bar := m.scrollbarRect(); !bar.Empty() && p.In(bar) {
+			m.scrollbarHovered = true
+			return
+		}
+		if row := m.rowAt(p); row >= 0 {
+			m.hoverRow = m.rowsFirst + row
+		}
+		return
+	}
+
+	m.hoverField = m.fieldAt(p)
+}
+
+// handleMouseRelease ends a captured scrollbar thumb drag.
+func (m *MCPConfig) handleMouseRelease() {
+	m.scrollDragging = false
+	m.scrollGrab = 0
+}
+
+// handleMouseClick dispatches a left click to the scrollbar, an action
+// button, a server row or a form field, in that order. Anything else is
+// swallowed: the dialog never closes on an outside click.
+func (m *MCPConfig) handleMouseClick(msg tea.MouseClickMsg) Action {
+	if msg.Button != tea.MouseLeft {
+		m.resetMouseClick()
+		return nil
+	}
+	p := image.Pt(msg.X, msg.Y)
+	if m.mode == mcpConfigList && m.handleScrollbarClick(p) {
+		m.resetMouseClick()
+		return nil
+	}
+	if kind := m.buttonAt(p); kind != mcpButtonNone {
+		m.resetMouseClick()
+		return m.activateButton(kind)
+	}
+	switch m.mode {
+	case mcpConfigList:
+		return m.handleListClick(p)
+	case mcpConfigForm, mcpConfigInput:
+		return m.handleFormClick(p)
+	default:
+		return nil
+	}
+}
+
+// handleListClick selects the row under the pointer; a second click on the
+// same row opens the edit form, exactly like Enter on the selection.
+func (m *MCPConfig) handleListClick(p image.Point) Action {
+	row := m.rowAt(p)
+	if row < 0 {
+		m.resetMouseClick()
+		return nil
+	}
+	index := m.rowsFirst + row
+	if index < 0 || index >= len(m.items) {
+		m.resetMouseClick()
+		return nil
+	}
+
+	item := m.items[index]
+	m.cursor = index
+	m.pendingDelete = ""
+
+	now := time.Now()
+	if m.lastClickName == item.Name && now.Sub(m.lastClickTime) <= sessionDoubleClickThreshold {
+		m.resetMouseClick()
+		m.beginEdit(item)
+		return nil
+	}
+	m.lastClickName = item.Name
+	m.lastClickTime = now
+	return nil
+}
+
+// handleFormClick focuses the clicked form row. A text row opens its input
+// with the caret at the clicked column; the transport and disabled rows only
+// take the keyboard selection, which Enter and the arrow keys already drive.
+func (m *MCPConfig) handleFormClick(p image.Point) Action {
+	index := m.fieldAt(p)
+	if index < 0 {
+		m.resetMouseClick()
+		return nil
+	}
+	fields := m.fields()
+	if index >= len(fields) {
+		return nil
+	}
+	field := fields[index]
+
+	// Clicking the row already being edited repositions the caret without
+	// resetting the typed value.
+	if m.mode == mcpConfigInput {
+		if m.editingFor == field {
+			m.setInputCursorAt(p.X)
+			return nil
+		}
+		// Moving to another row commits the open input, exactly like
+		// Enter. A validation failure keeps the field open so the error is
+		// actionable instead of silently dropping the text.
+		if err := m.applyInput(); err != nil {
+			m.err = err.Error()
+			return nil
+		}
+	}
+
+	m.field = field
+	m.err = ""
+	if m.textField(field) {
+		m.beginInput(field)
+		m.setInputCursorAt(p.X)
+		return nil
+	}
+	m.mode = mcpConfigForm
+	m.hoverField = index
+	return nil
+}
+
+// handleWheel scrolls the server list without moving the selection: what
+// Enter edits must not change because the pointer scrolled past it. The
+// dialog is modal, so the wheel acts like the other list dialogs.
+func (m *MCPConfig) handleWheel(msg common.CoalescedWheelMsg) Action {
+	if m.mode != mcpConfigList || msg.DeltaY == 0 {
+		return nil
+	}
+	m.scrollBy(int(msg.DeltaY))
+	return nil
+}
+
+// scrollBy moves the visible window by lines, clamped to the list bounds. It
+// never touches the cursor.
+func (m *MCPConfig) scrollBy(lines int) {
+	if lines == 0 || len(m.items) == 0 {
+		return
+	}
+	first, _ := m.listWindow()
+	visible := min(maxVisibleToggleRows, len(m.items))
+	next := max(0, min(first+lines, len(m.items)-visible))
+	if next != first {
+		m.offset = next
+	}
+}
+
+// listWindow returns the visible item range [first, last). It is the one
+// source of truth shared by painting and hit testing.
+func (m *MCPConfig) listWindow() (first, last int) {
+	if len(m.items) == 0 {
+		return 0, 0
+	}
+	visible := min(maxVisibleToggleRows, len(m.items))
+	first = max(0, min(m.offset, len(m.items)-visible))
+	return first, first + visible
+}
+
+// scrollbarRect returns the painted scrollbar column, or the zero rectangle
+// when the rows fit the viewport.
+func (m *MCPConfig) scrollbarRect() image.Rectangle {
+	if m.rowsArea.Empty() || !m.scrollbar.Visible() {
+		return image.Rectangle{}
+	}
+	height := min(m.scrollbar.Height, m.rowsArea.Dy())
+	return image.Rect(m.rowsArea.Max.X-1, m.rowsArea.Min.Y, m.rowsArea.Max.X, m.rowsArea.Min.Y+height)
+}
+
+// handleScrollbarClick consumes a click on the scrollbar: pressing the thumb
+// starts a drag, pressing the track pages toward the pointer. A scrollbar
+// click never selects the row beside it.
+func (m *MCPConfig) handleScrollbarClick(p image.Point) bool {
+	bar := m.scrollbarRect()
+	if bar.Empty() || !p.In(bar) {
+		return false
+	}
+	row := p.Y - bar.Min.Y
+	if m.scrollbar.ThumbContains(row) {
+		m.scrollDragging = true
+		m.scrollGrab = row - m.scrollbar.ThumbTop
+		return true
+	}
+	m.scrollDragging = false
+	if direction := m.scrollbar.PageDirection(row); direction != 0 {
+		m.scrollBy(direction * max(1, m.scrollbar.ViewportSize))
+	}
+	return true
+}
+
+// buttonKinds returns the action buttons for the current mode. Each one maps
+// onto an existing key binding.
+func (m *MCPConfig) buttonKinds() []mcpConfigButton {
+	switch m.mode {
+	case mcpConfigList:
+		return []mcpConfigButton{mcpButtonAdd, mcpButtonToggle, mcpButtonDelete}
+	case mcpConfigForm:
+		return []mcpConfigButton{mcpButtonSave, mcpButtonCancel}
+	default:
+		return []mcpConfigButton{mcpButtonApply, mcpButtonCancel}
+	}
+}
+
+// buttonLabel is the visible caption for an action button.
+func (m *MCPConfig) buttonLabel(kind mcpConfigButton) string {
+	switch kind {
+	case mcpButtonAdd:
+		return "add"
+	case mcpButtonToggle:
+		return "toggle"
+	case mcpButtonDelete:
+		return "delete"
+	case mcpButtonSave:
+		return "save"
+	case mcpButtonApply:
+		return "apply"
+	case mcpButtonCancel:
+		return "cancel"
+	default:
+		return ""
+	}
+}
+
+// buttonViews renders the action buttons in the current mode.
+func (m *MCPConfig) buttonViews() ([]string, []mcpConfigButton) {
+	kinds := m.buttonKinds()
+	views := make([]string, len(kinds))
+	for i, kind := range kinds {
+		views[i] = common.Button(m.com.Styles, common.ButtonOpts{
+			Text:    m.buttonLabel(kind),
+			Padding: 1,
+			Hovered: kind == m.hoverButton,
+		})
+	}
+	return views, kinds
+}
+
+// buttonAt returns the action button under a screen point, or
+// [mcpButtonNone].
+func (m *MCPConfig) buttonAt(p image.Point) mcpConfigButton {
+	for _, hit := range m.buttons {
+		if p.In(hit.rect) {
+			return hit.kind
+		}
+	}
+	return mcpButtonNone
+}
+
+// activateButton runs the same action as the matching key binding.
+func (m *MCPConfig) activateButton(kind mcpConfigButton) Action {
+	m.hoverButton = mcpButtonNone
+	switch kind {
+	case mcpButtonAdd:
+		m.pendingDelete = ""
+		m.beginAdd()
+	case mcpButtonToggle:
+		return m.toggleSelected()
+	case mcpButtonDelete:
+		return m.deleteSelected()
+	case mcpButtonSave:
+		return m.save()
+	case mcpButtonApply:
+		if err := m.applyInput(); err != nil {
+			m.err = err.Error()
+			return nil
+		}
+		m.mode = mcpConfigForm
+		m.err = ""
+	case mcpButtonCancel:
+		switch m.mode {
+		case mcpConfigInput:
+			m.mode = mcpConfigForm
+		case mcpConfigForm:
+			m.mode = mcpConfigList
+		}
+		m.err = ""
+	}
+	return nil
+}
+
+// rowAt returns the visible server row under a screen point, or -1. It hits
+// the rectangles published by the last Draw rather than re-deriving them.
+func (m *MCPConfig) rowAt(p image.Point) int {
+	for i, rect := range m.rowRects {
+		if p.In(rect) {
+			return i
+		}
+	}
+	return -1
+}
+
+// fieldAt returns the index of the form row under a screen point, or -1.
+func (m *MCPConfig) fieldAt(p image.Point) int {
+	for i, rect := range m.fieldRects {
+		if p.In(rect) {
+			return i
+		}
+	}
+	return -1
+}
+
+// textField reports whether a form row is edited through the text input.
+func (*MCPConfig) textField(field mcpConfigField) bool {
+	switch field {
+	case mcpFieldName, mcpFieldCommand, mcpFieldArgs, mcpFieldEnv, mcpFieldURL, mcpFieldHeaders:
+		return true
+	default:
+		return false
+	}
+}
+
+// setInputCursorAt moves the editing caret to the display column under a
+// click inside the value area of the current form row.
+func (m *MCPConfig) setInputCursorAt(x int) {
+	index := m.fieldIndex(m.fields())
+	if index < 0 || index >= len(m.fieldRects) {
+		return
+	}
+	valueX := m.fieldRects[index].Min.X + mcpFormValueOffset
+	m.input.SetCursor(m.inputIndexAt(max(0, x-valueX)))
+}
+
+// inputIndexAt maps a display column inside the visible input value to a
+// byte index usable by textinput.SetCursor. A horizontally shifted input
+// only paints a window of the value, so the window's start is recovered from
+// the rendered view before mapping the column.
+func (m *MCPConfig) inputIndexAt(column int) int {
+	if column <= 0 {
+		return 0
+	}
+	value := m.input.Value()
+	view := strings.TrimRight(ansi.Strip(m.input.View()), " ")
+	start := 0
+	if view != "" {
+		if index := strings.Index(value, view); index >= 0 {
+			start = index
+		}
+	}
+	return start + textIndexAtColumn(view, column)
+}
+
+// textIndexAtColumn returns the byte offset of the character covering the
+// display column, clamped to the end of s.
+func textIndexAtColumn(s string, column int) int {
+	width := 0
+	for index, r := range s {
+		w := ansi.StringWidth(string(r))
+		if column < width+w {
+			return index
+		}
+		width += w
+	}
+	return len(s)
 }
 
 func (m *MCPConfig) handleForm(msg tea.KeyPressMsg) Action {
@@ -267,6 +751,7 @@ func (m *MCPConfig) handleForm(msg tea.KeyPressMsg) Action {
 	case key.Matches(msg, m.keyMap.Back):
 		m.mode = mcpConfigList
 		m.err = ""
+		m.resetHover()
 		return nil
 	case key.Matches(msg, m.keyMap.Up):
 		m.field = fields[max(0, m.fieldIndex(fields)-1)]
@@ -305,6 +790,7 @@ func (m *MCPConfig) handleInput(msg tea.Msg) Action {
 		case key.Matches(keyMsg, m.keyMap.Back):
 			m.mode = mcpConfigForm
 			m.err = ""
+			m.resetHover()
 			return nil
 		case key.Matches(keyMsg, m.keyMap.Confirm):
 			if err := m.applyInput(); err != nil {
@@ -329,6 +815,7 @@ func (m *MCPConfig) beginAdd() {
 	m.field = mcpFieldName
 	m.mode = mcpConfigForm
 	m.err = ""
+	m.resetHover()
 	m.beginInput(mcpFieldName)
 }
 
@@ -352,6 +839,7 @@ func (m *MCPConfig) beginEdit(item MCPConfigItem) {
 	m.field = mcpFieldName
 	m.mode = mcpConfigForm
 	m.err = ""
+	m.resetHover()
 }
 
 // beginInput opens the text field for one form row.
@@ -363,6 +851,8 @@ func (m *MCPConfig) beginInput(field mcpConfigField) {
 	m.input.Focus()
 	m.mode = mcpConfigInput
 	m.err = ""
+	m.hoverButton = mcpButtonNone
+	m.hoverField = -1
 }
 
 // cycleTransport moves the draft through the transports the agent accepts
@@ -406,6 +896,8 @@ func (m *MCPConfig) save() Action {
 	m.draft.URL = strings.TrimSpace(m.draft.URL)
 	m.mode = mcpConfigList
 	m.err = ""
+	m.resetHover()
+	m.resetMouseClick()
 	return ActionMCPConfigSave{Draft: m.draft}
 }
 
@@ -508,9 +1000,9 @@ func (m *MCPConfig) fieldPlaceholder(field mcpConfigField) string {
 // input replaces that row's value, so the rest of the form stays visible.
 func (m *MCPConfig) formRows(innerWidth int) []string {
 	t := m.com.Styles
-	labelWidth := 11
-	rows := make([]string, 0, len(m.fields()))
-	for _, field := range m.fields() {
+	fields := m.fields()
+	rows := make([]string, 0, len(fields))
+	for index, field := range fields {
 		label := field.String()
 		value := m.fieldText(field)
 		if m.mode == mcpConfigInput && m.editingFor == field {
@@ -526,14 +1018,21 @@ func (m *MCPConfig) formRows(innerWidth int) []string {
 		if m.field == field && m.mode != mcpConfigInput {
 			marker = "› "
 		}
-		row := marker + lipgloss.NewStyle().Width(labelWidth).Render(label) + value
-		row = ansi.Truncate(row, max(0, innerWidth-2), "…")
+		row := marker + lipgloss.NewStyle().Width(mcpFormLabelWidth).Render(label) + value
+		rowWidth := max(0, innerWidth-2)
+		row = ansi.Truncate(row, rowWidth, "…")
+		row = lipgloss.NewStyle().Width(rowWidth).Render(row)
 		row = lipgloss.NewStyle().Padding(0, 1).Render(row)
-		if m.field == field && m.mode != mcpConfigInput {
+		selected := m.field == field && m.mode != mcpConfigInput
+		hovered := m.hoverField == index && m.mode != mcpConfigInput
+		switch {
+		case selected:
 			// Render selected rows as plain text: embedded styling would
-			// reset the selection background mid-line.
-			plain := ansi.Strip(row)
-			row = t.Dialog.SelectedItem.Render(plain)
+			// reset the selection background mid-line. The row already
+			// carries its padding, so the style must not add its own.
+			row = t.Dialog.SelectedItem.Padding(0).Render(ansi.Strip(row))
+		case hovered:
+			row = t.Dialog.HoveredItem.Padding(0).Render(ansi.Strip(row))
 		}
 		rows = append(rows, row)
 	}
@@ -564,24 +1063,24 @@ func (f mcpConfigField) String() string {
 	}
 }
 
-// listRows renders the server list. The warning for the selected entry is
-// appended below the rows instead of widening the status column.
-func (m *MCPConfig) listRows(innerWidth int) []string {
+// listRows renders the server list. width is the final rendered row width:
+// the caller subtracts the scrollbar column when one is painted. The warning
+// for the selected entry is appended below the rows instead of widening the
+// status column.
+func (m *MCPConfig) listRows(width int) []string {
 	if len(m.items) == 0 {
 		return nil
 	}
-	visible := min(maxVisibleToggleRows, len(m.items))
-	first := max(0, min(m.offset, len(m.items)-visible))
-	last := min(len(m.items), first+visible)
-	rowWidth := max(0, innerWidth-2)
-	rows := make([]string, 0, visible)
+	first, last := m.listWindow()
+	rowWidth := max(0, width-2)
+	rows := make([]string, 0, last-first)
 	for i := first; i < last; i++ {
-		rows = append(rows, m.listRow(m.items[i], rowWidth, i == m.cursor))
+		rows = append(rows, m.listRow(m.items[i], rowWidth, i == m.cursor, i == m.hoverRow))
 	}
 	return rows
 }
 
-func (m *MCPConfig) listRow(item MCPConfigItem, width int, selected bool) string {
+func (m *MCPConfig) listRow(item MCPConfigItem, width int, selected, hovered bool) string {
 	t := m.com.Styles
 	marker := "  "
 	if selected {
@@ -615,12 +1114,21 @@ func (m *MCPConfig) listRow(item MCPConfigItem, width int, selected bool) string
 	if status != "" {
 		row += " " + status
 	}
+	// Pad the row to its full width before adding the padding: the
+	// scrollbar must land on the last column the row block reserved.
 	row = ansi.Truncate(row, width, "…")
+	row = lipgloss.NewStyle().Width(width).Render(row)
 	row = lipgloss.NewStyle().Padding(0, 1).Render(row)
-	if selected {
-		return t.Dialog.SelectedItem.Render(ansi.Strip(row))
+	switch {
+	case selected:
+		// The row already carries its padding, so the style must not add
+		// its own and push the row past the dialog frame.
+		return t.Dialog.SelectedItem.Padding(0).Render(ansi.Strip(row))
+	case hovered:
+		return t.Dialog.HoveredItem.Padding(0).Render(ansi.Strip(row))
+	default:
+		return row
 	}
-	return row
 }
 
 // Draw implements Dialog.
@@ -630,43 +1138,82 @@ func (m *MCPConfig) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	m.width = max(0, min(mcpConfigDialogWidth, area.Dx()-border))
 	innerWidth := m.width - t.Dialog.View.GetHorizontalFrameSize()
 
-	// The form row prefixes every value with "› " + an 11-column label,
-	// so the input must be narrower than a plain dialog input.
-	m.input.SetWidth(max(0, innerWidth-1-2-11))
+	// The form row prefixes every value with "› " and a fixed label
+	// column, so the input must be narrower than a plain dialog input.
+	m.input.SetWidth(max(0, innerWidth-1-2-mcpFormLabelWidth))
 
 	rc := NewRenderContext(t, m.width)
 	rc.Title = "MCP Servers"
 	rc.AddPart(m.noteView(innerWidth))
 
+	// body is the section above the action buttons. Its painted height
+	// anchors the pointer geometry, so rows and fields are hit-tested where
+	// they were drawn instead of through a second layout.
+	var bodyView string
+	rowCount := 0
 	switch m.mode {
 	case mcpConfigList:
 		if len(m.items) == 0 {
-			rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).
-				Render("No MCP servers configured."))
+			bodyView = t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).
+				Render("No MCP servers configured.")
+			m.rowsArea = image.Rectangle{}
+			m.rowRects = m.rowRects[:0]
+			m.scrollbar = common.ScrollbarGeometry{}
+			m.scrollbarHovered = false
 			break
 		}
-		rows := m.listRows(innerWidth)
-		rc.AddPart(joinToggleRows(t, rows, len(m.items), min(maxVisibleToggleRows, len(m.items)), max(0, min(m.offset, max(0, len(m.items)-maxVisibleToggleRows)))))
+		first, last := m.listWindow()
+		rowCount = last - first
+		// Height and viewport both span the visible rows; the offset is the
+		// first item so thumb geometry maps back to the same rows.
+		m.scrollbar = common.NewScrollbarGeometry(rowCount, len(m.items), rowCount, first)
+		m.rowsFirst = first
+		rowWidth := innerWidth
+		if m.scrollbar.Visible() {
+			rowWidth = max(0, innerWidth-scrollbarColumnWidth)
+		}
+		rows := m.listRows(rowWidth)
+		parts := []string{joinToggleRows(t, rows, m.scrollbar, m.scrollbarHovered)}
 		if item := m.selectedItem(); item != nil && item.Warning != "" {
-			rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).Render(item.Warning))
+			parts = append(parts, t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).Render(item.Warning))
 		}
 		if m.pendingDelete != "" {
-			rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).
+			parts = append(parts, t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).
 				Render(fmt.Sprintf("Press d again to delete %q.", m.pendingDelete)))
 		}
+		bodyView = strings.Join(parts, "\n")
 	case mcpConfigForm, mcpConfigInput:
-		rc.AddPart(lipgloss.JoinVertical(lipgloss.Left, m.formRows(innerWidth)...))
+		m.rowsArea = image.Rectangle{}
+		m.rowRects = m.rowRects[:0]
+		m.scrollbar = common.ScrollbarGeometry{}
+		m.scrollbarHovered = false
+		parts := []string{lipgloss.JoinVertical(lipgloss.Left, m.formRows(innerWidth)...)}
 		if note := m.draftNote(); note != "" {
-			rc.AddPart(t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).Render(note))
+			parts = append(parts, t.Dialog.SecondaryText.Width(innerWidth).Padding(0, 1).Render(note))
 		}
 		if m.err != "" {
-			rc.AddPart(t.Dialog.TitleError.Width(innerWidth).Padding(0, 1).Render(m.err))
+			parts = append(parts, t.Dialog.TitleError.Width(innerWidth).Padding(0, 1).Render(m.err))
 		}
+		bodyView = strings.Join(parts, "\n")
 	}
+	rc.AddPart(bodyView)
+
+	buttonViews, buttonKinds := m.buttonViews()
+	buttonView := strings.Join(buttonViews, mcpConfigButtonGap)
+	rc.AddPart(buttonView)
 
 	rc.Help = renderDialogHelp(t, &m.help, m, innerWidth)
 
 	view := rc.Render()
+
+	// The buttons sit directly above the help line, so the shared
+	// bottom-anchored helper gives their painted rectangle. Everything
+	// above them is placed from that anchor and the body height.
+	buttonsArea := dialogListArea(area, view, buttonView, rc.Help, rc.ViewStyle,
+		lipgloss.NewStyle(), innerWidth, lipgloss.Height(buttonView))
+	m.layoutButtons(buttonViews, buttonKinds, buttonsArea)
+	m.layoutBody(area, buttonsArea, bodyView, rowCount, innerWidth)
+
 	cur := m.Cursor()
 	if cur != nil {
 		DrawCenterCursor(scr, area, view, cur)
@@ -674,6 +1221,66 @@ func (m *MCPConfig) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		DrawCenter(scr, area, view)
 	}
 	return cur
+}
+
+// layoutButtons records each painted button's screen rectangle.
+func (m *MCPConfig) layoutButtons(views []string, kinds []mcpConfigButton, area image.Rectangle) {
+	m.buttons = m.buttons[:0]
+	if area.Empty() {
+		return
+	}
+	x, y := area.Min.X+1, area.Min.Y
+	for i, view := range views {
+		width := lipgloss.Width(view)
+		m.buttons = append(m.buttons, mcpConfigButtonHit{
+			kind: kinds[i],
+			rect: image.Rect(x, y, x+width, y+1),
+		})
+		x += width + lipgloss.Width(mcpConfigButtonGap)
+	}
+}
+
+// layoutBody records the screen rectangles of the list rows or form fields
+// from the painted body block directly above the buttons.
+func (m *MCPConfig) layoutBody(area, buttonsArea image.Rectangle, bodyView string, rowCount, innerWidth int) {
+	if buttonsArea.Empty() || bodyView == "" {
+		m.rowsArea = image.Rectangle{}
+		m.rowRects = m.rowRects[:0]
+		m.fieldRects = m.fieldRects[:0]
+		return
+	}
+	bodyTop := buttonsArea.Min.Y - lipgloss.Height(bodyView)
+	x := buttonsArea.Min.X
+
+	switch m.mode {
+	case mcpConfigList:
+		if rowCount == 0 {
+			m.rowsArea = image.Rectangle{}
+			m.rowRects = m.rowRects[:0]
+			return
+		}
+		// joinToggleRows paints one blank spacer line above the rows.
+		top := bodyTop + 1
+		m.rowRects = m.rowRects[:0]
+		for i := 0; i < rowCount; i++ {
+			y := top + i
+			m.rowRects = append(m.rowRects, image.Rect(x, y, x+innerWidth, y+1))
+		}
+		m.rowsArea = image.Rect(x, top, x+innerWidth, top+rowCount).Intersect(area)
+	case mcpConfigForm, mcpConfigInput:
+		fields := m.fields()
+		m.fieldRects = m.fieldRects[:0]
+		for i := range fields {
+			y := bodyTop + i
+			if y < area.Min.Y || y >= area.Max.Y {
+				// Keep the slice aligned with fields(), but make the
+				// off-screen row unhittable.
+				m.fieldRects = append(m.fieldRects, image.Rectangle{})
+				continue
+			}
+			m.fieldRects = append(m.fieldRects, image.Rect(x, y, x+innerWidth, y+1))
+		}
+	}
 }
 
 // selectedItem returns the entry under the cursor, or nil when the list is
@@ -716,7 +1323,7 @@ func (m *MCPConfig) Cursor() *tea.Cursor {
 	t := m.com.Styles
 	view := t.Dialog.View
 	cur.X += view.GetBorderLeftSize() + view.GetPaddingLeft() + view.GetMarginLeft() +
-		1 /* row padding */ + 2 /* marker */ + 11 /* label */ + lipgloss.Width(m.input.Prompt)
+		mcpFormValueOffset + lipgloss.Width(m.input.Prompt)
 	innerWidth := m.width - view.GetHorizontalFrameSize()
 	cur.Y += view.GetBorderTopSize() + view.GetPaddingTop() + view.GetMarginTop() +
 		t.Dialog.Title.GetVerticalFrameSize() + 1 /* title */ +

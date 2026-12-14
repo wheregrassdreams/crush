@@ -33,24 +33,30 @@ func toggleVisibleOffset(cursor, offset, count, visible int) int {
 	return max(0, offset)
 }
 
-// joinToggleRows stacks the rendered rows and, when the content overflows
-// the viewport, appends a scrollbar column like the sessions and models
-// pickers.
-func joinToggleRows(t *styles.Styles, rows []string, contentSize, visible, offset int) string {
+// joinToggleRows stacks the rendered rows and, when geo is visible, appends
+// its scrollbar column like the sessions and models pickers.
+//
+// The rows must already be sized to fit beside the bar: reserve
+// [scrollbarColumnWidth] columns (the separator and the track) when geo is
+// visible, so a row never wraps the bar onto a separate line. The geometry
+// is passed in rather than recomputed so the caller can hit-test exactly the
+// rows that were painted.
+func joinToggleRows(t *styles.Styles, rows []string, geo common.ScrollbarGeometry, hovered bool) string {
 	if len(rows) == 0 {
 		return ""
 	}
 	// Compose line by line instead of a block-level JoinHorizontal: the
 	// scrollbar string splits into exactly len(rows) lines, so pairing
 	// them keeps every row's track glyph on the same line.
-	scrollLines := strings.Split(common.Scrollbar(t, len(rows), contentSize, visible, offset), "\n")
+	scroll := common.ScrollbarGeometryRows(t, geo, hovered)
+	scrollLines := strings.Split(scroll, "\n")
 	var b strings.Builder
 	for i, row := range rows {
 		if i > 0 {
 			b.WriteString("\n")
 		}
 		b.WriteString(row)
-		if i < len(scrollLines) {
+		if scroll != "" && i < len(scrollLines) {
 			b.WriteString(" ")
 			b.WriteString(scrollLines[i])
 		}
