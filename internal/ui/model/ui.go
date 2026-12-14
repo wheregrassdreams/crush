@@ -31,7 +31,6 @@ import (
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/fsext"
-	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/prompthistory"
@@ -414,6 +413,10 @@ type UI struct {
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
+	// pendingPermissions holds the tool-call IDs of permission requests
+	// awaiting a decision, keyed like the permission dialog. The terminal
+	// title marks attention while the set is non-empty.
+	pendingPermissions map[string]struct{}
 	// custom commands
 	customCommands []commands.CustomCommand
 
@@ -1150,6 +1153,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case workspace.CompactionUpdate:
 		m.syncCompactions(msg.SessionID)
 	case pubsub.Event[permission.PermissionRequest]:
+		m.trackPermissionRequest(msg.Payload)
 		// The server re-sends a pending request whenever a client reports
 		// its session; keep the dialog already showing it, so its scroll,
 		// diff mode, and selected button survive, and don't notify again.
@@ -4302,7 +4306,7 @@ func (m *UI) View() tea.View {
 		v.BackgroundColor = m.com.Styles.Background
 	}
 	v.ReportFocus = m.caps.ReportFocusEvents
-	v.WindowTitle = "crush " + home.Short(m.com.Workspace.WorkingDir())
+	v.WindowTitle = m.windowTitle()
 
 	key, cacheable := m.currentFrameKey()
 	if cacheable {
@@ -6420,6 +6424,9 @@ func (m *UI) collapsedInlineEditor() (dialog.CollapsibleInlineEditor, bool) {
 
 // handlePermissionNotification updates tool items when permission state changes.
 func (m *UI) handlePermissionNotification(notification permission.PermissionNotification) {
+	if notification.Granted || notification.Denied || notification.Cancelled {
+		m.resolvePermissionAttention(notification)
+	}
 	if toolItem := m.chat.MessageItem(notification.ToolCallID); toolItem != nil {
 		if permItem, ok := toolItem.(chat.ToolMessageItem); ok {
 			if notification.Granted {
