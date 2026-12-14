@@ -197,6 +197,13 @@ type AssistantMessageItem struct {
 	thinkingViewMode  thinkingViewMode
 	thinkingBoxHeight int // Tracks the rendered thinking box height for click detection.
 
+	// thinkingTruncated records whether the last collapsed thinking
+	// render hid lines behind the truncation hint. thinkingRendered
+	// distinguishes "not rendered yet" (where CanExpand falls back to
+	// a cheap source-line estimate) from "rendered and it fits".
+	thinkingTruncated bool
+	thinkingRendered  bool
+
 	// planAgent marks this item as plan-agent output. While the plan
 	// streams (the message is not finished) and the plan-start marker
 	// has arrived, the content renders as an open plan card: top and
@@ -878,6 +885,7 @@ func (a *AssistantMessageItem) cachedError(width int) string {
 // ThinkingBox style is applied on top of the (already-windowed)
 // lines so the visual box matches what the user sees today.
 func (a *AssistantMessageItem) renderThinking(thinking string, width int) string {
+	a.thinkingRendered = true
 	renderer := common.QuietMarkdownRenderer(a.sty, width)
 	rendered := a.streamingThinking.Render(thinking, width, renderer)
 	rendered = strings.TrimSpace(rendered)
@@ -896,6 +904,7 @@ func (a *AssistantMessageItem) renderThinking(thinking string, width int) string
 	case thinkingCollapsed:
 		totalLines = renderedLines
 		// Avoid hiding a single line; showing it beats the hint.
+		a.thinkingTruncated = totalLines > maxCollapsedThinkingHeight+1
 		if totalLines > maxCollapsedThinkingHeight+1 {
 			tail, hidden := tailLines(rendered, maxCollapsedThinkingHeight, totalLines)
 			hint := a.sty.Messages.ThinkingTruncationHint.Render(
@@ -1018,10 +1027,27 @@ func (a *AssistantMessageItem) BlockText() string {
 	return a.message.ReasoningContent().Thinking
 }
 
-// CanExpand implements [BlockExpandState]. Only a turn with thinking has
-// something to expand; the toggle is a no-op otherwise.
+// CanExpand implements [BlockExpandState]. A turn has something to expand
+// when its collapsed thinking view actually hides lines, or when it is
+// already in an expanded view so the user can collapse it. A one-line
+// thought has nothing to show and stays non-expandable.
 func (a *AssistantMessageItem) CanExpand() bool {
-	return a.message != nil && strings.TrimSpace(a.message.ReasoningContent().Thinking) != ""
+	if a.message == nil {
+		return false
+	}
+	thinking := strings.TrimSpace(a.message.ReasoningContent().Thinking)
+	if thinking == "" {
+		return false
+	}
+	if a.thinkingViewMode != thinkingCollapsed {
+		return true
+	}
+	if a.thinkingRendered {
+		return a.thinkingTruncated
+	}
+	// Not rendered yet: use the cheap logical-line estimate so an
+	// off-screen long block still advertises the affordance.
+	return 1+strings.Count(thinking, "\n") > maxCollapsedThinkingHeight+1
 }
 
 // Expanded implements [BlockExpandState].
@@ -1088,7 +1114,7 @@ func (a *AssistantMessageItem) clearCache() {
 // there is nothing to expand, and mutating the view mode would
 // thrash the thinking-section cache key for no visible benefit.
 func (a *AssistantMessageItem) ToggleExpanded() bool {
-	if strings.TrimSpace(a.message.ReasoningContent().Thinking) == "" {
+	if !a.CanExpand() {
 		return a.thinkingViewMode != thinkingCollapsed
 	}
 	switch a.thinkingViewMode {

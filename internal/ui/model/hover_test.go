@@ -18,6 +18,12 @@ import (
 // newHoverTestTool builds a finished tool card for hover tests.
 func newHoverTestTool(t *testing.T, u *UI, id, path string) chat.ToolMessageItem {
 	t.Helper()
+	return newHoverTestToolWithOutput(t, u, id, path, "package hover")
+}
+
+// newHoverTestToolWithOutput builds a hover fixture whose result is output.
+func newHoverTestToolWithOutput(t *testing.T, u *UI, id, path, output string) chat.ToolMessageItem {
+	t.Helper()
 	now := time.Now()
 	item := chat.NewToolMessageItem(
 		u.com.Styles,
@@ -32,7 +38,7 @@ func newHoverTestTool(t *testing.T, u *UI, id, path string) chat.ToolMessageItem
 		&message.ToolResult{
 			ToolCallID:   id,
 			Name:         "view",
-			Content:      "package hover",
+			Content:      output,
 			FinishedAtMs: now.UnixMilli(),
 		},
 		false,
@@ -113,7 +119,10 @@ func TestToolCardHoverRendersAccentAndHint(t *testing.T) {
 	t.Parallel()
 
 	u := newTestUI()
-	item := newHoverTestTool(t, u, "tool-1", "internal/ui/model/ui.go")
+	// The card needs output that does not fit collapsed, otherwise the
+	// expand affordance is rightly absent.
+	item := newHoverTestToolWithOutput(t, u, "tool-1", "internal/ui/model/ui.go",
+		strings.Repeat("line\n", 20))
 	hoverable, ok := item.(chat.Hoverable)
 	require.True(t, ok, "tool cards must be hoverable")
 
@@ -244,7 +253,9 @@ func TestHoverAccentSurvivesDisabledTooltip(t *testing.T) {
 
 	u := newFrameTestUI(t)
 	u.mouseHover = true
-	item := newHoverTestTool(t, u, "tool-1", "a.go")
+	// The card needs output that does not fit collapsed, otherwise the
+	// expand hint is rightly absent.
+	item := newHoverTestToolWithOutput(t, u, "tool-1", "a.go", strings.Repeat("line\n", 20))
 	u.chat.SetMessages(item)
 	u.chat.ScrollToBottom()
 	u.updateLayoutAndSize()

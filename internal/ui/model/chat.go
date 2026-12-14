@@ -1132,6 +1132,13 @@ func (m *Chat) ToggleExpandedMessage(id string) bool {
 	if item == nil {
 		return false
 	}
+	msgItem, ok := item.(chat.MessageItem)
+	if !ok {
+		return false
+	}
+	if expandable, _ := chat.BlockExpandable(msgItem); !expandable {
+		return false
+	}
 	expandable, ok := item.(chat.Expandable)
 	if !ok {
 		return false
@@ -1152,6 +1159,13 @@ func (m *Chat) ToggleFocusedToolExpanded() bool {
 		return false
 	}
 	if _, ok := item.(chat.ToolMessageItem); !ok {
+		return false
+	}
+	msgItem, ok := item.(chat.MessageItem)
+	if !ok {
+		return false
+	}
+	if expandable, _ := chat.BlockExpandable(msgItem); !expandable {
 		return false
 	}
 	expandable, ok := item.(chat.Expandable)
@@ -1231,9 +1245,21 @@ func (m *Chat) lastSelectable() int {
 	return -1
 }
 
-// ToggleExpandedSelectedItem expands the selected message item if it is expandable.
+// ToggleExpandedSelectedItem expands the selected message item if it has
+// something to expand. A short block whose content already fits is a no-op.
 func (m *Chat) ToggleExpandedSelectedItem() {
-	if expandable, ok := m.list.SelectedItem().(chat.Expandable); ok {
+	item := m.list.SelectedItem()
+	if item == nil {
+		return
+	}
+	msgItem, ok := item.(chat.MessageItem)
+	if !ok {
+		return
+	}
+	if expandable, _ := chat.BlockExpandable(msgItem); !expandable {
+		return
+	}
+	if expandable, ok := item.(chat.Expandable); ok {
 		wasFollowing := m.follow
 		expandable.ToggleExpanded()
 		if wasFollowing {
@@ -1375,6 +1401,15 @@ func (m *Chat) HandleDelayedClick(msg DelayedClickMsg) bool {
 		// the click is on their expandable region, so this avoids
 		// toggling expansion for clicks outside the clickable area.
 		if handled {
+			// Only toggle when the item actually has hidden content:
+			// clicking a card whose output already fits must do nothing.
+			msgItem, ok := selectedItem.(chat.MessageItem)
+			if !ok {
+				return handled
+			}
+			if expandable, _ := chat.BlockExpandable(msgItem); !expandable {
+				return handled
+			}
 			if expandable, ok := selectedItem.(chat.Expandable); ok {
 				wasFollowing := m.follow
 				expandable.ToggleExpanded()

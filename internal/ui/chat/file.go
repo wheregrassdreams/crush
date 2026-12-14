@@ -93,7 +93,7 @@ func (v *ViewToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 	}
 
 	// Render code content with syntax highlighting.
-	body := toolOutputCodeContent(sty, params.FilePath, content, params.Offset, cappedWidth, opts.ExpandedContent)
+	body := toolOutputCodeContent(sty, params.FilePath, content, params.Offset, cappedWidth, opts)
 	return joinToolParts(header, body)
 }
 
@@ -150,16 +150,16 @@ func (w *WriteToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 	if opts.Result.IsError {
 		var meta tools.WriteResponseMetadata
 		if err := json.Unmarshal([]byte(opts.Result.Metadata), &meta); err == nil && meta.Diff != "" {
-			errLine := toolErrorBlock(sty, opts.Result, cappedWidth, opts.ExpandedContent)
-			diff := toolOutputDiffContentFromUnified(sty, meta.Diff, cappedWidth, opts.ExpandedContent)
+			errLine := toolErrorBlock(sty, opts.Result, cappedWidth, opts)
+			diff := toolOutputDiffContentFromUnified(sty, meta.Diff, cappedWidth, opts)
 			return strings.Join([]string{header, "", errLine, "", diff}, "\n")
 		}
-		return joinToolParts(header, toolErrorBlock(sty, opts.Result, cappedWidth, opts.ExpandedContent))
+		return joinToolParts(header, toolErrorBlock(sty, opts.Result, cappedWidth, opts))
 	}
 
 	// Render code content with syntax highlighting.
 	if params.Content != "" {
-		body := toolOutputCodeContent(sty, params.FilePath, params.Content, 0, cappedWidth, opts.ExpandedContent)
+		body := toolOutputCodeContent(sty, params.FilePath, params.Content, 0, cappedWidth, opts)
 		return joinToolParts(header, body)
 	}
 
@@ -219,11 +219,11 @@ func (e *EditToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 	var meta tools.EditResponseMetadata
 	if err := json.Unmarshal([]byte(opts.Result.Metadata), &meta); err != nil {
 		bodyWidth := width - toolBodyLeftPaddingTotal
-		body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts.ExpandedContent))
+		body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts))
 		return joinToolParts(header, body)
 	}
 
-	diff := toolOutputDiffContent(sty, file, meta.OldContent, meta.NewContent, width, opts.ExpandedContent)
+	diff := toolOutputDiffContent(sty, file, meta.OldContent, meta.NewContent, width, opts)
 
 	// On error (e.g. denied permission), show the error above the diff. An
 	// edit can also fail before there is any diff to show — refusing to touch
@@ -231,7 +231,7 @@ func (e *EditToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 	// content. Rendering a diff of nothing still emits its padding, which
 	// reads as a stray blank line hanging under the error.
 	if opts.Result.IsError {
-		errLine := toolErrorBlock(sty, opts.Result, width, opts.ExpandedContent)
+		errLine := toolErrorBlock(sty, opts.Result, width, opts)
 		if meta.OldContent == "" && meta.NewContent == "" {
 			return joinToolParts(header, errLine)
 		}
@@ -299,12 +299,12 @@ func (m *MultiEditToolRenderContext) RenderTool(sty *styles.Styles, width int, o
 	var meta tools.MultiEditResponseMetadata
 	if err := json.Unmarshal([]byte(opts.Result.Metadata), &meta); err != nil {
 		bodyWidth := width - toolBodyLeftPaddingTotal
-		body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts.ExpandedContent))
+		body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts))
 		return joinToolParts(header, body)
 	}
 
 	// Render diff with optional failed edits note.
-	diff := toolOutputMultiEditDiffContent(sty, file, meta, len(params.Edits), width, opts.ExpandedContent)
+	diff := toolOutputMultiEditDiffContent(sty, file, meta, len(params.Edits), width, opts)
 
 	// On error (e.g. denied permission), show the error above the diff. An
 	// edit can also fail before there is any diff to show — refusing to touch
@@ -312,7 +312,7 @@ func (m *MultiEditToolRenderContext) RenderTool(sty *styles.Styles, width int, o
 	// content. Rendering a diff of nothing still emits its padding, which
 	// reads as a stray blank line hanging under the error.
 	if opts.Result.IsError {
-		errLine := toolErrorBlock(sty, opts.Result, width, opts.ExpandedContent)
+		errLine := toolErrorBlock(sty, opts.Result, width, opts)
 		if meta.OldContent == "" && meta.NewContent == "" {
 			return joinToolParts(header, errLine)
 		}
@@ -380,6 +380,6 @@ func (d *DownloadToolRenderContext) RenderTool(sty *styles.Styles, width int, op
 	}
 
 	bodyWidth := cappedWidth - toolBodyLeftPaddingTotal
-	body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts.ExpandedContent))
+	body := sty.Tool.Body.Render(toolOutputPlainContent(sty, opts.Result.Content, bodyWidth, opts))
 	return joinToolParts(header, body)
 }

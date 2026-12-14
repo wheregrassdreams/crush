@@ -37,11 +37,14 @@ type ShellItem struct {
 	output          strings.Builder
 	exitCode        int
 	expandedContent bool
-	xOffset         int
-	maxLineWidth    int // computed during render, used to clamp xOffset
-	sty             *styles.Styles
-	pending         bool
-	anim            *anim.Anim
+	// truncated records whether the last render hid output behind the
+	// expand affordance.
+	truncated    bool
+	xOffset      int
+	maxLineWidth int // computed during render, used to clamp xOffset
+	sty          *styles.Styles
+	pending      bool
+	anim         *anim.Anim
 }
 
 var (
@@ -176,9 +179,10 @@ func (s *ShellItem) BlockText() string {
 	return text
 }
 
-// CanExpand implements [BlockExpandState].
+// CanExpand implements [BlockExpandState]. Output that already fits has
+// nothing to expand; an expanded item can always be collapsed.
 func (s *ShellItem) CanExpand() bool {
-	return true
+	return s.expandedContent || s.truncated
 }
 
 // Expanded implements [BlockExpandState].
@@ -212,14 +216,19 @@ func (s *ShellItem) ScrollHorizontal(delta int) {
 	s.Bump()
 }
 
-// ToggleExpanded toggles the expanded state and invalidates the cache.
+// ToggleExpanded toggles the expanded state and invalidates the cache. It
+// is a no-op when the collapsed output already fits.
 func (s *ShellItem) ToggleExpanded() bool {
+	if !s.CanExpand() {
+		return s.expandedContent
+	}
 	s.expandedContent = !s.expandedContent
 	s.Bump()
 	return s.expandedContent
 }
 
 func (s *ShellItem) RawRender(width int) string {
+	s.truncated = false
 	cappedWidth := cappedMessageWidth(width)
 
 	cmd := strings.ReplaceAll(s.command, "\n", " ")
@@ -275,6 +284,7 @@ func (s *ShellItem) RawRender(width int) string {
 	truncatedCount := 0
 	if !s.expandedContent && totalLines > shellMaxCollapsedLines {
 		truncatedCount = totalLines - shellMaxCollapsedLines
+		s.truncated = true
 		if s.pending {
 			raw = lastLines(raw, shellMaxCollapsedLines)
 		} else {

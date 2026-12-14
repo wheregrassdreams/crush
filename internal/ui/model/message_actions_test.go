@@ -2,6 +2,7 @@ package model
 
 import (
 	"image"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,8 +38,13 @@ func blockTestAssistant(sty *styles.Styles, thinking string) chat.MessageItem {
 	})
 }
 
-// blockTestTool builds a tool card with copyable result content.
+// blockTestTool builds a short tool card with copyable result content.
 func blockTestTool(sty *styles.Styles) chat.MessageItem {
+	return blockTestToolWithContent(sty, "package main")
+}
+
+// blockTestToolWithContent builds a tool card whose result is content.
+func blockTestToolWithContent(sty *styles.Styles, content string) chat.MessageItem {
 	return chat.NewToolMessageItem(sty, "msg-1", message.ToolCall{
 		ID:       "tool-1",
 		Name:     "view",
@@ -47,8 +53,17 @@ func blockTestTool(sty *styles.Styles) chat.MessageItem {
 	}, &message.ToolResult{
 		ToolCallID: "tool-1",
 		Name:       "view",
-		Content:    "package main",
+		Content:    content,
 	}, false, "/tmp")
+}
+
+// blockTestLongTool builds a tool card whose collapsed render hides lines,
+// so it is expandable.
+func blockTestLongTool(sty *styles.Styles) chat.MessageItem {
+	item := blockTestToolWithContent(sty, strings.Repeat("line\n", 20))
+	// CanExpand becomes truthful once the card has rendered.
+	_ = item.Render(80)
+	return item
 }
 
 func menuLabels(actions []dialog.MessageAction) []string {
@@ -75,12 +90,23 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		require.Equal(t, dialog.MessageActionClose, actions[2].Kind)
 	})
 
-	t.Run("assistant with thinking adds expand", func(t *testing.T) {
+	t.Run("assistant with long thinking adds expand", func(t *testing.T) {
 		t.Parallel()
-		actions, ok := blockMenuActions(blockTestAssistant(sty, "reasoning"))
+		item := blockTestAssistant(sty, strings.Repeat("reasoning line\n\n", 15))
+		_ = item.Render(80)
+		actions, ok := blockMenuActions(item)
 		require.True(t, ok)
 		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
 		require.Equal(t, dialog.MessageActionToggleExpand, actions[2].Kind)
+	})
+
+	t.Run("assistant with short thinking has no expand row", func(t *testing.T) {
+		t.Parallel()
+		item := blockTestAssistant(sty, "one-line thought")
+		_ = item.Render(80)
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
 	})
 
 	t.Run("assistant without thinking has no expand row", func(t *testing.T) {
@@ -90,29 +116,50 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
 	})
 
-	t.Run("tool card copies and expands", func(t *testing.T) {
+	t.Run("short tool card copies without expand", func(t *testing.T) {
 		t.Parallel()
-		actions, ok := blockMenuActions(blockTestTool(sty))
+		item := blockTestTool(sty)
+		_ = item.Render(80)
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+		require.Contains(t, actions[0].Text, "package main")
+	})
+
+	t.Run("truncated tool card copies and expands", func(t *testing.T) {
+		t.Parallel()
+		actions, ok := blockMenuActions(blockTestLongTool(sty))
 		require.True(t, ok)
 		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
-		require.Contains(t, actions[0].Text, "package main")
+		require.Contains(t, actions[0].Text, "line")
 	})
 
 	t.Run("expanded tool card labels collapse", func(t *testing.T) {
 		t.Parallel()
-		item := blockTestTool(sty)
+		item := blockTestLongTool(sty)
 		item.(chat.Expandable).ToggleExpanded()
 		actions, ok := blockMenuActions(item)
 		require.True(t, ok)
 		require.Equal(t, "Collapse", actions[2].Label)
 	})
 
-	t.Run("shell item copies and expands", func(t *testing.T) {
+	t.Run("short shell item copies without expand", func(t *testing.T) {
 		t.Parallel()
-		actions, ok := blockMenuActions(chat.NewShellItem(sty, "echo hi", "hi", 0))
+		item := chat.NewShellItem(sty, "echo hi", "hi", 0)
+		_ = item.Render(80)
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+	})
+
+	t.Run("truncated shell item copies and expands", func(t *testing.T) {
+		t.Parallel()
+		item := chat.NewShellItem(sty, "seq 1 20", strings.Repeat("line\n", 20), 0)
+		_ = item.Render(80)
+		actions, ok := blockMenuActions(item)
 		require.True(t, ok)
 		require.Equal(t, []string{"Copy", "Copy to prompt", "Expand", "Close"}, menuLabels(actions))
-		require.Equal(t, "$ echo hi\nhi", actions[0].Text)
+		require.Contains(t, actions[0].Text, "line")
 	})
 
 	t.Run("notice copies without expand", func(t *testing.T) {
@@ -250,7 +297,7 @@ func TestMessageActionsToggleExpand(t *testing.T) {
 	t.Parallel()
 
 	u := newFrameTestUI(t)
-	item := blockTestTool(u.com.Styles)
+	item := blockTestLongTool(u.com.Styles)
 	u.chat.SetMessages(item)
 	u.chat.ScrollToTop()
 	u.updateLayoutAndSize()

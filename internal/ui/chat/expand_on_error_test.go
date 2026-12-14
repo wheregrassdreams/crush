@@ -211,14 +211,22 @@ func TestUserCollapseSticksAfterAutoExpand(t *testing.T) {
 	require.False(t, expanded(t, item))
 }
 
-// Expanding a card by hand before its result arrives also disables the
-// policy: the card stays as the user left it.
+// A running card with no output has nothing to expand, but once live
+// output is long enough the user can open it. Expanding by hand before the
+// result arrives disables the auto-expand policy: the card stays as the
+// user left it.
 func TestUserExpandBeforeResultIsNotOverridden(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
 	item := errorItem(t, &sty, nil)
-	require.True(t, item.(Expandable).ToggleExpanded(), "the user opens the running card")
+	require.False(t, item.(Expandable).ToggleExpanded(),
+		"a running card with no output has nothing to expand")
+
+	item.(LiveOutputItem).SetLiveOutput(strings.Repeat("streaming line\n", 20))
+	_ = item.Render(80)
+	require.True(t, item.(Expandable).ToggleExpanded(),
+		"the user opens the running card once it has output")
 
 	item.SetResult(&message.ToolResult{ToolCallID: "c1", Content: "boom", IsError: true})
 	require.True(t, expanded(t, item), "the user's expansion is kept")

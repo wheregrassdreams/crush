@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -138,7 +139,7 @@ func TestBlockExpandable(t *testing.T) {
 		require.False(t, expanded)
 	})
 
-	t.Run("tool card reports its toggle state", func(t *testing.T) {
+	t.Run("short tool card is not expandable", func(t *testing.T) {
 		t.Parallel()
 		item := NewToolMessageItem(sty, "msg-1", message.ToolCall{
 			ID:       "tool-1",
@@ -146,19 +147,48 @@ func TestBlockExpandable(t *testing.T) {
 			Input:    `{"file_path":"main.go"}`,
 			Finished: true,
 		}, &message.ToolResult{ToolCallID: "tool-1", Name: "view", Content: "package main"}, false, "/tmp")
+		_ = item.Render(80)
+		expandable, expanded := BlockExpandable(item)
+		require.False(t, expandable, "output that already fits has nothing to expand")
+		require.False(t, expanded)
+		require.False(t, item.(Expandable).ToggleExpanded(),
+			"toggling a short card is a no-op")
+	})
+
+	t.Run("truncated tool card reports its toggle state", func(t *testing.T) {
+		t.Parallel()
+		item := NewToolMessageItem(sty, "msg-1", message.ToolCall{
+			ID:       "tool-1",
+			Name:     "view",
+			Input:    `{"file_path":"main.go"}`,
+			Finished: true,
+		}, &message.ToolResult{ToolCallID: "tool-1", Name: "view", Content: buildLines(20)}, false, "/tmp")
+		_ = item.Render(80)
 		expandable, expanded := BlockExpandable(item)
 		require.True(t, expandable)
 		require.False(t, expanded)
 
 		require.True(t, item.(Expandable).ToggleExpanded())
+		_ = item.Render(80)
 		expandable, expanded = BlockExpandable(item)
 		require.True(t, expandable)
 		require.True(t, expanded)
 	})
 
-	t.Run("shell item reports its toggle state", func(t *testing.T) {
+	t.Run("short shell item is not expandable", func(t *testing.T) {
 		t.Parallel()
-		item := NewShellItem(sty, "seq 1 100", "1\n2\n3", 0)
+		item := NewShellItem(sty, "echo hi", "hi", 0)
+		_ = item.Render(80)
+		expandable, _ := BlockExpandable(item)
+		require.False(t, expandable)
+		require.False(t, item.(Expandable).ToggleExpanded(),
+			"toggling a short shell item is a no-op")
+	})
+
+	t.Run("truncated shell item reports its toggle state", func(t *testing.T) {
+		t.Parallel()
+		item := NewShellItem(sty, "seq 1 100", buildLines(20), 0)
+		_ = item.Render(80)
 		expandable, expanded := BlockExpandable(item)
 		require.True(t, expandable)
 		require.False(t, expanded)
@@ -168,18 +198,24 @@ func TestBlockExpandable(t *testing.T) {
 		require.True(t, expanded)
 	})
 
-	t.Run("assistant expands only with thinking", func(t *testing.T) {
+	t.Run("assistant expands only with hidden thinking", func(t *testing.T) {
 		t.Parallel()
 		without := blockTestAssistant(sty, "reply", "")
 		expandable, _ := BlockExpandable(without)
 		require.False(t, expandable, "an assistant turn without thinking has nothing to expand")
 
-		with := blockTestAssistant(sty, "reply", "reasoning")
-		expandable, expanded := BlockExpandable(with)
+		short := blockTestAssistant(sty, "reply", "one-line thought")
+		_ = short.Render(80)
+		expandable, _ = BlockExpandable(short)
+		require.False(t, expandable, "a short thought has nothing to expand")
+
+		long := blockTestAssistant(sty, "reply", strings.Repeat("line\n\n", 20))
+		_ = long.Render(80)
+		expandable, expanded := BlockExpandable(long)
 		require.True(t, expandable)
 		require.False(t, expanded)
-		require.True(t, with.ToggleExpanded())
-		_, expanded = BlockExpandable(with)
+		require.True(t, long.ToggleExpanded())
+		_, expanded = BlockExpandable(long)
 		require.True(t, expanded)
 	})
 }

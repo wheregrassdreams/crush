@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -52,10 +53,13 @@ func TestAssistantMessageItem_MutatorsBumpVersion(t *testing.T) {
 		return &message.Message{ID: "a-mut", Role: message.Assistant, Parts: parts}
 	}
 
-	item := NewAssistantMessageItem(&sty, build("thinking", "content")).(*AssistantMessageItem)
+	// Long enough that the collapsed thinking view hides lines, so
+	// ToggleExpanded has a real state transition to bump.
+	longThinking := strings.Repeat("thought\n", maxCollapsedThinkingHeight+4)
+	item := NewAssistantMessageItem(&sty, build(longThinking, "content")).(*AssistantMessageItem)
 
 	requireBump(t, "SetMessage", item, func() {
-		item.SetMessage(build("thinking", "more content"))
+		item.SetMessage(build(longThinking, "more content"))
 	})
 	requireBump(t, "SetFocused", item, func() {
 		item.SetFocused(true)
@@ -63,8 +67,8 @@ func TestAssistantMessageItem_MutatorsBumpVersion(t *testing.T) {
 	requireBump(t, "SetHighlight", item, func() {
 		item.SetHighlight(0, 0, 0, 5)
 	})
-	// ToggleExpanded only mutates state when there is non-empty
-	// thinking text — which the build helper provides.
+	// ToggleExpanded only mutates state when the thinking view
+	// actually hides content — which the long fixture provides.
 	requireBump(t, "ToggleExpanded", item, func() {
 		item.ToggleExpanded()
 	})
@@ -138,11 +142,15 @@ func TestBaseToolMessageItem_MutatorsBumpVersion(t *testing.T) {
 	requireBump(t, "SetToolCall", v, func() {
 		tc2 := tc
 		tc2.Input = `{"command":"echo"}`
+		tc2.Finished = true
 		item.SetToolCall(tc2)
 	})
 	requireBump(t, "SetResult", v, func() {
-		item.SetResult(&message.ToolResult{ToolCallID: "tc1", Content: "ok"})
+		item.SetResult(&message.ToolResult{ToolCallID: "tc1", Content: strings.Repeat("ok\n", 20)})
 	})
+	// The card reports truncation only after a render, so populate it
+	// before exercising the toggle.
+	_ = item.Render(80)
 	requireBump(t, "SetStatus", v, func() {
 		item.SetStatus(ToolStatusSuccess)
 	})

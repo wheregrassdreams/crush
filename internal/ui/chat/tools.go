@@ -143,6 +143,20 @@ type ToolRenderOpts struct {
 	// Hovered reports whether the card is under the mouse pointer, so the
 	// renderer can accent its title.
 	Hovered bool
+	// MarkTruncated reports that the render hid content behind an expand
+	// affordance. Renderers call it whenever they emit a truncation
+	// hint. The item resets it before each render, so a stale flag from
+	// a different width cannot keep a card expandable.
+	MarkTruncated func()
+}
+
+// noteTruncated records that the current render hid content. It is a
+// no-op when no reporter is attached, which keeps the render helpers
+// usable on their own.
+func (o *ToolRenderOpts) noteTruncated() {
+	if o != nil && o.MarkTruncated != nil {
+		o.MarkTruncated()
+	}
 }
 
 // IsStreamingInput reports whether the model is still writing the call's
@@ -205,6 +219,10 @@ type baseToolMessageItem struct {
 	sty             *styles.Styles
 	anim            *anim.Anim
 	expandedContent bool
+	// truncated records whether the last render hid content behind the
+	// expand affordance. It is recomputed on every render and is what
+	// makes CanExpand truthful for cards whose output already fits.
+	truncated bool
 	// userToggledExpand records that the user chose this card's expansion
 	// state. Once set, a later error result never expands it again.
 	userToggledExpand bool
@@ -420,15 +438,10 @@ func (t *baseToolMessageItem) RawRender(width int) string {
 // failed before any input was written: its renderer would only say the
 // input is invalid, so it gets its name and the real error instead.
 func (t *baseToolMessageItem) renderTool(width int) string {
-	if t.result != nil && t.result.IsError && strings.TrimSpace(t.toolCall.Input) == "" {
-		width = cappedMessageWidth(width)
-		header := toolHeader(t.sty, t.computeStatus(), prettifyToolName(t.toolCall.Name), width, nil)
-		if t.isCompact {
-			return header
-		}
-		return joinToolParts(header, toolErrorBlock(t.sty, t.result, width, t.expandedContent))
-	}
-	return t.toolRenderer.RenderTool(t.sty, width, &ToolRenderOpts{
+	// The flag describes this render only; reset it before the renderer
+	// runs so a wider layout that no longer truncates clears it.
+	t.truncated = false
+	opts := &ToolRenderOpts{
 		ToolCall:        t.toolCall,
 		Result:          t.result,
 		Anim:            t.anim,
@@ -439,7 +452,17 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		Elapsed:         t.elapsed(),
 		LiveOutput:      t.liveOutput,
 		Hovered:         t.hovered,
-	})
+		MarkTruncated:   func() { t.truncated = true },
+	}
+	if t.result != nil && t.result.IsError && strings.TrimSpace(t.toolCall.Input) == "" {
+		width = cappedMessageWidth(width)
+		header := toolHeader(t.sty, t.computeStatus(), prettifyToolName(t.toolCall.Name), width, nil)
+		if t.isCompact {
+			return header
+		}
+		return joinToolParts(header, toolErrorBlock(t.sty, t.result, width, opts))
+	}
+	return t.toolRenderer.RenderTool(t.sty, width, opts)
 }
 
 // Render renders the tool message item at the given width.
@@ -480,12 +503,16 @@ func (t *baseToolMessageItem) Render(width int) string {
 		lines[i] = prefix + ln
 	}
 	out := strings.Join(lines, "\n")
-	if !t.isCompact {
+	if !t.isCompact && t.CanExpand() {
+		hoverHint, focusedHint := hoverExpandHint, focusedExpandHint
+		if t.expandedContent {
+			hoverHint, focusedHint = hoverCollapseHint, focusedCollapseHint
+		}
 		switch {
 		case t.hovered:
-			out = addFooterHint(t.sty, out, width, hoverExpandHint)
+			out = addFooterHint(t.sty, out, width, hoverHint)
 		case t.focused:
-			out = addFooterHint(t.sty, out, width, focusedExpandHint)
+			out = addFooterHint(t.sty, out, width, focusedHint)
 		}
 	}
 	if useCache {
@@ -637,6 +664,9 @@ func (t *baseToolMessageItem) SetSpinningFunc(fn SpinningFunc) {
 // ToggleExpanded toggles the expanded state of the thinking box. Toggling is
 // an explicit user choice, so auto-expansion never overrides it afterwards.
 func (t *baseToolMessageItem) ToggleExpanded() bool {
+	if !t.CanExpand() {
+		return t.expandedContent
+	}
 	t.userToggledExpand = true
 	t.expandedContent = !t.expandedContent
 	t.clearCache()
@@ -746,8 +776,10 @@ func primaryToolParam(input string) string {
 // Keeping them on the existing footer line means hover and message focus
 // never change the card's height, so the transcript below does not jump.
 const (
-	hoverExpandHint   = " · click to expand"
-	focusedExpandHint = " · enter to expand"
+	hoverExpandHint     = " · click to expand"
+	focusedExpandHint   = " · enter to expand"
+	hoverCollapseHint   = " · click to collapse"
+	focusedCollapseHint = " · enter to collapse"
 )
 
 // addFooterHint appends an affordance to the last line of a rendered card,
@@ -776,11 +808,12 @@ func (t *baseToolMessageItem) BlockText() string {
 	return t.formatToolForCopy()
 }
 
-// CanExpand implements [BlockExpandState]. A tool card always toggles, even
-// when its current output fits: the extra state is harmless and the action
-// is consistent across cards.
+// CanExpand implements [BlockExpandState]. A card toggles only when its
+// collapsed render hid content, or when it is already expanded so the
+// user can collapse it. A short card whose output fits has nothing to
+// expand.
 func (t *baseToolMessageItem) CanExpand() bool {
-	return true
+	return t.expandedContent || t.truncated
 }
 
 // Expanded implements [BlockExpandState].
@@ -916,7 +949,7 @@ func toolEarlyStateContent(sty *styles.Styles, opts *ToolRenderOpts, width int) 
 	var msg string
 	switch opts.Status {
 	case ToolStatusError:
-		msg = toolErrorBlock(sty, opts.Result, width, opts.ExpandedContent)
+		msg = toolErrorBlock(sty, opts.Result, width, opts)
 	case ToolStatusCanceled:
 		msg = sty.Tool.StateCancelled.Render("Canceled.")
 	case ToolStatusAwaitingPermission:
@@ -962,7 +995,7 @@ func toolErrorContent(sty *styles.Styles, result *message.ToolResult, width int)
 // toolErrorBlock formats a tool error under its ERROR or WARN tag. When
 // expanded the whole message wraps with a hanging indent under the tag;
 // collapsed it keeps to one line and says how much it hid.
-func toolErrorBlock(sty *styles.Styles, result *message.ToolResult, width int, expanded bool) string {
+func toolErrorBlock(sty *styles.Styles, result *message.ToolResult, width int, opts *ToolRenderOpts) string {
 	if result == nil {
 		return ""
 	}
@@ -977,7 +1010,8 @@ func toolErrorBlock(sty *styles.Styles, result *message.ToolResult, width int, e
 	for _, para := range strings.Split(strings.TrimSpace(result.Content), "\n") {
 		lines = append(lines, strings.Split(ansi.Wrap(strings.TrimRight(para, " \t"), textWidth, ""), "\n")...)
 	}
-	if !expanded && len(lines) > 1 {
+	if !opts.ExpandedContent && len(lines) > 1 {
+		opts.noteTruncated()
 		return toolErrorContent(sty, result, width) + "\n" + sty.Tool.ContentTruncation.
 			Width(max(1, width)).
 			Render(ansi.Truncate(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-1), max(1, width), "…"))
@@ -1116,11 +1150,12 @@ func indentLines(s string, n int) string {
 }
 
 // toolOutputPlainContent renders plain text with optional expansion support.
-func toolOutputPlainContent(sty *styles.Styles, content string, width int, expanded bool) string {
-	return renderPlainToolOutput(sty, content, width, expanded, false)
+func toolOutputPlainContent(sty *styles.Styles, content string, width int, opts *ToolRenderOpts) string {
+	return renderPlainToolOutput(sty, content, width, opts, false)
 }
 
-func renderPlainToolOutput(sty *styles.Styles, content string, width int, expanded, tail bool) string {
+func renderPlainToolOutput(sty *styles.Styles, content string, width int, opts *ToolRenderOpts, tail bool) string {
+	expanded := opts.ExpandedContent
 	content = stringext.NormalizeSpace(content)
 	content = common.StripCursorControl(content)
 	if tail && content == "" {
@@ -1135,6 +1170,9 @@ func renderPlainToolOutput(sty *styles.Styles, content string, width int, expand
 	}
 
 	hidden := max(len(lines)-maxLines, 0)
+	if hidden > 0 {
+		opts.noteTruncated()
+	}
 	visible := lines
 	if hidden > 0 {
 		if tail {
@@ -1167,7 +1205,8 @@ func renderPlainToolOutput(sty *styles.Styles, content string, width int, expand
 }
 
 // toolOutputCodeContent renders code with syntax highlighting and line numbers.
-func toolOutputCodeContent(sty *styles.Styles, path, content string, offset, width int, expanded bool) string {
+func toolOutputCodeContent(sty *styles.Styles, path, content string, offset, width int, opts *ToolRenderOpts) string {
+	expanded := opts.ExpandedContent
 	content = stringext.NormalizeSpace(content)
 
 	lines := strings.Split(content, "\n")
@@ -1210,6 +1249,7 @@ func toolOutputCodeContent(sty *styles.Styles, path, content string, offset, wid
 
 	// Add truncation message if needed.
 	if len(lines) > maxLines && !expanded {
+		opts.noteTruncated()
 		out = append(
 			out, sty.Tool.ContentCodeTruncation.
 				Width(width).
@@ -1278,7 +1318,8 @@ func formatSize(bytes int) string {
 }
 
 // toolOutputDiffContent renders a diff between old and new content.
-func toolOutputDiffContent(sty *styles.Styles, file, oldContent, newContent string, width int, expanded bool) string {
+func toolOutputDiffContent(sty *styles.Styles, file, oldContent, newContent string, width int, opts *ToolRenderOpts) string {
+	expanded := opts.ExpandedContent
 	bodyWidth := width - toolBodyLeftPaddingTotal
 
 	formatter := common.DiffFormatter(sty).
@@ -1301,6 +1342,7 @@ func toolOutputDiffContent(sty *styles.Styles, file, oldContent, newContent stri
 	}
 
 	if len(lines) > maxLines && !expanded {
+		opts.noteTruncated()
 		truncMsg := sty.Tool.DiffTruncation.
 			Width(bodyWidth).
 			Render(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-maxLines))
@@ -1328,7 +1370,8 @@ func formatNonZero(value int) string {
 }
 
 // toolOutputMultiEditDiffContent renders a diff with optional failed edits note.
-func toolOutputMultiEditDiffContent(sty *styles.Styles, file string, meta tools.MultiEditResponseMetadata, totalEdits, width int, expanded bool) string {
+func toolOutputMultiEditDiffContent(sty *styles.Styles, file string, meta tools.MultiEditResponseMetadata, totalEdits, width int, opts *ToolRenderOpts) string {
+	expanded := opts.ExpandedContent
 	bodyWidth := width - toolBodyLeftPaddingTotal
 
 	formatter := common.DiffFormatter(sty).
@@ -1351,6 +1394,7 @@ func toolOutputMultiEditDiffContent(sty *styles.Styles, file string, meta tools.
 	}
 
 	if len(lines) > maxLines && !expanded {
+		opts.noteTruncated()
 		truncMsg := sty.Tool.DiffTruncation.
 			Width(bodyWidth).
 			Render(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-maxLines))
@@ -1417,7 +1461,8 @@ func enumeratorDims(lPadding, width int) (int, int) {
 }
 
 // toolOutputMarkdownContent renders markdown content with optional truncation.
-func toolOutputMarkdownContent(sty *styles.Styles, content string, width int, expanded bool) string {
+func toolOutputMarkdownContent(sty *styles.Styles, content string, width int, opts *ToolRenderOpts) string {
+	expanded := opts.ExpandedContent
 	content = stringext.NormalizeSpace(content)
 
 	// Cap width for readability.
@@ -1431,7 +1476,7 @@ func toolOutputMarkdownContent(sty *styles.Styles, content string, width int, ex
 	rendered, err := renderer.Render(content)
 	mu.Unlock()
 	if err != nil {
-		return toolOutputPlainContent(sty, content, width, expanded)
+		return toolOutputPlainContent(sty, content, width, opts)
 	}
 
 	// Glamour ends with a blank, still-painted line, sometimes only a
@@ -1454,6 +1499,7 @@ func toolOutputMarkdownContent(sty *styles.Styles, content string, width int, ex
 	}
 
 	if len(lines) > maxLines && !expanded {
+		opts.noteTruncated()
 		out = append(
 			out, sty.Tool.ContentTruncation.
 				Width(width).

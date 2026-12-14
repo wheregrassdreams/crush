@@ -138,12 +138,12 @@ func TestToolOutputPlainContent_SingleHiddenLineShown(t *testing.T) {
 	for i := 1; i <= 11; i++ {
 		lines = append(lines, fmt.Sprintf("line%d", i))
 	}
-	out := ansi.Strip(toolOutputPlainContent(&sty, strings.Join(lines, "\n"), 80, false))
+	out := ansi.Strip(toolOutputPlainContent(&sty, strings.Join(lines, "\n"), 80, &ToolRenderOpts{}))
 	require.Contains(t, out, "line11")
 	require.NotContains(t, out, "hidden")
 
 	lines = append(lines, "line12")
-	out = ansi.Strip(toolOutputPlainContent(&sty, strings.Join(lines, "\n"), 80, false))
+	out = ansi.Strip(toolOutputPlainContent(&sty, strings.Join(lines, "\n"), 80, &ToolRenderOpts{}))
 	require.NotContains(t, out, "line12")
 	require.Contains(t, out, "2 lines hidden")
 }

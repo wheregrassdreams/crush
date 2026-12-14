@@ -50,9 +50,10 @@ func TestAssistantMessageItemExpandable(t *testing.T) {
 	t.Parallel()
 
 	sty := styles.CharmtonePantera()
-	// Short thinking: under the tail-window cap, so the cycle is
+	// Long enough that the collapsed view hides lines, so expansion is
+	// meaningful. Under the tail-window cap, so the cycle is
 	// collapsed -> full -> collapsed (tail-window is skipped).
-	msg := thinkingMessage("m1", "step one\nstep two\nstep three", "")
+	msg := thinkingMessage("m1", buildLines(maxCollapsedThinkingHeight+2), "")
 	item := NewAssistantMessageItem(&sty, msg).(*AssistantMessageItem)
 
 	exp, ok := any(item).(Expandable)
@@ -66,6 +67,23 @@ func TestAssistantMessageItemExpandable(t *testing.T) {
 		"short blocks must skip tail-window and land in full expansion")
 	require.False(t, exp.ToggleExpanded(),
 		"second toggle must report collapsed (cycle closed)")
+	require.Equal(t, thinkingCollapsed, item.thinkingViewMode)
+}
+
+// TestAssistantMessageItemShortThinkingNotExpandable guards the truthful
+// CanExpand contract: a thought that fits in the collapsed view has no
+// expansion affordance, and toggling it must not change the view mode.
+func TestAssistantMessageItemShortThinkingNotExpandable(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	msg := thinkingMessage("m1-short", "just one short thought", "")
+	item := NewAssistantMessageItem(&sty, msg).(*AssistantMessageItem)
+
+	_ = item.Render(80)
+	require.False(t, item.CanExpand(), "a short thought has nothing to expand")
+	require.False(t, item.ToggleExpanded(),
+		"toggling a short thought must be a no-op")
 	require.Equal(t, thinkingCollapsed, item.thinkingViewMode)
 }
 

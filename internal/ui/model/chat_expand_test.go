@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/message"
@@ -24,7 +25,7 @@ func TestChatToggleExpandedSelectedItem_AssistantMessage(t *testing.T) {
 		ID:   "m-assist",
 		Role: message.Assistant,
 		Parts: []message.ContentPart{
-			message.ReasoningContent{Thinking: "thinking about it"},
+			message.ReasoningContent{Thinking: strings.Repeat("thinking about it\n", 15)},
 		},
 	}
 	item := chat.NewAssistantMessageItem(u.com.Styles, msg)
