@@ -165,32 +165,53 @@ func TestScrollbar_StableRendering(t *testing.T) {
 	}
 }
 
-// TestScrollbarStateGlyphs pins the three thumb glyphs: each must occupy
-// exactly one terminal cell, and no two states may share a glyph.
+// TestScrollbarStateGlyphs pins the thumb glyphs: each must occupy exactly
+// one terminal cell, hover must differ from idle, and drag must reuse the
+// hover glyph.
 func TestScrollbarStateGlyphs(t *testing.T) {
 	t.Parallel()
 
-	states := []struct {
-		name  string
-		state ScrollbarState
-		glyph string
-	}{
-		{name: "idle", state: ScrollbarIdle, glyph: styles.ScrollbarThumb},
-		{name: "hover", state: ScrollbarHover, glyph: styles.ScrollbarThumbHover},
-		{name: "drag", state: ScrollbarDrag, glyph: styles.ScrollbarThumbDrag},
+	idle := ScrollbarIdle.glyph()
+	hover := ScrollbarHover.glyph()
+	drag := ScrollbarDrag.glyph()
+
+	require.Equal(t, styles.ScrollbarThumb, idle)
+	require.Equal(t, styles.ScrollbarThumbHover, hover)
+	require.NotEqual(t, idle, hover, "hover must widen the thumb")
+	require.Equal(t, hover, drag, "drag must keep the hover glyph")
+
+	for _, glyph := range []string{idle, hover, drag} {
+		require.Equal(t, 1, ansi.StringWidth(glyph),
+			"scrollbar glyph %q must stay one column wide", glyph)
 	}
-	seen := make(map[string]string, len(states))
-	for _, tt := range states {
-		require.Equal(t, tt.glyph, tt.state.glyph())
-		require.Equal(t, 1, ansi.StringWidth(tt.glyph),
-			"scrollbar glyph %q must stay one column wide", tt.glyph)
-		seen[tt.glyph] = tt.name
-	}
-	require.Len(t, seen, len(states), "idle, hover, and drag glyphs must be distinct")
+}
+
+// TestScrollbarThumbStyleColours pins the style contract: hover and drag use
+// the idle thumb colour, so a state change only swaps the glyph.
+func TestScrollbarThumbStyleColours(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	require.Equal(t, sty.Dialog.ScrollbarThumb.GetForeground(),
+		sty.Dialog.ScrollbarThumbHover.GetForeground(),
+		"the hover thumb colour must match the idle thumb colour")
+	require.Equal(t, sty.Dialog.ScrollbarThumb.GetBackground(),
+		sty.Dialog.ScrollbarThumbHover.GetBackground())
+}
+
+// thumbSGRPrefix returns the escape sequence that styles a thumb row, i.e.
+// everything before its glyph. Comparing prefixes checks the colour without
+// depending on the glyph.
+func thumbSGRPrefix(t *testing.T, line, glyph string) string {
+	t.Helper()
+
+	prefix, _, found := strings.Cut(line, glyph)
+	require.True(t, found, "line %q must contain thumb glyph %q", line, glyph)
+	return prefix
 }
 
 // TestScrollbarGeometryRows_StateKeepsShape checks that state only swaps the
-// thumb glyph: height, column width, and track glyphs are identical.
+// thumb glyph: height, column width, colour, and track glyphs are identical.
 func TestScrollbarGeometryRows_StateKeepsShape(t *testing.T) {
 	t.Parallel()
 
@@ -211,7 +232,18 @@ func TestScrollbarGeometryRows_StateKeepsShape(t *testing.T) {
 		case g.ThumbContains(row):
 			require.Equal(t, styles.ScrollbarThumb, ansi.Strip(rendered[ScrollbarIdle][row]))
 			require.Equal(t, styles.ScrollbarThumbHover, ansi.Strip(rendered[ScrollbarHover][row]))
-			require.Equal(t, styles.ScrollbarThumbDrag, ansi.Strip(rendered[ScrollbarDrag][row]))
+			require.Equal(t, styles.ScrollbarThumbHover, ansi.Strip(rendered[ScrollbarDrag][row]),
+				"drag must keep the hover glyph")
+
+			idlePrefix := thumbSGRPrefix(t, rendered[ScrollbarIdle][row], styles.ScrollbarThumb)
+			hoverPrefix := thumbSGRPrefix(t, rendered[ScrollbarHover][row], styles.ScrollbarThumbHover)
+			dragPrefix := thumbSGRPrefix(t, rendered[ScrollbarDrag][row], styles.ScrollbarThumbHover)
+			require.Equal(t, idlePrefix, hoverPrefix,
+				"hover must keep the idle thumb colour")
+			require.Equal(t, hoverPrefix, dragPrefix,
+				"drag must keep the hover thumb colour")
+			require.Equal(t, rendered[ScrollbarHover], rendered[ScrollbarDrag],
+				"hover and drag must render identically")
 		default:
 			for _, state := range []ScrollbarState{ScrollbarIdle, ScrollbarHover, ScrollbarDrag} {
 				require.Equal(t, styles.ScrollbarTrack, ansi.Strip(rendered[state][row]),

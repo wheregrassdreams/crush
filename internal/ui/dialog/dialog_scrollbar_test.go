@@ -111,9 +111,9 @@ func TestSessionScrollbarHover(t *testing.T) {
 	require.False(t, dialog.scrollbar.hovered)
 }
 
-// sessionScrollbarThumbGlyph paints the sessions dialog and returns the
-// glyph in the middle row of its scrollbar thumb.
-func sessionScrollbarThumbGlyph(t *testing.T, dialog *Session) string {
+// sessionScrollbarThumbCell paints the sessions dialog and returns the cell
+// in the middle row of its scrollbar thumb.
+func sessionScrollbarThumbCell(t *testing.T, dialog *Session) *uv.Cell {
 	t.Helper()
 
 	scr := uv.NewScreenBuffer(80, 30)
@@ -124,7 +124,7 @@ func sessionScrollbarThumbGlyph(t *testing.T, dialog *Session) string {
 	geo := dialog.scrollbar.geo
 	cell := scr.CellAt(bar.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 	require.NotNil(t, cell)
-	return cell.Content
+	return cell
 }
 
 func TestSessionScrollbarDragGlyph(t *testing.T) {
@@ -137,12 +137,20 @@ func TestSessionScrollbarDragGlyph(t *testing.T) {
 	geo := dialog.scrollbar.geo
 	thumb := image.Pt(bar.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 
-	require.Equal(t, styles.ScrollbarThumb, sessionScrollbarThumbGlyph(t, dialog),
+	idle := sessionScrollbarThumbCell(t, dialog)
+	require.Equal(t, styles.ScrollbarThumb, idle.Content,
 		"the resting thumb is a thin centre line")
+	require.Equal(t, 1, idle.Width)
 
 	dialog.HandleMsg(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
 	require.True(t, dialog.scrollbar.hovered)
-	require.Equal(t, styles.ScrollbarThumbHover, sessionScrollbarThumbGlyph(t, dialog))
+	hover := sessionScrollbarThumbCell(t, dialog)
+	require.Equal(t, styles.ScrollbarThumbHover, hover.Content,
+		"hovering widens the thumb symmetrically")
+	require.NotEqual(t, idle.Content, hover.Content)
+	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
+		"hovering must keep the idle thumb colour")
+	require.Equal(t, 1, hover.Width)
 
 	dialog.HandleMsg(tea.MouseClickMsg(tea.Mouse{
 		X:      thumb.X,
@@ -150,11 +158,17 @@ func TestSessionScrollbarDragGlyph(t *testing.T) {
 		Button: tea.MouseLeft,
 	}))
 	require.True(t, dialog.scrollbar.dragging)
-	require.Equal(t, styles.ScrollbarThumbDrag, sessionScrollbarThumbGlyph(t, dialog),
-		"dragging fills the thumb cell")
+	drag := sessionScrollbarThumbCell(t, dialog)
+	require.Equal(t, hover.Content, drag.Content,
+		"dragging keeps the hover glyph")
+	require.Equal(t, hover.Style, drag.Style,
+		"dragging keeps the hover thumb colour")
+	require.Equal(t, 1, drag.Width)
 
 	dialog.HandleMsg(tea.MouseReleaseMsg(tea.Mouse{X: bar.Min.X - 10, Y: 0}))
 	require.False(t, dialog.scrollbar.dragging)
-	require.Equal(t, styles.ScrollbarThumbHover, sessionScrollbarThumbGlyph(t, dialog),
+	released := sessionScrollbarThumbCell(t, dialog)
+	require.Equal(t, hover.Content, released.Content,
 		"release reverts to the hover glyph while the pointer stays on the bar")
+	require.Equal(t, hover.Style, released.Style)
 }

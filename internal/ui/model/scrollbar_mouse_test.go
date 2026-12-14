@@ -185,9 +185,9 @@ func TestSidebarScrollbarHover(t *testing.T) {
 	require.False(t, u.sidebarScrollbarHovered)
 }
 
-// chatScrollbarThumbGlyph paints the chat's scrollbar and returns the glyph
-// in the middle row of the thumb.
-func chatScrollbarThumbGlyph(t *testing.T, u *UI) string {
+// chatScrollbarThumbCell paints the chat's scrollbar and returns the cell in
+// the middle row of the thumb.
+func chatScrollbarThumbCell(t *testing.T, u *UI) *uv.Cell {
 	t.Helper()
 
 	scr := uv.NewScreenBuffer(u.width, u.height)
@@ -197,7 +197,7 @@ func chatScrollbarThumbGlyph(t *testing.T, u *UI) string {
 	require.True(t, geo.Visible())
 	cell := scr.CellAt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 	require.NotNil(t, cell)
-	return cell.Content
+	return cell
 }
 
 func TestChatScrollbarDragGlyph(t *testing.T) {
@@ -213,28 +213,41 @@ func TestChatScrollbarDragGlyph(t *testing.T) {
 	geo := u.chat.scrollbarGeo
 	thumb := image.Pt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 
-	require.Equal(t, styles.ScrollbarThumb, chatScrollbarThumbGlyph(t, u),
+	idle := chatScrollbarThumbCell(t, u)
+	require.Equal(t, styles.ScrollbarThumb, idle.Content,
 		"the resting thumb is a thin centre line")
+	require.Equal(t, 1, idle.Width)
 
 	u.Update(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
 	require.True(t, u.chat.scrollbarHovered)
-	require.Equal(t, styles.ScrollbarThumbHover, chatScrollbarThumbGlyph(t, u),
-		"hovering widens the thumb without moving it")
+	hover := chatScrollbarThumbCell(t, u)
+	require.Equal(t, styles.ScrollbarThumbHover, hover.Content,
+		"hovering widens the thumb symmetrically without moving it")
+	require.NotEqual(t, idle.Content, hover.Content)
+	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
+		"hovering must keep the idle thumb colour")
+	require.Equal(t, 1, hover.Width)
 
 	clickScrollbar(u, thumb)
 	require.True(t, u.chat.scrollbarDragging)
-	require.Equal(t, styles.ScrollbarThumbDrag, chatScrollbarThumbGlyph(t, u),
-		"dragging fills the thumb cell")
+	drag := chatScrollbarThumbCell(t, u)
+	require.Equal(t, hover.Content, drag.Content,
+		"dragging keeps the hover glyph")
+	require.Equal(t, hover.Style, drag.Style,
+		"dragging keeps the hover thumb colour")
+	require.Equal(t, 1, drag.Width)
 
 	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: area.Min.X - 10, Y: 0, Button: tea.MouseLeft}))
 	require.False(t, u.chat.scrollbarDragging)
-	require.Equal(t, styles.ScrollbarThumbHover, chatScrollbarThumbGlyph(t, u),
+	released := chatScrollbarThumbCell(t, u)
+	require.Equal(t, hover.Content, released.Content,
 		"release reverts to the hover glyph while the pointer stays on the bar")
+	require.Equal(t, hover.Style, released.Style)
 }
 
-// sidebarScrollbarThumbGlyph paints the sidebar and returns the glyph in the
+// sidebarScrollbarThumbCell paints the sidebar and returns the cell in the
 // middle row of its scrollbar thumb.
-func sidebarScrollbarThumbGlyph(t *testing.T, u *UI) string {
+func sidebarScrollbarThumbCell(t *testing.T, u *UI) *uv.Cell {
 	t.Helper()
 
 	scr := uv.NewScreenBuffer(u.width, u.height)
@@ -244,7 +257,7 @@ func sidebarScrollbarThumbGlyph(t *testing.T, u *UI) string {
 	require.True(t, geo.Visible())
 	cell := scr.CellAt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 	require.NotNil(t, cell)
-	return cell.Content
+	return cell
 }
 
 func TestSidebarScrollbarDragGlyph(t *testing.T) {
@@ -256,15 +269,32 @@ func TestSidebarScrollbarDragGlyph(t *testing.T) {
 	geo := u.sidebarScrollbarGeo
 	thumb := image.Pt(area.Min.X, area.Min.Y+geo.ThumbTop+geo.ThumbSize/2)
 
+	idle := sidebarScrollbarThumbCell(t, u)
+	require.Equal(t, styles.ScrollbarThumb, idle.Content)
+	require.Equal(t, 1, idle.Width)
+
 	u.Update(tea.MouseMotionMsg(tea.Mouse{X: thumb.X, Y: thumb.Y}))
 	require.True(t, u.sidebarScrollbarHovered)
-	require.Equal(t, styles.ScrollbarThumbHover, sidebarScrollbarThumbGlyph(t, u))
+	hover := sidebarScrollbarThumbCell(t, u)
+	require.Equal(t, styles.ScrollbarThumbHover, hover.Content)
+	require.NotEqual(t, idle.Content, hover.Content,
+		"hovering must widen the thumb symmetrically")
+	require.Equal(t, idle.Style.Fg, hover.Style.Fg,
+		"hovering must keep the idle thumb colour")
+	require.Equal(t, 1, hover.Width)
 
 	u.Update(tea.MouseClickMsg(tea.Mouse{X: thumb.X, Y: thumb.Y, Button: tea.MouseLeft}))
 	require.True(t, u.sidebarScrollbarDragging)
-	require.Equal(t, styles.ScrollbarThumbDrag, sidebarScrollbarThumbGlyph(t, u))
+	drag := sidebarScrollbarThumbCell(t, u)
+	require.Equal(t, hover.Content, drag.Content,
+		"dragging keeps the hover glyph")
+	require.Equal(t, hover.Style, drag.Style,
+		"dragging keeps the hover thumb colour")
+	require.Equal(t, 1, drag.Width)
 
 	u.Update(tea.MouseReleaseMsg(tea.Mouse{X: area.Min.X - 5, Y: 0, Button: tea.MouseLeft}))
 	require.False(t, u.sidebarScrollbarDragging)
-	require.Equal(t, styles.ScrollbarThumbHover, sidebarScrollbarThumbGlyph(t, u))
+	released := sidebarScrollbarThumbCell(t, u)
+	require.Equal(t, hover.Content, released.Content)
+	require.Equal(t, hover.Style, released.Style)
 }

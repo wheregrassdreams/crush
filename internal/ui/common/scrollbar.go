@@ -152,17 +152,15 @@ func ScrollbarStateFor(hovered, dragging bool) ScrollbarState {
 	return ScrollbarIdle
 }
 
-// glyph returns the block element that fills the thumb cell for this state,
-// from a thin centre line (idle) to the full cell (drag).
+// glyph returns the block element that fills the thumb cell for this state.
+// Idle draws a thin centre line; hover and drag share a slightly wider
+// centred block, so the affordance grows symmetrically on both sides while
+// staying inside the same terminal cell.
 func (st ScrollbarState) glyph() string {
-	switch st {
-	case ScrollbarHover:
-		return styles.ScrollbarThumbHover
-	case ScrollbarDrag:
-		return styles.ScrollbarThumbDrag
-	default:
+	if st == ScrollbarIdle {
 		return styles.ScrollbarThumb
 	}
+	return styles.ScrollbarThumbHover
 }
 
 // Scrollbar renders a vertical scrollbar based on content and viewport size.
@@ -179,8 +177,8 @@ func ScrollbarHovered(s *styles.Styles, height, contentSize, viewportSize, offse
 
 // ScrollbarGeometryRows renders a scrollbar from precomputed geometry, so a
 // caller that also hit-tests the same frame paints and tests identical rows.
-// The state only swaps the thumb glyph and its colour: the number of rows
-// and columns is identical in every state.
+// The state only swaps the thumb glyph: the thumb colour, the number of rows,
+// and the column width are identical in every state.
 func ScrollbarGeometryRows(s *styles.Styles, g ScrollbarGeometry, state ScrollbarState) string {
 	if !g.Visible() {
 		return ""

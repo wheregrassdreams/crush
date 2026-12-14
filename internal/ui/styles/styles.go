@@ -74,14 +74,13 @@ const (
 
 	ColorSwatchIcon string = "■"
 
-	// Scrollbar thumb glyphs. The three states fill progressively more
-	// of the same terminal cell from the left, so changing state never
-	// changes the scrollbar width or reflows the layout: idle is a thin
-	// centre line, hover is the left half block, and drag is the full
-	// block.
+	// Scrollbar thumb glyphs. Every state occupies exactly one terminal
+	// cell, so changing state never changes the scrollbar width or
+	// reflows the layout: idle is a thin centre line, while hover and
+	// drag share a slightly wider centred block that grows on both sides
+	// of the bar without spilling into a neighbouring cell.
 	ScrollbarThumb      string = "┃"
-	ScrollbarThumbHover string = "▌"
-	ScrollbarThumbDrag  string = "█"
+	ScrollbarThumbHover string = "▮"
 	ScrollbarTrack      string = "│"
 
 	// Severity icons are Nerd Font glyphs, shown only when the terminal
@@ -565,8 +564,9 @@ type Styles struct {
 		ContentPanelBg color.Color // Background color for ContentPanel syntax highlighting.
 
 		// Scrollbar styles for scrollable content. ScrollbarThumbHover
-		// styles both the hovered and the dragged thumb; only the glyph
-		// distinguishes the two states.
+		// styles both the hovered and the dragged thumb. Its colour must
+		// match ScrollbarThumb: only the glyph distinguishes idle from
+		// hover and drag.
 		ScrollbarThumb      lipgloss.Style
 		ScrollbarThumbHover lipgloss.Style
 		ScrollbarTrack      lipgloss.Style
