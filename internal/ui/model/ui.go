@@ -504,6 +504,15 @@ type UI struct {
 	// lastSent remembers the last prompt submitted per session so a
 	// mid-session auth-required failure can retry it after authentication.
 	lastSent map[string]*pendingSessionAction
+	// turnRetry holds the last prompt to resend after a turn failed without
+	// an assistant error banner (e.g. a pre-turn session load failure).
+	turnRetry *pendingSessionAction
+	// stalledSessionID/Elapsed hold the current TurnStalled advisory while
+	// the turn is still busy; stalledStopArea is the painted Stop button.
+	stalledSessionID   string
+	stalledElapsed     time.Duration
+	stalledIdleTimeout time.Duration
+	stalledStopArea    image.Rectangle
 
 	// preThemeStyles stores the styles before a theme preview so we can revert.
 	preThemeStyles *styles.Styles
@@ -917,11 +926,14 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[workspace.RunComplete]:
+		m.clearTurnStalled(msg.Payload.SessionID)
 		m.endPendingTurn(msg.Payload.SessionID)
 		cmds = append(cmds, m.handleRunCompleteError(msg.Payload)...)
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case pubsub.Event[workspace.TurnStalled]:
+		m.handleTurnStalled(msg.Payload)
 	case busyStateMsg:
 		cmds = append(cmds, m.applyBusyState(msg)...)
 	case promptQueueMsg:
@@ -977,6 +989,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loadingSessionID = ""
 		m.sessionLoadErr = nil
 		m.sessionLoadErrID = ""
+		m.turnRetry = nil
+		m.clearTurnStalled("")
 		if m.forceCompactMode {
 			m.isCompact = true
 		}
@@ -1143,6 +1157,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Payload.SessionID != m.session.ID {
 			break
 		}
+		m.clearTurnStalled(msg.Payload.SessionID)
 		switch msg.Type {
 		case pubsub.CreatedEvent:
 			cmds = append(cmds, m.appendSessionMessage(msg.Payload))
@@ -3110,6 +3125,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					if m.sessionLoadErr != nil {
 						return tea.Batch(append(cmds, m.retrySessionLoad())...)
 					}
+					if m.turnRetry != nil && m.hasSession() {
+						return tea.Batch(append(cmds, m.retryFailedTurn())...)
+					}
 					// Enter on an empty editor while a ready plan is pending
 					// reopens the dismissed handoff prompt.
 					if m.mode == uiInputModePlan && m.hasSession() && m.planReadySessionID == m.session.ID {
@@ -3509,6 +3527,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 		m.chat.Draw(scr, layout.main)
 		m.drawLifecycleNotice(scr, layout.main)
+		m.drawStalledNotice(scr, layout.main)
 		m.drawBackToBottom(scr, layout.main)
 		m.drawHoverTooltip(scr, layout.main)
 		if layout.pills.Dy() > 0 && m.pillsView != "" {
@@ -3753,6 +3772,26 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 			},
 			Press: func(e mouse.Event) tea.Cmd {
 				return m.clickStatusHelp(e.Mouse.X, e.Mouse.Y)
+			},
+		})
+	}
+	if m.status != nil {
+		if noticeRect := m.status.NoticeArea(); !noticeRect.Empty() && m.status.CanExpand() {
+			r.Push(mouse.Region{
+				ID:   "status-notice",
+				Rect: noticeRect,
+				Press: func(mouse.Event) tea.Cmd {
+					return m.clickStatusNotice()
+				},
+			})
+		}
+	}
+	if !m.stalledStopArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "turn-stalled-stop",
+			Rect: m.stalledStopArea,
+			Press: func(mouse.Event) tea.Cmd {
+				return m.stopStalledTurn()
 			},
 		})
 	}
@@ -4061,6 +4100,20 @@ func (m *UI) clickStatusHelp(x, y int) tea.Cmd {
 		return m.toggleSessionDetails()
 	}
 	return nil
+}
+
+// clickStatusNotice opens the full detail view for an error or warning
+// notice, which the one-line status bar can only summarize.
+func (m *UI) clickStatusNotice() tea.Cmd {
+	if m.status == nil || !m.status.CanExpand() {
+		return nil
+	}
+	msg := m.status.CurrentMsg()
+	title := "Error Details"
+	if msg.Type == util.InfoTypeWarn {
+		title = "Warning Details"
+	}
+	return util.CmdHandler(infoDialogMsg{title: title, body: util.SanitizeText(msg.Msg)})
 }
 
 // HelpHintAction maps a rendered short-help binding to the pointer action it
@@ -5829,9 +5882,11 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 		return util.ReportError(err)
 	}
 
-	// Any new prompt supersedes a pending, unconfirmed plan.
+	// Any new prompt supersedes a pending, unconfirmed plan and any retry
+	// offered for the previous failed turn.
 	m.setPlanReadyPending("")
 	m.turnOutcome = ""
+	m.turnRetry = nil
 
 	var cmds []tea.Cmd
 	if !m.hasSession() {
@@ -6040,23 +6095,7 @@ func (m *UI) cancelAgent() tea.Cmd {
 
 	if m.isCanceling {
 		// Second escape press — actually cancel.
-		m.isCanceling = false
-
-		// Cancel a running bang command if one is in progress.
-		if m.bangCancel != nil {
-			m.bangCancel()
-			m.bangCancel = nil
-		}
-
-		m.com.Workspace.AgentCancel(m.session.ID)
-		// Stop the spinning todo indicator and drop the memoized busy
-		// state the cancel just changed; the pill re-renders now from
-		// last-known state and again when the off-thread refresh (and
-		// the agent's own events) land.
-		m.todoIsSpinning = false
-		m.invalidateBusyCaches()
-		m.renderPills()
-		return m.dispatchBusyRefresh()
+		return m.cancelActiveTurn()
 	}
 
 	// Queued prompts pending: esc clears the queue, decided from the cached
@@ -6080,6 +6119,32 @@ func (m *UI) cancelAgent() tea.Cmd {
 	// First escape press - set canceling state and start timer.
 	m.isCanceling = true
 	return cancelTimerCmd()
+}
+
+// cancelActiveTurn performs the actual cancel request for the running
+// session. It is shared by the double-Esc path and the stalled-turn Stop
+// button.
+func (m *UI) cancelActiveTurn() tea.Cmd {
+	if !m.hasSession() || !m.agentReady {
+		return nil
+	}
+	m.isCanceling = false
+
+	// Cancel a running bang command if one is in progress.
+	if m.bangCancel != nil {
+		m.bangCancel()
+		m.bangCancel = nil
+	}
+
+	m.com.Workspace.AgentCancel(m.session.ID)
+	// Stop the spinning todo indicator and drop the memoized busy state
+	// the cancel just changed; the pill re-renders now from last-known
+	// state and again when the off-thread refresh (and the agent's own
+	// events) land.
+	m.todoIsSpinning = false
+	m.invalidateBusyCaches()
+	m.renderPills()
+	return m.dispatchBusyRefresh()
 }
 
 // openDialog opens a dialog by its ID.
@@ -6738,6 +6803,8 @@ func (m *UI) newSession() tea.Cmd {
 	m.loadingSessionID = ""
 	m.sessionLoadErr = nil
 	m.sessionLoadErrID = ""
+	m.turnRetry = nil
+	m.clearTurnStalled("")
 	m.pillsView = ""
 	m.historyReset()
 	return tea.Batch(

@@ -19,6 +19,14 @@ import (
 // DefaultStatusTTL is the default time-to-live for status messages.
 const DefaultStatusTTL = 5 * time.Second
 
+// Error and warning notices stay visible longer than routine info toasts so
+// a failure is not lost before the user can read it. Errors are also
+// clickable to open their full detail view.
+const (
+	ErrorStatusTTL = 30 * time.Second
+	WarnStatusTTL  = 15 * time.Second
+)
+
 // badgeLeftInset is the number of cells between the status bar's left edge
 // and the mode badge.
 const badgeLeftInset = 1
@@ -89,13 +97,27 @@ func NewStatus(com *common.Common, km help.KeyMap) *Status {
 	return s
 }
 
-// Show puts msg on screen and returns the command that retires it once its
-// TTL, or [DefaultStatusTTL] if unset, has passed.
-func (s *Status) Show(msg util.InfoMsg) tea.Cmd {
-	ttl := msg.TTL
-	if ttl <= 0 {
-		ttl = DefaultStatusTTL
+// statusTTL returns the lifetime for msg: an explicit TTL wins, then the
+// type's default (errors persist longer than routine info).
+func statusTTL(msg util.InfoMsg) time.Duration {
+	if msg.TTL > 0 {
+		return msg.TTL
 	}
+	switch msg.Type {
+	case util.InfoTypeError:
+		return ErrorStatusTTL
+	case util.InfoTypeWarn:
+		return WarnStatusTTL
+	default:
+		return DefaultStatusTTL
+	}
+}
+
+// Show puts msg on screen and returns the command that retires it once its
+// TTL, or the type's default if unset, has passed.
+func (s *Status) Show(msg util.InfoMsg) tea.Cmd {
+	msg.Msg = util.SanitizeText(msg.Msg)
+	ttl := statusTTL(msg)
 	s.msg = msg
 	s.msgSeq++
 	seq := s.msgSeq
@@ -109,6 +131,17 @@ func (s *Status) ClearInfoMsg(seq uint64) {
 	if seq == s.msgSeq {
 		s.msg = util.InfoMsg{}
 	}
+}
+
+// CurrentMsg returns the notice currently painted.
+func (s *Status) CurrentMsg() util.InfoMsg {
+	return s.msg
+}
+
+// CanExpand reports whether the current notice has a detail view worth
+// opening (errors and warnings can be long or multiline).
+func (s *Status) CanExpand() bool {
+	return (s.msg.Type == util.InfoTypeError || s.msg.Type == util.InfoTypeWarn) && !s.msg.IsEmpty()
 }
 
 // SetMode sets the input mode and permission mode used for the mode badge.
@@ -403,8 +436,8 @@ func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
 	indWidth := lipgloss.Width(ind)
 	msgPad := msgStyle.GetPaddingLeft() + msgStyle.GetPaddingRight()
 	avail := max(0, area.Dx()-indWidth-msgPad-indInset)
-	msg := strings.Join(strings.Split(s.msg.Msg, "\n"), " ")
-	msg = ansi.Truncate(msg, avail, "…")
+	msg := util.SanitizeLine(s.msg.Msg)
+	msg = ansi.Truncate(msg, max(0, avail), "…")
 	if w := lipgloss.Width(msg); w < avail {
 		msg += strings.Repeat(" ", avail-w)
 	}

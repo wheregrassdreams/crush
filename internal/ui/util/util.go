@@ -55,7 +55,7 @@ func NewWarnMsg(warn string) InfoMsg {
 func NewErrorMsg(err error) InfoMsg {
 	return InfoMsg{
 		Type: InfoTypeError,
-		Msg:  err.Error(),
+		Msg:  FormatError(err),
 	}
 }
 

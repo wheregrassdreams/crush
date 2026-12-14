@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/ui/util"
 )
 
 // noticeSeq keeps local notice IDs unique within a process.
@@ -35,7 +36,7 @@ func NewNoticeItem(sty *styles.Styles, text string) *NoticeItem {
 		Versioned:         list.NewVersioned(),
 		cachedMessageItem: &cachedMessageItem{},
 		id:                fmt.Sprintf("notice-%d", noticeSeq.Add(1)),
-		text:              text,
+		text:              util.SanitizeText(text),
 		sty:               sty,
 	}
 }
@@ -61,7 +62,8 @@ func (n *NoticeItem) RawRender(width int) string {
 	if content, _, ok := n.getCachedRender(innerWidth); ok {
 		return content
 	}
-	content := n.sty.Messages.NoContent.Width(innerWidth).Render(n.text)
+	text := util.SanitizeText(n.text)
+	content := n.sty.Messages.NoContent.Width(max(0, innerWidth)).Render(text)
 	n.setCachedRender(content, innerWidth, lipgloss.Height(content))
 	return content
 }

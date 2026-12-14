@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -122,12 +123,19 @@ func isAuthRequiredMessage(text string) bool {
 
 // handleRunCompleteError reacts to a terminal turn failure. An auth-required
 // failure opens the auth dialog for the current session and remembers the
-// prompt so it can be sent again after authenticating.
+// prompt so it can be sent again after authenticating. Other failures get a
+// fallback notice when the workspace did not stamp an error Finish part, so
+// a failed turn is never completely silent. It also offers a one-key retry
+// for a turn that failed before any assistant message existed.
 func (m *UI) handleRunCompleteError(rc workspace.RunComplete) []tea.Cmd {
-	if rc.Error == "" || rc.Cancelled {
+	if rc.SessionID != m.currentSessionID() {
 		return nil
 	}
-	if rc.SessionID == m.currentSessionID() && isAuthRequiredMessage(rc.Error) && m.openAuthDialogWithNotice("Authentication required to continue.") {
+	if rc.Error == "" || rc.Cancelled {
+		m.turnRetry = nil
+		return nil
+	}
+	if isAuthRequiredMessage(rc.Error) && m.openAuthDialogWithNotice("Authentication required to continue.") {
 		if last := m.lastSent[rc.SessionID]; last != nil {
 			action := *last
 			action.sessionID = rc.SessionID
@@ -135,5 +143,66 @@ func (m *UI) handleRunCompleteError(rc workspace.RunComplete) []tea.Cmd {
 		}
 		return nil
 	}
-	return nil
+	// The workspace now stamps FinishReasonError on the assistant message;
+	// the transcript banner is the primary surface. Only add the fallback
+	// notice when that banner is absent.
+	if m.hasErrorFinishInTranscript() {
+		m.turnRetry = nil
+		return nil
+	}
+	text := util.SanitizeText(rc.Error)
+	var cmds []tea.Cmd
+	retryable := false
+	if last := m.lastSent[rc.SessionID]; last != nil {
+		action := *last
+		m.turnRetry = &action
+		retryable = true
+	}
+	if m.chat != nil {
+		detail := "Turn failed: " + text
+		if retryable {
+			detail += " — press Enter to retry"
+		}
+		m.chat.AppendMessages(chat.NewNoticeItem(m.com.Styles, detail))
+		if m.chat.Follow() {
+			m.chat.ScrollToBottom()
+		}
+	}
+	cmds = append(cmds, util.ReportError(errors.New("Turn failed: "+text)))
+	return cmds
+}
+
+// hasErrorFinishInTranscript reports whether the newest assistant message
+// already carries an error-style Finish part that renders the transcript
+// banner.
+func (m *UI) hasErrorFinishInTranscript() bool {
+	if m.chat == nil {
+		return false
+	}
+	for i := m.chat.Len() - 1; i >= 0; i-- {
+		item, ok := m.chat.MessageItemAt(i).(*chat.AssistantMessageItem)
+		if !ok || item == nil {
+			continue
+		}
+		msg := item.Message()
+		if msg == nil {
+			continue
+		}
+		return msg.IsFinished() && msg.IsErrorLike()
+	}
+	return false
+}
+
+// retryFailedTurn resends the prompt of the last turn that failed without
+// producing an assistant error banner.
+func (m *UI) retryFailedTurn() tea.Cmd {
+	if m.turnRetry == nil {
+		return nil
+	}
+	action := m.turnRetry
+	m.turnRetry = nil
+	if m.currentSessionID() != action.sessionID {
+		return util.ReportWarn("The session changed; retry the prompt manually.")
+	}
+	return m.sendMessageInternal(action.prompt, action.hidden, action.attachments...)
 }
