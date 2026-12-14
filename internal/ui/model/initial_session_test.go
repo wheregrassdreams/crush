@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/charmbracelet/crush/internal/message"
@@ -42,6 +41,12 @@ func (w *continueWorkspace) FileTrackerListReadFiles(context.Context, string) ([
 
 func (w *continueWorkspace) SetCurrentSession(context.Context, string) error { return nil }
 
+func (w *continueWorkspace) AgentIsReady() bool { return true }
+
+func (w *continueWorkspace) AgentModel() workspace.AgentModel {
+	return workspace.AgentModel{Agent: "acp"}
+}
+
 // TestContinueLastSessionLoadsNewest proves that --continue takes the first
 // session the workspace lists, and that the workspace contract is newest
 // first.
@@ -56,18 +61,7 @@ func TestContinueLastSessionLoadsNewest(t *testing.T) {
 	u.continueLastSession = true
 	u.com.Workspace = &continueWorkspace{sessions: []session.Session{newest, older}}
 
-	batch, ok := u.loadInitialSession()().(tea.BatchMsg)
-	require.True(t, ok, "the startup path must load the session through a command batch")
-
-	var loaded *loadSessionMsg
-	for _, cmd := range batch {
-		if cmd == nil {
-			continue
-		}
-		if msg, ok := cmd().(loadSessionMsg); ok {
-			loaded = &msg
-		}
-	}
-	require.NotNil(t, loaded, "the newest session must be loaded")
+	loaded, ok := u.loadInitialSession()().(loadSessionMsg)
+	require.True(t, ok, "the startup path must load the session")
 	require.Equal(t, newest.ID, loaded.session.ID)
 }

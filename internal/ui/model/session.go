@@ -27,6 +27,10 @@ type loadSessionMsg struct {
 	files     []SessionFile
 	subagents []workspace.Subagent
 	messages  []message.Message
+	// model is the agent and model the workspace resolves for the loaded
+	// session, read after the current-session report landed. It replaces
+	// the memoized value so no label keeps the previous session's model.
+	model workspace.AgentModel
 }
 
 // SessionFile is one file the agent reported as modified in a session.
@@ -44,12 +48,27 @@ type SessionFile struct {
 // It returns a tea.Cmd that, when executed, fetches the session data and
 // returns a loadSessionMsg containing the processed session files.
 //
-// The returned batch also reports the new current-session selection to
-// the workspace so the server can update its per-client presence map.
-// That report is fire-and-forget: errors are logged at debug and the
-// UI never blocks on the call.
+// The command reports the new current-session selection to the workspace
+// before loading. The report is fire-and-forget (errors are logged at debug
+// and never fail the load), but it must land first: the workspace resolves
+// the per-session state it exposes without a session argument (AgentModel,
+// ConfigOptions) from the session the client was last reported as viewing.
+// Loading concurrently with the report let GetSession/AgentModel observe the
+// previous session, so the header kept the old model label.
 func (m *UI) loadSession(sessionID string) tea.Cmd {
-	load := func() tea.Msg {
+	report := m.reportCurrentSession(sessionID)
+	load := m.loadSessionData(sessionID)
+	return func() tea.Msg {
+		report()
+		return load()
+	}
+}
+
+// loadSessionData fetches a session and its per-session UI state. Callers
+// should reach for loadSession instead so the current-session report lands
+// before the load probes the workspace.
+func (m *UI) loadSessionData(sessionID string) tea.Cmd {
+	return func() tea.Msg {
 		session, err := m.com.Workspace.GetSession(context.Background(), sessionID)
 		if err != nil {
 			return util.ReportError(err)
@@ -65,14 +84,19 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 			return util.ReportError(err)
 		}
 
+		// Read the model after the load: restoring a session may replay
+		// the options the agent advertises for it (session/load), and the
+		// workspace answers from the session the UI reported above.
+		agentModel := m.com.Workspace.AgentModel()
+
 		return loadSessionMsg{
 			session:   &session,
 			files:     sessionFiles,
 			subagents: subagents,
 			messages:  messages,
+			model:     agentModel,
 		}
 	}
-	return tea.Batch(load, m.reportCurrentSession(sessionID))
 }
 
 // reportCurrentSession returns a fire-and-forget tea.Cmd that

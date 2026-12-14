@@ -929,6 +929,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		// The load already read the agent/model the workspace resolves for
+		// this session; take it now so the header and sidebar stop showing
+		// the previous session's label (a session without model options
+		// reports the agent alone, replacing the stale name).
+		m.agentModel = msg.model
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		m.sessionSubagents = msg.subagents
