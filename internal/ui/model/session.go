@@ -31,6 +31,9 @@ type loadSessionMsg struct {
 	// session, read after the current-session report landed. It replaces
 	// the memoized value so no label keeps the previous session's model.
 	model workspace.AgentModel
+	// gen identifies the load that produced this result; zero for direct
+	// calls in tests.
+	gen uint64
 }
 
 // forkSessionMsg carries the result of a session/fork request. The update
@@ -63,8 +66,15 @@ type SessionFile struct {
 // Loading concurrently with the report let GetSession/AgentModel observe the
 // previous session, so the header kept the old model label.
 func (m *UI) loadSession(sessionID string) tea.Cmd {
+	return m.loadSessionWithGen(sessionID, 0)
+}
+
+// loadSessionWithGen loads a session tagged with gen so a stale result can
+// be discarded. Callers that start a load from Update should use
+// beginSessionLoad instead.
+func (m *UI) loadSessionWithGen(sessionID string, gen uint64) tea.Cmd {
 	report := m.reportCurrentSession(sessionID)
-	load := m.loadSessionData(sessionID)
+	load := m.loadSessionDataWithGen(sessionID, gen)
 	return func() tea.Msg {
 		report()
 		return load()
@@ -75,10 +85,20 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 // should reach for loadSession instead so the current-session report lands
 // before the load probes the workspace.
 func (m *UI) loadSessionData(sessionID string) tea.Cmd {
+	return m.loadSessionDataWithGen(sessionID, 0)
+}
+
+// loadSessionDataWithGen fetches a session and its per-session UI state off
+// the Update goroutine under a bounded timeout. Workspace load/resume errors
+// become sessionLoadFailedMsg instead of being dropped.
+func (m *UI) loadSessionDataWithGen(sessionID string, gen uint64) tea.Cmd {
+	ws := m.com.Workspace
 	return func() tea.Msg {
-		session, err := m.com.Workspace.GetSession(context.Background(), sessionID)
+		ctx, cancel := context.WithTimeout(context.Background(), sessionLoadTimeout)
+		defer cancel()
+		session, err := ws.GetSession(ctx, sessionID)
 		if err != nil {
-			return util.ReportError(err)
+			return sessionLoadFailedMsg{gen: gen, sessionID: sessionID, err: err}
 		}
 
 		sessionFiles := m.loadSessionFiles(sessionID)
@@ -86,15 +106,15 @@ func (m *UI) loadSessionData(sessionID string) tea.Cmd {
 
 		// Read the transcript here, not in Update: a long session is tens
 		// of megabytes and would freeze the event loop while it loads.
-		messages, err := m.com.Workspace.ListMessages(context.Background(), sessionID)
+		messages, err := ws.ListMessages(ctx, sessionID)
 		if err != nil {
-			return util.ReportError(err)
+			return sessionLoadFailedMsg{gen: gen, sessionID: sessionID, err: err}
 		}
 
 		// Read the model after the load: restoring a session may replay
 		// the options the agent advertises for it (session/load), and the
 		// workspace answers from the session the UI reported above.
-		agentModel := m.com.Workspace.AgentModel()
+		agentModel := ws.AgentModel()
 
 		return loadSessionMsg{
 			session:   &session,
@@ -102,6 +122,7 @@ func (m *UI) loadSessionData(sessionID string) tea.Cmd {
 			subagents: subagents,
 			messages:  messages,
 			model:     agentModel,
+			gen:       gen,
 		}
 	}
 }

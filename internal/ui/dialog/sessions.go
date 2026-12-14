@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // SessionsID is the identifier for the session selector dialog.
@@ -47,6 +48,9 @@ type Session struct {
 	// delete distinguishes a real agent-side delete from hiding a session
 	// that a close-only agent keeps.
 	delete sessionDeleteState
+	// listErr is the agent's session/list failure. It is shown in the
+	// dialog instead of an indistinguishable "No sessions yet" empty state.
+	listErr error
 
 	sessionsMode        sessionsMode
 	bodyArea            image.Rectangle
@@ -79,9 +83,10 @@ func NewSessions(com *common.Common, selectedSessionID string) (*Session, error)
 	s.com = com
 	sessions, err := com.Workspace.ListSessions(context.TODO())
 	if err != nil {
-		// A workspace that cannot list sessions must not turn the switcher
-		// into a failed dialog; show the empty state instead.
+		// Keep the dialog open, but remember the failure so it renders as
+		// an error rather than pretending there are no sessions.
 		slog.Warn("Failed to list sessions", "error", err)
+		s.listErr = err
 		sessions = nil
 	}
 
@@ -328,6 +333,15 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
 	s.input.SetWidth(dialogInputTextWidth(t, s.input, innerWidth))
 	banner := s.resume.banner(t, innerWidth)
+	if s.listErr != nil {
+		msg := "Could not list sessions: " + util.SanitizeText(s.listErr.Error())
+		errBanner := t.Dialog.SecondaryText.Render(ansi.Wordwrap(msg, max(1, innerWidth), ""))
+		if banner == "" {
+			banner = errBanner
+		} else {
+			banner = lipgloss.JoinVertical(lipgloss.Left, banner, errBanner)
+		}
+	}
 	bannerHeight := 0
 	if banner != "" {
 		bannerHeight = lipgloss.Height(banner)
@@ -373,7 +387,11 @@ func (s *Session) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 	listView := t.Dialog.List.Height(s.list.Height()).Render(s.list.Render())
 	if len(s.sessions) == 0 {
-		empty := t.Dialog.Sessions.InfoBlurred.Render("No sessions yet")
+		emptyText := "No sessions yet"
+		if s.listErr != nil {
+			emptyText = "Sessions could not be listed"
+		}
+		empty := t.Dialog.Sessions.InfoBlurred.Render(emptyText)
 		listView = t.Dialog.List.Height(s.list.Height()).Render(empty)
 	}
 	listView = s.scrollbar.JoinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, s.list.Offset())

@@ -483,6 +483,17 @@ type UI struct {
 	// chat are derived from it by syncPendingItem.
 	pending pendingTurn
 
+	// Session lifecycle state. Creation and loading run off the Update
+	// goroutine; these fields drive the loading/error UI and retry.
+	creatingSession      bool
+	sessionCreateErr     error
+	pendingSessionAction *pendingSessionAction
+	loadingSession       bool
+	loadingSessionID     string
+	sessionLoadErr       error
+	sessionLoadErrID     string
+	loadGen              uint64
+
 	// preThemeStyles stores the styles before a theme preview so we can revert.
 	preThemeStyles *styles.Styles
 
@@ -708,15 +719,9 @@ func (m *UI) loadInitialSession() tea.Cmd {
 		// Only load if we're in landing state (i.e., fully configured)
 		return nil
 	case m.initialSessionID != "":
-		return m.loadSession(m.initialSessionID)
+		return m.beginSessionLoad(m.initialSessionID)
 	case m.continueLastSession:
-		return func() tea.Msg {
-			sessions, err := m.com.Workspace.ListSessions(context.Background())
-			if err != nil || len(sessions) == 0 {
-				return nil
-			}
-			return m.loadSession(sessions[0].ID)()
-		}
+		return m.beginContinueLastSession()
 	default:
 		return nil
 	}
@@ -936,7 +941,27 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case sessionCreatedMsg:
+		cmds = append(cmds, m.handleSessionCreated(msg)...)
+	case sessionLoadFailedMsg:
+		if msg.gen != 0 && msg.gen != m.loadGen {
+			break
+		}
+		m.loadingSession = false
+		m.loadingSessionID = ""
+		m.sessionLoadErr = msg.err
+		m.sessionLoadErrID = msg.sessionID
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(fmt.Errorf("Could not load session: %w", msg.err)))
+		}
 	case loadSessionMsg:
+		if msg.gen != 0 && msg.gen != m.loadGen {
+			break
+		}
+		m.loadingSession = false
+		m.loadingSessionID = ""
+		m.sessionLoadErr = nil
+		m.sessionLoadErrID = ""
 		if m.forceCompactMode {
 			m.isCompact = true
 		}
@@ -1011,7 +1036,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Land in the fork: loading it also reports it as the current
 		// session and refreshes the transcript the workspace copied.
-		cmds = append(cmds, m.loadSession(msg.session.ID))
+		cmds = append(cmds, m.beginSessionLoad(msg.session.ID))
 
 	case sessionFilesUpdatesMsg:
 		// A refresh for a session the user already left must not clobber
@@ -1740,7 +1765,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case uiFocusMain:
 	case uiFocusEditor:
 		// Textarea placeholder logic
-		if m.bangMode {
+		if m.creatingSession {
+			m.textarea.Placeholder = "creating session…"
+		} else if m.loadingSession {
+			m.textarea.Placeholder = "loading session…"
+		} else if m.bangMode {
 			m.textarea.Placeholder = "Run a shell command"
 		} else if m.isAgentBusy() {
 			m.textarea.Placeholder = m.workingPlaceholder
@@ -2304,7 +2333,7 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	// Session dialog messages.
 	case dialog.ActionSelectSession:
 		m.dialog.CloseDialog(dialog.SessionsID)
-		cmds = append(cmds, m.loadSession(msg.Session.ID))
+		cmds = append(cmds, m.beginSessionLoad(msg.Session.ID))
 
 	// Open dialog message.
 	case dialog.ActionOpenDialog:
@@ -2813,16 +2842,6 @@ func (m *UI) openAuthDialog() bool {
 	return true
 }
 
-// createSession creates a session, opening the auth dialog when the agent
-// fails because it needs authentication first.
-func (m *UI) createSession() (session.Session, error) {
-	sess, err := m.com.Workspace.CreateSession(context.Background(), "")
-	if err != nil && m.openAuthDialog() {
-		return session.Session{}, fmt.Errorf("%w: %v", errAuthRequired, err)
-	}
-	return sess, err
-}
-
 func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	var cmds []tea.Cmd
 
@@ -3031,29 +3050,34 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					break
 				}
 
-				// Otherwise, send the message
-				m.textarea.Reset()
-				if cmd := m.handleTextareaHeightChange(prevHeight); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-
 				value = strings.TrimSpace(value)
 				if value == "exit" || value == "quit" {
+					if cmd := m.resetComposerDraft(prevHeight, false); cmd != nil {
+						cmds = append(cmds, cmd)
+					}
 					return m.openQuitDialog()
 				}
 
 				if m.bangMode && value != "" {
+					var bangCmds []tea.Cmd
+					if cmd := m.resetComposerDraft(prevHeight, false); cmd != nil {
+						bangCmds = append(bangCmds, cmd)
+					}
 					m.bangMode = false
 					m.setEditorPrompt(m.permModeCached())
 					m.randomizePlaceholders()
 					m.historyReset()
-					return tea.Batch(m.runShellCommand(value))
+					bangCmds = append(bangCmds, m.runShellCommand(value))
+					return tea.Batch(bangCmds...)
 				}
 
 				// A typed /agent is a local report, not a prompt. It is
 				// intercepted before the send path so the agent never sees
 				// it; other slash commands keep their normal route.
 				if cmd, ok := m.handleAgentCommand(value); ok {
+					if reset := m.resetComposerDraft(prevHeight, false); reset != nil {
+						cmds = append(cmds, reset)
+					}
 					m.randomizePlaceholders()
 					m.historyReset()
 					if cmd != nil {
@@ -3063,20 +3087,31 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 
 				attachments := m.attachments.List()
-				m.changeAttachments(func() bool { m.attachments.Reset(); return true })
 				if len(value) == 0 && !message.ContainsTextAttachment(attachments) {
+					if cmd := m.resetComposerDraft(prevHeight, true); cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					// Retry a failed lifecycle operation on an empty submit.
+					if m.sessionCreateErr != nil {
+						return tea.Batch(append(cmds, m.retrySessionCreation())...)
+					}
+					if m.sessionLoadErr != nil {
+						return tea.Batch(append(cmds, m.retrySessionLoad())...)
+					}
 					// Enter on an empty editor while a ready plan is pending
 					// reopens the dismissed handoff prompt.
 					if m.mode == uiInputModePlan && m.hasSession() && m.planReadySessionID == m.session.ID {
 						m.openPlanHandoff()
 					}
-					return nil
+					return tea.Batch(cmds...)
 				}
 
 				m.randomizePlaceholders()
 				m.historyReset()
 
-				return m.sendMessage(value, attachments...)
+				// The draft is cleared by submitComposerMessage once the
+				// prompt is accepted; a session/auth failure keeps it.
+				return tea.Batch(append(cmds, m.submitComposerMessage(value, attachments, prevHeight))...)
 			case key.Matches(msg, m.keyMap.Chat.NewSession):
 				if !m.hasSession() {
 					break
@@ -3436,6 +3471,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.drawHeader(scr, layout.header)
 		main := uv.NewStyledString(m.landingView())
 		main.Draw(scr, layout.main)
+		m.drawLifecycleNotice(scr, layout.main)
 
 		if m.activeInline != nil {
 			m.activeInline.SetFocused(m.focus == uiFocusEditor)
@@ -3460,6 +3496,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		m.chat.Draw(scr, layout.main)
+		m.drawLifecycleNotice(scr, layout.main)
 		m.drawBackToBottom(scr, layout.main)
 		m.drawHoverTooltip(scr, layout.main)
 		if layout.pills.Dy() > 0 && m.pillsView != "" {
@@ -5768,30 +5805,6 @@ func (m *UI) openThemeEditorDialog(themeName string) {
 	m.dialog.OpenDialog(themeDialog)
 }
 
-// ensureSession makes sure a session is active, creating one if none is. It
-// returns a command that loads the freshly created session (nil when a session
-// already existed) and an error if creation failed. It mutates UI state, so
-// callers must run on the Update goroutine.
-func (m *UI) ensureSession() (tea.Cmd, error) {
-	if m.hasSession() {
-		return nil, nil
-	}
-	newSession, err := m.createSession()
-	if err != nil {
-		return nil, err
-	}
-	if m.forceCompactMode {
-		m.isCompact = true
-	}
-	var cmd tea.Cmd
-	if newSession.ID != "" {
-		m.session = &newSession
-		cmd = m.loadSession(newSession.ID)
-	}
-	m.setState(uiChat, m.focus)
-	return cmd, nil
-}
-
 // sendMessage sends a message with the given content and attachments.
 func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.Cmd {
 	return m.sendMessageInternal(content, false, attachments...)
@@ -5809,12 +5822,17 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	m.turnOutcome = ""
 
 	var cmds []tea.Cmd
-	loadCmd, err := m.ensureSession()
-	if err != nil {
-		return util.ReportError(err)
-	}
-	if loadCmd != nil {
-		cmds = append(cmds, loadCmd)
+	if !m.hasSession() {
+		if m.creatingSession {
+			return util.ReportInfo("Creating session, please wait…")
+		}
+		action := &pendingSessionAction{
+			kind:        sessionActionPrompt,
+			prompt:      content,
+			hidden:      hidden,
+			attachments: append([]message.Attachment(nil), attachments...),
+		}
+		return m.startSessionCreation(action)
 	}
 
 	// Hidden continuations are not user prompts; do not pollute recall
@@ -5886,22 +5904,8 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 func (m *UI) runShellCommand(command string) tea.Cmd {
 	var cmds []tea.Cmd
 	if !m.hasSession() {
-		newSession, err := m.createSession()
-		if err != nil {
-			return util.ReportError(err)
-		}
-		if m.forceCompactMode {
-			m.isCompact = true
-		}
-		if newSession.ID != "" {
-			m.session = &newSession
-			cmds = append(cmds, m.loadSession(newSession.ID))
-		}
-		m.setState(uiChat, m.focus)
-		// Defer shell execution until loadSessionMsg fires so the chat
-		// list is stable before we add items or start streaming.
-		m.pendingBangCommand = command
-		return tea.Batch(cmds...)
+		action := &pendingSessionAction{kind: sessionActionShell, prompt: command}
+		return m.startSessionCreation(action)
 	}
 
 	sessionID := m.session.ID
@@ -6133,19 +6137,9 @@ func (m *UI) openModelsDialog() tea.Cmd {
 		if m.hasSession() {
 			return util.ReportWarn("The connected agent does not advertise a model.")
 		}
-		// The options only exist after session/new. Create the session now
-		// so the picker has something to list; the same creation happens on
-		// the first prompt, just earlier.
-		loadCmd, err := m.ensureSession()
-		if err != nil {
-			return util.ReportError(err)
-		}
-		option, ok = modelConfigOption(host.ConfigOptions())
-		if !ok {
-			return util.ReportWarn("The connected agent does not advertise a model.")
-		}
-		m.dialog.OpenDialog(dialog.NewModels(m.com, option))
-		return loadCmd
+		// The options only exist after session/new. Create the session
+		// off-thread first and reopen the picker once it exists.
+		return m.startSessionCreation(&pendingSessionAction{kind: sessionActionOpenModels})
 	}
 
 	m.dialog.OpenDialog(dialog.NewModels(m.com, option))
@@ -6166,16 +6160,7 @@ func (m *UI) openReasoningEffortDialog() tea.Cmd {
 		if m.hasSession() {
 			return util.ReportWarn("The connected agent does not advertise reasoning effort.")
 		}
-		loadCmd, err := m.ensureSession()
-		if err != nil {
-			return util.ReportError(err)
-		}
-		option, ok = effortConfigOption(host.ConfigOptions())
-		if !ok {
-			return util.ReportWarn("The connected agent does not advertise reasoning effort.")
-		}
-		m.dialog.OpenDialog(dialog.NewConfigOption(m.com, option))
-		return loadCmd
+		return m.startSessionCreation(&pendingSessionAction{kind: sessionActionOpenReasoning})
 	}
 	if id := dialog.ConfigOptionDialogID(option.ID); m.dialog.ContainsDialog(id) {
 		m.dialog.BringToFront(id)
@@ -6604,6 +6589,11 @@ func (m *UI) newSession() tea.Cmd {
 	m.promptQueueCheckedAt = time.Now()
 	m.invalidateBusyCaches()
 	m.invalidatePromptQueue()
+	m.loadGen++
+	m.loadingSession = false
+	m.loadingSessionID = ""
+	m.sessionLoadErr = nil
+	m.sessionLoadErrID = ""
 	m.pillsView = ""
 	m.historyReset()
 	return tea.Batch(

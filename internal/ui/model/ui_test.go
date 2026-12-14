@@ -151,11 +151,27 @@ func (w *testWorkspace) AgentIsBusy() bool {
 	return w.agentBusy
 }
 
+func (w *testWorkspace) AgentIsSessionBusy(string) bool { return w.agentBusy }
+
+func (w *testWorkspace) AgentModel() workspace.AgentModel {
+	return workspace.AgentModel{Agent: "acp"}
+}
+
 func (w *testWorkspace) AgentReadyErr() error {
 	if !w.agentReady {
 		return workspace.ErrAgentNotInitialized
 	}
 	return nil
+}
+
+func (w *testWorkspace) SetCurrentSession(context.Context, string) error { return nil }
+
+func (w *testWorkspace) GetSession(_ context.Context, id string) (session.Session, error) {
+	return session.Session{ID: id}, nil
+}
+
+func (w *testWorkspace) ListMessages(context.Context, string) ([]message.Message, error) {
+	return nil, nil
 }
 
 func (w *testWorkspace) AgentRun(ctx context.Context, _ string, prompt string, _ ...message.Attachment) error {
@@ -1015,7 +1031,25 @@ func TestOpenModelsDialogBeforeSessionStartsSession(t *testing.T) {
 	}
 	u.com.Workspace = ws
 
-	u.openModelsDialog()
+	cmd := u.openModelsDialog()
+	require.NotNil(t, cmd, "session creation runs as an asynchronous command")
+	require.Zero(t, ws.sessions, "Update must not call CreateSession synchronously")
+
+	for _, nested := range batchCommands(cmd) {
+		if nested == nil {
+			continue
+		}
+		msg, ok := nested().(sessionCreatedMsg)
+		if !ok {
+			continue
+		}
+		_, next := u.Update(msg)
+		for _, follow := range batchCommands(next) {
+			if follow != nil {
+				_ = follow()
+			}
+		}
+	}
 	require.Equal(t, 1, ws.sessions, "opening the picker before a session must create one")
 	require.True(t, u.hasSession(), "the created session becomes the conversation")
 	require.NotNil(t, u.dialog.Dialog(dialog.ModelsID),
