@@ -32,11 +32,12 @@ func clickAt(d Dialog, x, y int) Action {
 func TestCommandsClickActivatesRow(t *testing.T) {
 	t.Parallel()
 
-	commands, err := NewCommands(newHoverCommon(), "", false, false, false, false, nil)
-	require.NoError(t, err)
+	commands := newGroupedCommands(t, []workspace.AgentCommand{
+		{Name: "review", Description: "Review the current diff"},
+	}, false, false)
 	drawHoverDialog(commands)
 
-	// Rows 0-2 are the two section headings and the empty-agent hint; the
+	// Rows 0-2 are the two section headings and the agent command; the
 	// first client command ("New Session") is row 3 and "Sessions" row 4.
 	point := listRowPoint(t, commands.list.List, commands.listArea, 4)
 	action := clickAt(commands, point.X, point.Y)
@@ -50,8 +51,9 @@ func TestCommandsClickActivatesRow(t *testing.T) {
 	require.Nil(t, clickAt(commands, point.X, point.Y), "a section heading is not a command")
 
 	// A click outside the list is a no-op and leaves the selection alone.
+	selected := commands.list.Selected()
 	require.Nil(t, clickAt(commands, 0, 0))
-	require.Equal(t, 0, commands.list.Selected())
+	require.Equal(t, selected, commands.list.Selected())
 }
 
 func TestAuthClickActivatesRow(t *testing.T) {

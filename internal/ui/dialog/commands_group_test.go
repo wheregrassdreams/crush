@@ -131,24 +131,23 @@ func TestCommandsPaletteSlashSurfacesAgentCommands(t *testing.T) {
 	require.ElementsMatch(t, []string{"agent_review", "agent_test"}, names)
 }
 
-// TestCommandsPaletteEmptyAgentHint proves the palette explains an empty
-// agent section instead of silently showing nothing.
-func TestCommandsPaletteEmptyAgentHint(t *testing.T) {
+// TestCommandsPaletteEmptyAgentSectionHidden proves an agent that advertises
+// no commands does not leave an empty section heading and an explanatory hint
+// at the top of the palette.
+func TestCommandsPaletteEmptyAgentSectionHidden(t *testing.T) {
 	t.Parallel()
 
 	d := newGroupedCommands(t, nil, false, false)
 	rendered := dialogText(d)
-	require.Contains(t, rendered, "Agent Commands")
-	require.Contains(t, rendered, "Agent commands appear after the first message.")
-	require.Contains(t, rendered, "Client Commands")
+	require.NotContains(t, rendered, "Agent Commands")
+	require.NotContains(t, rendered, "Agent commands appear after the first message.")
+	require.NotContains(t, rendered, "Client Commands")
+	require.Contains(t, rendered, "New Session")
 
-	// The hint is not a command: clicking it runs nothing, and the "/" query
-	// that opened the palette keeps the explanation on screen.
-	drawHoverDialog(d)
-	point := listRowPoint(t, d.list.List, d.listArea, 1)
-	require.Nil(t, clickAt(d, point.X, point.Y), "the hint row is not actionable")
-	d.HandleMsg(tea.KeyPressMsg{Code: '/', Text: "/"})
-	require.Contains(t, dialogText(d), "Agent commands appear after the first message.")
+	// The first actionable row is still the first real command.
+	selected, ok := d.list.SelectedItem().(*CommandItem)
+	require.True(t, ok, "the palette must select a command, not a heading")
+	require.Equal(t, "new_session", selected.ID())
 }
 
 // TestCommandsPaletteClearAlias proves "/clear" resolves to New Session.

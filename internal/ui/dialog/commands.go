@@ -167,9 +167,6 @@ func (c *Commands) ID() string {
 	return CommandsID
 }
 
-// commandWheelLines is how many rows one wheel tick scrolls the palette.
-const commandWheelLines = 3
-
 // HandleMsg implements [Dialog].
 func (c *Commands) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -181,15 +178,15 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		}
 	case tea.MouseMotionMsg:
 		hoverListItem(c.list.List, c.listArea, msg)
-	case tea.MouseWheelMsg:
+	case common.CoalescedWheelMsg:
 		// The palette can outgrow its viewport (agent commands plus the
 		// client set), so the wheel scrolls the list instead of the
 		// selection: a wheel tick should not move what Enter will run.
-		switch msg.Button {
-		case tea.MouseWheelUp:
-			c.list.ScrollBy(-commandWheelLines)
-		case tea.MouseWheelDown:
-			c.list.ScrollBy(commandWheelLines)
+		// The input filter turns raw wheel samples into CoalescedWheelMsg,
+		// so this is the message that arrives at runtime. The palette is
+		// modal, so the wheel acts on it wherever the pointer is.
+		if msg.DeltaY != 0 {
+			c.list.ScrollBy(int(msg.DeltaY))
 		}
 	case tea.MouseClickMsg:
 		return clickListItem(c.list.List, c.listArea, msg, func(int) Action {
@@ -445,19 +442,18 @@ func (c *Commands) setCommandItems(commandType CommandType) {
 func (c *Commands) defaultCommands() []ListItem {
 	// Agent-advertised commands lead the palette: typing "/" opens it, so the
 	// commands the connected agent actually serves are the first thing on
-	// screen. They stay in their own group instead of being mixed in with
-	// the client toggles and dialogs below.
+	// screen. The headings only appear when there is an agent group to
+	// separate: before the agent advertises anything, an empty "Agent
+	// Commands" heading and an explanatory hint are just noise.
 	commands := []ListItem{}
-	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_agent", "Agent Commands"))
-	if len(c.agentCommands) == 0 {
-		commands = append(commands, NewCommandHintItem(c.com.Styles, "agent_hint",
-			"Agent commands appear after the first message.", "agent", "/"))
-	}
-	for _, item := range c.agentCommandItems() {
-		commands = append(commands, item)
+	if len(c.agentCommands) > 0 {
+		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_agent", "Agent Commands"))
+		for _, item := range c.agentCommandItems() {
+			commands = append(commands, item)
+		}
+		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
 	}
 
-	commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
 	commands = append(commands,
 		NewCommandItem(c.com.Styles, "new_session", "New Session", "ctrl+shift+n", ActionNewSession{}).WithAliases("clear", "new", "reset"),
 		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),

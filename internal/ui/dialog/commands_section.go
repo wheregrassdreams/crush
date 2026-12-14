@@ -1,8 +1,6 @@
 package dialog
 
 import (
-	"strings"
-
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/sahilm/fuzzy"
@@ -46,51 +44,4 @@ func (c *CommandSectionItem) SetMatch(fuzzy.Match) {}
 // Render implements [list.Item].
 func (c *CommandSectionItem) Render(width int) string {
 	return c.t.Dialog.SecondaryText.Width(width).Render(c.title)
-}
-
-// CommandHintItem is a non-actionable row that explains why a section is
-// empty. It is styled as secondary text and never selected.
-type CommandHintItem struct {
-	*list.Versioned
-	id    string
-	text  string
-	t     *styles.Styles
-	extra string
-}
-
-var _ ListItem = (*CommandHintItem)(nil)
-
-// NewCommandHintItem creates a hint row. aliases are extra words the fuzzy
-// filter matches so the hint survives a "/" query, which every agent command
-// carries in its title.
-func NewCommandHintItem(t *styles.Styles, id, text string, aliases ...string) *CommandHintItem {
-	return &CommandHintItem{
-		Versioned: list.NewVersioned(),
-		id:        id,
-		text:      text,
-		t:         t,
-		extra:     strings.Join(aliases, " "),
-	}
-}
-
-// Filter implements [list.FilterableItem].
-func (c *CommandHintItem) Filter() string {
-	if c.extra == "" {
-		return c.text
-	}
-	return c.text + " " + c.extra
-}
-
-// ID implements ListItem.
-func (c *CommandHintItem) ID() string { return c.id }
-
-// SetFocused implements ListItem.
-func (c *CommandHintItem) SetFocused(bool) {}
-
-// SetMatch implements ListItem.
-func (c *CommandHintItem) SetMatch(fuzzy.Match) {}
-
-// Render implements [list.Item].
-func (c *CommandHintItem) Render(width int) string {
-	return c.t.Dialog.SecondaryText.Width(width).Render(c.text)
 }
