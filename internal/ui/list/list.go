@@ -425,14 +425,13 @@ func (l *List) ScrollToIndex(index int) {
 	l.offsetLine = 0
 }
 
-// ScrollBy scrolls the list by the given number of lines.
+// ScrollBy scrolls the list by the given number of lines in content order:
+// positive lines move the window toward later content, negative lines toward
+// earlier content, regardless of reverse. Reverse only changes how the lines
+// are drawn, not which content lines the window covers.
 func (l *List) ScrollBy(lines int) {
 	if len(l.items) == 0 || lines == 0 {
 		return
-	}
-
-	if l.reverse {
-		lines = -lines
 	}
 
 	if lines > 0 {
@@ -484,6 +483,17 @@ func (l *List) ScrollBy(lines int) {
 			l.offsetLine += totalHeight
 		}
 	}
+}
+
+// ScrollByViewport scrolls the list by the given number of lines in viewport
+// direction: positive lines move the visible window toward later content (the
+// wheel-down direction), negative lines toward earlier content. Reverse only
+// changes the order in which a window's lines are drawn, not which content
+// lines the window covers, so the viewport advances through the same content
+// either way. It is the entry point for callers that scroll a viewport, so
+// they never compensate for reverse themselves.
+func (l *List) ScrollByViewport(lines int) {
+	l.ScrollBy(lines)
 }
 
 // VisibleItemIndices finds the range of items that are visible in the viewport.
@@ -906,25 +916,24 @@ func (l *List) SelectLastInView() {
 
 // ItemViewportBounds returns the top row and height of the item at index in
 // viewport coordinates. It reports false when the item is not visible.
+//
+// The item is reported as its full, unclipped block: top may be negative when
+// the block starts above the viewport. For a reverse list the block is
+// flipped, so its top row is the viewport row of the item's last rendered
+// line and it may extend below the viewport when the item was scrolled out at
+// the content top.
 func (l *List) ItemViewportBounds(index int) (top, height int, ok bool) {
-	if index < l.offsetIdx || index >= len(l.items) {
+	row, cut, ok := l.itemWindowStart(index)
+	if !ok {
 		return 0, 0, false
 	}
-	currentLine := -l.offsetLine
-	for i := l.offsetIdx; i <= index && currentLine < l.height; i++ {
-		itemHeight := l.itemHeight(i)
-		if i == index {
-			if currentLine+itemHeight <= 0 {
-				return 0, 0, false
-			}
-			return currentLine, itemHeight, true
-		}
-		currentLine += itemHeight
-		if l.gap > 0 {
-			currentLine += l.gap
-		}
+	height = l.itemHeight(index)
+	if l.reverse {
+		// The window is reversed line-for-line, so the item's last line
+		// drawn from the window start lands on its topmost viewport row.
+		return l.windowLineCount() - row - height + cut, height, true
 	}
-	return 0, 0, false
+	return row - cut, height, true
 }
 
 // ItemAt returns the item at the given index.
@@ -946,31 +955,145 @@ func (l *List) ItemIndexAtPosition(x, y int) (itemIdx int, itemY int) {
 // Returns the item index and the y offset within that item. It returns -1, -1
 // if no item is found.
 func (l *List) findItemAtY(_, y int) (itemIdx int, itemY int) {
+	row, ok := l.windowRowAt(y)
+	if !ok {
+		return -1, -1
+	}
+	return l.itemAtWindowRow(row)
+}
+
+// windowLineCount returns the number of lines [List.Render] produces at the
+// current scroll offset, capped at the viewport height. Render reverses
+// exactly these lines in reverse mode, never padding the window out to the
+// full height, so this is the coordinate space reverse hit testing works in.
+func (l *List) windowLineCount() int {
+	budget := max(l.height, 0)
+	if budget == 0 || len(l.items) == 0 {
+		return 0
+	}
+
+	count := 0
+	currentIdx := l.offsetIdx
+	currentOffset := l.offsetLine
+	for currentIdx < len(l.items) && count < budget {
+		itemHeight := l.itemHeight(currentIdx)
+		if currentOffset >= 0 && currentOffset < itemHeight {
+			visible := itemHeight - currentOffset
+			count += min(visible, budget-count)
+			if l.gap > 0 {
+				count += min(l.gap, budget-count)
+			}
+		} else {
+			// The offset starts inside the gap after the item.
+			gapRemaining := l.gap - (currentOffset - itemHeight)
+			if gapRemaining > 0 {
+				count += min(gapRemaining, budget-count)
+			}
+		}
+		currentIdx++
+		currentOffset = 0
+	}
+	return count
+}
+
+// windowRowAt maps a viewport row to the row of the rendered window it shows,
+// honoring reverse. The second result is false when the viewport row has no
+// rendered line: outside the viewport, or below an underfilled window (the
+// only lines a reverse list flips are the ones Render actually produced).
+func (l *List) windowRowAt(y int) (int, bool) {
 	if y < 0 || y >= l.height {
+		return 0, false
+	}
+	lines := l.windowLineCount()
+	if y >= lines {
+		return 0, false
+	}
+	if l.reverse {
+		return lines - 1 - y, true
+	}
+	return y, true
+}
+
+// itemAtWindowRow finds the item occupying the given row of the rendered
+// window and the line offset within that item. It returns -1, -1 for a gap row
+// or when the row is past the end of the content.
+func (l *List) itemAtWindowRow(row int) (itemIdx int, itemY int) {
+	if row < 0 {
 		return -1, -1
 	}
 
-	// Walk through visible items to find which one contains this y
 	currentIdx := l.offsetIdx
-	currentLine := -l.offsetLine // Negative because offsetLine is how many lines are hidden
-
-	for currentIdx < len(l.items) && currentLine < l.height {
-		itemEndLine := currentLine + l.itemHeight(currentIdx)
-
-		// Check if y is within this item's visible range
-		if y >= currentLine && y < itemEndLine {
-			// Found the item, calculate itemY (offset within the item)
-			itemY = y - currentLine
-			return currentIdx, itemY
-		}
-
-		// Move to next item
-		currentLine = itemEndLine
-		if l.gap > 0 {
-			currentLine += l.gap
+	currentOffset := l.offsetLine
+	for currentIdx < len(l.items) {
+		itemHeight := l.itemHeight(currentIdx)
+		if currentOffset >= 0 && currentOffset < itemHeight {
+			visible := itemHeight - currentOffset
+			if row < visible {
+				return currentIdx, currentOffset + row
+			}
+			row -= visible
+			if l.gap > 0 {
+				if row < l.gap {
+					return -1, -1
+				}
+				row -= l.gap
+			}
+		} else {
+			// The window starts inside the gap after the first item.
+			gapRemaining := l.gap - (currentOffset - itemHeight)
+			if gapRemaining > 0 {
+				if row < gapRemaining {
+					return -1, -1
+				}
+				row -= gapRemaining
+			}
 		}
 		currentIdx++
+		currentOffset = 0
 	}
 
 	return -1, -1
+}
+
+// itemWindowStart returns the row at which the item at index starts rendering
+// in the window, the number of the item's own leading lines scrolled out above
+// the window, and whether any of the item is visible.
+func (l *List) itemWindowStart(index int) (row, cut int, ok bool) {
+	if index < l.offsetIdx || index >= len(l.items) {
+		return 0, 0, false
+	}
+
+	budget := l.windowLineCount()
+	currentOffset := l.offsetLine
+	for idx := l.offsetIdx; idx <= index; idx++ {
+		itemHeight := l.itemHeight(idx)
+		var advance, visible int
+		if currentOffset >= 0 && currentOffset < itemHeight {
+			cut = currentOffset
+			visible = itemHeight - cut
+			advance = visible
+			if l.gap > 0 {
+				advance += l.gap
+			}
+		} else {
+			cut = itemHeight
+			advance = l.gap - (currentOffset - itemHeight)
+			if advance < 0 {
+				advance = 0
+			}
+		}
+		if idx == index {
+			if visible <= 0 || row >= budget {
+				return 0, 0, false
+			}
+			return row, cut, true
+		}
+		row += advance
+		currentOffset = 0
+		if row >= budget {
+			return 0, 0, false
+		}
+	}
+
+	return 0, 0, false
 }

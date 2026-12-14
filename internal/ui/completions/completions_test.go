@@ -215,3 +215,81 @@ func TestCompletionMouseHoverScrollAndClick(t *testing.T) {
 	require.NotEqual(t, selected, c.list.Selected())
 	require.True(t, c.IsOpen(), "a click only selects; Enter inserts")
 }
+
+// completionTextAtRow returns the completion text shown at a viewport row.
+func reversedPopupTextAtRow(t *testing.T, c *Completions, y int) string {
+	t.Helper()
+	idx, _ := c.list.ItemIndexAtPosition(1, y)
+	require.GreaterOrEqual(t, idx, 0, "row %d has no completion", y)
+	return c.filtered[idx].(*CompletionItem).Text()
+}
+
+// hoveredCompletionText returns the text of the list's hover target.
+func reversedPopupHoverText(t *testing.T, c *Completions) string {
+	t.Helper()
+	item, ok := c.list.HoverItem().(*CompletionItem)
+	require.True(t, ok, "a completion must be hovered")
+	return item.Text()
+}
+
+// TestCompletionReversedPopupPointerRows covers the @ popup's reversed drawing:
+// the first completion is drawn at the bottom row and the last visible one at
+// the top, so pointer hit testing must follow the rendered order rather than
+// content order.
+func TestCompletionReversedPopupPointerRows(t *testing.T) {
+	t.Parallel()
+
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	items := make([]FileCompletionValue, 20)
+	for i := range items {
+		items[i] = FileCompletionValue{Path: fmt.Sprintf("file-%02d.go", i)}
+	}
+	c.SetItems(items)
+
+	require.Equal(t, 10, c.height, "the popup shows ten rows")
+	require.Equal(t, "file-09.go", reversedPopupTextAtRow(t, c, 0),
+		"the top row shows the last item of the window")
+	require.Equal(t, "file-09.go", reversedPopupTextAtRow(t, c, 0))
+	require.Equal(t, "file-00.go", reversedPopupTextAtRow(t, c, 9),
+		"the bottom row shows the first item")
+	require.Equal(t, "file-05.go", reversedPopupTextAtRow(t, c, 4))
+
+	// Hover follows the rendered row, not its mirror.
+	require.True(t, c.HoverAt(1, 0))
+	require.Equal(t, "file-09.go", reversedPopupHoverText(t, c))
+	require.True(t, c.HoverAt(1, 9))
+	require.Equal(t, "file-00.go", reversedPopupHoverText(t, c))
+
+	// Clicking the top row selects the item drawn there.
+	require.True(t, c.SelectAt(1, 0))
+	require.Equal(t, 9, c.list.Selected(), "clicking the top row selects the top item")
+	require.True(t, c.SelectAt(1, 9))
+	require.Equal(t, 0, c.list.Selected(), "clicking the bottom row selects the first item")
+	require.True(t, c.IsOpen(), "a click only selects; Enter inserts")
+}
+
+// TestCompletionReversedPopupWheel pins the wheel contract: wheel down
+// moves the visible window toward later content, wheel up toward earlier
+// content, without moving the selection or needing a reverse compensation.
+func TestCompletionReversedPopupWheel(t *testing.T) {
+	t.Parallel()
+
+	c := New(lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle())
+	items := make([]FileCompletionValue, 20)
+	for i := range items {
+		items[i] = FileCompletionValue{Path: fmt.Sprintf("file-%02d.go", i)}
+	}
+	c.SetItems(items)
+
+	require.Equal(t, 0, c.list.Offset())
+	require.Equal(t, 0, c.list.Selected())
+
+	c.ScrollBy(3) // wheel down
+	require.Equal(t, 3, c.list.Offset(), "wheel down advances toward later content")
+	require.Equal(t, 0, c.list.Selected(), "the wheel must not move the selection")
+	require.Equal(t, "file-12.go", reversedPopupTextAtRow(t, c, 0))
+	require.Equal(t, "file-03.go", reversedPopupTextAtRow(t, c, 9))
+
+	c.ScrollBy(-3) // wheel up
+	require.Equal(t, 0, c.list.Offset(), "wheel up returns toward earlier content")
+}

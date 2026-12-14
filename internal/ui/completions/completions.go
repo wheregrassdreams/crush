@@ -282,13 +282,14 @@ func (c *Completions) ClearHover() bool {
 }
 
 // ScrollBy moves the visible window by lines without moving the selected
-// row, so the wheel cannot change what Enter inserts. The list renders
-// bottom-up, so the direction is inverted from the pointer's.
+// row, so the wheel cannot change what Enter inserts. lines follows the
+// pointer direction: positive scrolls down. The list owns the reverse sign
+// via [list.List.ScrollByViewport], so no compensation is needed here.
 func (c *Completions) ScrollBy(lines int) {
 	if !c.open || lines == 0 {
 		return
 	}
-	c.list.ScrollBy(-lines)
+	c.list.ScrollByViewport(lines)
 }
 
 // SelectAt selects the row at viewport cell (x, y) without inserting it.
