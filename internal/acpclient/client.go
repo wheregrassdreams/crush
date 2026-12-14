@@ -76,6 +76,59 @@ func WithPermissionHandler(handler PermissionHandler) ClientOption {
 	return func(c *Client) { c.permissionHandler = handler }
 }
 
+// WithStderrLog redirects the agent's stderr to path (created/appended) while
+// still keeping the last lines in memory for exit diagnostics. The workspace
+// points it at <data-dir>/logs/acp-agent-stderr.log so a crashing agent never
+// writes raw output over the TUI.
+func WithStderrLog(path string) ClientOption {
+	return func(c *Client) { c.stderrLogPath = path }
+}
+
+// WithStderrWriter redirects the agent's stderr to w. It takes precedence over
+// WithStderrLog and is mainly useful for tests and embedding callers.
+func WithStderrWriter(w io.Writer) ClientOption {
+	return func(c *Client) { c.stderrWriter = w }
+}
+
+// ExitHandler observes the agent subprocess exit. It runs on the client's
+// wait goroutine after the exit code and stderr tail have been captured.
+type ExitHandler func(ProcessExit)
+
+// WithExitHandler installs a callback for the agent process exit. The callback
+// is invoked once, even when the process fails to start.
+func WithExitHandler(handler ExitHandler) ClientOption {
+	return func(c *Client) { c.exitHandler = handler }
+}
+
+// ProcessExit describes how the agent subprocess ended. It implements error
+// so Start can return it and callers can extract the exit code and stderr
+// diagnostics with errors.As.
+type ProcessExit struct {
+	// Err is the process wait error, or the launch error when the process
+	// never started. Nil means the agent exited cleanly with ExitCode 0.
+	Err error
+	// ExitCode is the process status, or -1 when unavailable (for example a
+	// signal or a launch failure).
+	ExitCode int
+	// StderrTail holds the last lines the agent wrote to stderr.
+	StderrTail []string
+}
+
+func (e ProcessExit) Error() string {
+	switch {
+	case e.Err != nil:
+		return fmt.Sprintf("agent exited: %v", e.Err)
+	case e.ExitCode > 0:
+		return fmt.Sprintf("agent exited: exit code %d", e.ExitCode)
+	case e.ExitCode == 0:
+		return "agent exited: exit code 0"
+	default:
+		return "agent exited unexpectedly"
+	}
+}
+
+func (e ProcessExit) Unwrap() error { return e.Err }
+
 type permissionWaiter struct {
 	cancel     context.CancelFunc
 	cancelOnce sync.Once
@@ -92,6 +145,19 @@ type Client struct {
 	cwd       string
 	autoAllow bool
 	mu        sync.Mutex
+
+	stderr        *stderrCapture
+	stderrFile    *os.File
+	stderrClose   sync.Once
+	stderrLogPath string
+	stderrWriter  io.Writer
+
+	exitHandler  ExitHandler
+	exitDone     chan struct{}
+	exitMu       sync.Mutex
+	exit         ProcessExit
+	exitRecorded bool
+	started      bool
 
 	frameLogger         *FrameLogger
 	systemPrompt        string
@@ -138,6 +204,7 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 		elicitations:        make(map[acp.ElicitationId]struct{}),
 		permissionWaiters:   make(map[acp.SessionId]map[*permissionWaiter]struct{}),
 		permissionCancelled: make(map[acp.SessionId]struct{}),
+		exitDone:            make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -152,14 +219,17 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 	}
 
 	cmd := exec.CommandContext(ctx, agentPath, args...)
-	cmd.Stderr = os.Stderr
+	c.stderr = c.configureStderr()
+	cmd.Stderr = c.stderr
 
 	in, err := cmd.StdinPipe()
 	if err != nil {
+		c.closeStderrFile()
 		return nil, fmt.Errorf("stdin pipe: %w", err)
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
+		c.closeStderrFile()
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 
@@ -178,46 +248,150 @@ func NewClient(ctx context.Context, agentPath string, args []string, opts ...Cli
 	return c, nil
 }
 
-// Start launches the agent subprocess and begins the JSON-RPC message loop.
-// Blocks until the connection closes or ctx is cancelled.
-func (c *Client) Start(ctx context.Context) error {
+// configureStderr builds the agent stderr destination: an explicit writer or
+// the CRUSH_ACP_STDERR passthrough override, else the log file when one was
+// configured, else the bounded in-memory ring alone.
+func (c *Client) configureStderr() *stderrCapture {
+	var dest io.Writer
+	switch {
+	case c.stderrWriter != nil:
+		dest = c.stderrWriter
+	case passthroughAgentStderr():
+		dest = os.Stderr
+	case c.stderrLogPath != "":
+		if err := os.MkdirAll(filepath.Dir(c.stderrLogPath), 0o755); err != nil {
+			c.log.Warn("ACP client: could not create agent stderr log directory; capturing in memory only",
+				"path", c.stderrLogPath, "err", err)
+		} else if f, err := os.OpenFile(c.stderrLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err != nil {
+			c.log.Warn("ACP client: could not open agent stderr log; capturing in memory only",
+				"path", c.stderrLogPath, "err", err)
+		} else {
+			c.stderrFile = f
+			dest = f
+		}
+	}
+	return newStderrCapture(dest, maxAgentStderrLines)
+}
+
+// StderrTail returns the last lines the agent wrote to stderr.
+func (c *Client) StderrTail() []string {
+	if c == nil || c.stderr == nil {
+		return nil
+	}
+	return c.stderr.Tail()
+}
+
+// Launch starts the agent subprocess and begins capturing its exit status. It
+// returns as soon as the process has started; use Wait, Start or an exit
+// handler to observe when it ends.
+func (c *Client) Launch() error {
+	c.mu.Lock()
+	if c.started {
+		c.mu.Unlock()
+		return errors.New("agent process already started")
+	}
+	c.started = true
+	c.mu.Unlock()
+
 	if err := c.cmd.Start(); err != nil {
-		return fmt.Errorf("start agent: %w", err)
+		exit := ProcessExit{
+			Err:        fmt.Errorf("start agent: %w", err),
+			ExitCode:   -1,
+			StderrTail: c.StderrTail(),
+		}
+		c.recordExit(exit)
+		return exit
 	}
 	c.log.Info("ACP client: agent process started", "pid", c.cmd.Process.Pid)
 
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
-		if err := c.cmd.Wait(); err != nil {
-			c.log.Warn("ACP client: agent exited with error", "err", err)
+		exit := ProcessExit{ExitCode: -1}
+		err := c.cmd.Wait()
+		if err != nil {
+			exit.Err = err
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				exit.ExitCode = ee.ExitCode()
+			}
+		} else {
+			exit.ExitCode = 0
 		}
+		exit.StderrTail = c.StderrTail()
+		c.recordExit(exit)
 	}()
+	return nil
+}
 
-	// The SDK drains its input pipe internally; we just wait for Done().
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-c.conn.Done()
-	}()
+// recordExit stores the exit outcome once, closes the session update channels
+// so pumps stop, and invokes the exit handler.
+func (c *Client) recordExit(exit ProcessExit) {
+	c.exitMu.Lock()
+	if c.exitRecorded {
+		c.exitMu.Unlock()
+		return
+	}
+	c.exitRecorded = true
+	c.exit = exit
+	close(c.exitDone)
+	handler := c.exitHandler
+	c.exitMu.Unlock()
 
-	select {
-	case <-ctx.Done():
-		_ = c.pipeIn.Close()
-		wg.Wait()
-		return ctx.Err()
-	case <-done:
-		wg.Wait()
-		return fmt.Errorf("agent process exited")
+	c.closeSessionChannels()
+	c.closeStderrFile()
+	if exit.Err != nil {
+		c.log.Warn("ACP client: agent exited with error",
+			"err", exit.Err, "exitCode", exit.ExitCode, "stderrTail", exit.StderrTail)
+	} else {
+		c.log.Info("ACP client: agent exited", "exitCode", exit.ExitCode)
+	}
+	if handler != nil {
+		handler(exit)
 	}
 }
 
-// Close shuts down the client gracefully.
-func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// Wait blocks until the agent process has exited and returns its exit info.
+func (c *Client) Wait() ProcessExit {
+	if c == nil || c.exitDone == nil {
+		return ProcessExit{Err: errors.New("agent not started"), ExitCode: -1}
+	}
+	<-c.exitDone
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	return c.exit
+}
 
+// Exit returns the recorded process exit without blocking.
+func (c *Client) Exit() (ProcessExit, bool) {
+	if c == nil || c.exitDone == nil {
+		return ProcessExit{}, false
+	}
+	select {
+	case <-c.exitDone:
+		return c.Wait(), true
+	default:
+		return ProcessExit{}, false
+	}
+}
+
+// Start launches the agent subprocess and blocks until it exits or ctx is
+// cancelled. A process exit (normal or abnormal) is reported as a
+// ProcessExit error; cancellation reports ctx.Err().
+func (c *Client) Start(ctx context.Context) error {
+	if err := c.Launch(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		_ = c.pipeIn.Close()
+		return ctx.Err()
+	case <-c.exitDone:
+		return c.Wait()
+	}
+}
+
+// closeSessionChannels closes and removes every live session update channel.
+// It is idempotent: a second call sees an empty map.
+func (c *Client) closeSessionChannels() {
 	c.sessMu.Lock()
 	for id, ch := range c.sessionChs {
 		close(ch)
@@ -225,6 +399,14 @@ func (c *Client) Close() error {
 	}
 	c.pendingUpdates = make(map[acp.SessionId][]acp.SessionUpdate)
 	c.sessMu.Unlock()
+}
+
+// Close shuts down the client gracefully.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.closeSessionChannels()
 	c.cancelPermissionRequests("")
 
 	if c.cmd != nil && c.cmd.Process != nil {
@@ -232,7 +414,15 @@ func (c *Client) Close() error {
 			c.log.Warn("ACP client: failed to send interrupt", "err", err)
 		}
 	}
+	c.closeStderrFile()
 	return nil
+}
+
+// closeStderrFile closes the optional stderr log file once.
+func (c *Client) closeStderrFile() {
+	if c.stderrFile != nil {
+		c.stderrClose.Do(func() { _ = c.stderrFile.Close() })
+	}
 }
 
 // Initialize sends the ACP initialize request and returns the agent's response.
@@ -503,12 +693,14 @@ func (cc *crushClient) SessionUpdate(_ context.Context, params acp.SessionNotifi
 		cc.client.sessMu.Unlock()
 		return nil
 	}
-	cc.client.sessMu.Unlock()
+	// Send while holding sessMu: closeSessionChannels closes channels under
+	// the same lock, so an exit cannot close ch between unlock and send.
 	select {
 	case ch <- params.Update:
 	default:
 		// Drop updates if the buffer is full.
 	}
+	cc.client.sessMu.Unlock()
 	return nil
 }
 
