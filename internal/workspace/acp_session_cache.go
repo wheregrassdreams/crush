@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/sessioncache"
 )
 
 // transcriptFlushInterval bounds how long streamed content stays only in
@@ -154,6 +155,16 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		return
 	}
 	if err := w.cache.Save(sessionID, msgs); err != nil {
+		if errors.Is(err, sessioncache.ErrTooLarge) {
+			// No complete turn fits the bounds, so there is nothing safe
+			// to cache. Retrying would only re-encode the same oversized
+			// turn: warn once and wait for the next transcript change,
+			// which may push the oversized turn into the droppable past.
+			// The warning stays armed until a save succeeds.
+			w.clearTranscriptDirty(sessionID, gen)
+			w.noteUncacheableTranscript(sessionID)
+			return
+		}
 		// Do not clear the dirty marker: the transcript still only exists
 		// in memory. The next periodic tick retries, so a transient disk
 		// failure does not silently lose the last turn.
@@ -161,6 +172,17 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		return
 	}
 	w.finishTranscriptFlush(sessionID, gen)
+}
+
+// clearTranscriptDirty drops a session's dirty marker only when no newer
+// transcript change arrived while the snapshot was being checked. Unlike
+// finishTranscriptFlush it leaves the one-shot warning set alone.
+func (w *ACPWorkspace) clearTranscriptDirty(sessionID string, gen uint64) {
+	w.cacheMu.Lock()
+	if w.cacheDirty[sessionID] == gen {
+		delete(w.cacheDirty, sessionID)
+	}
+	w.cacheMu.Unlock()
 }
 
 // finishTranscriptFlush clears a session's dirty marker only when no newer
@@ -191,6 +213,25 @@ func (w *ACPWorkspace) noteTranscriptFailure(sessionID string, err error) {
 	if warn {
 		slog.Warn("ACP: could not cache session transcript; will retry",
 			"sessionId", sessionID, "error", err)
+	}
+}
+
+// noteUncacheableTranscript warns once that a session cannot be cached at any
+// turn boundary. It leaves the one-shot warning armed across retries so an
+// oversized transcript does not log on every flush; the next successful save
+// re-arms it for a future failure.
+func (w *ACPWorkspace) noteUncacheableTranscript(sessionID string) {
+	w.cacheMu.Lock()
+	if w.cacheWarned == nil {
+		w.cacheWarned = make(map[string]bool)
+	}
+	warn := !w.cacheWarned[sessionID]
+	w.cacheWarned[sessionID] = true
+	w.cacheMu.Unlock()
+
+	if warn {
+		slog.Warn("ACP: session transcript exceeds the cache bounds at every turn boundary; not caching it",
+			"sessionId", sessionID)
 	}
 }
 

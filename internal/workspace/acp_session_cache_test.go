@@ -292,3 +292,64 @@ func TestACPWorkspaceCacheLockFailureIsReadOnly(t *testing.T) {
 	require.NotContains(t, w.cacheDirty, "sess")
 	w.cacheMu.Unlock()
 }
+
+// TestACPWorkspaceUncacheableTranscriptStopsRetrying covers the policy where
+// no turn boundary fits the cache bounds: the session is not cached, the dirty
+// marker is cleared so the timer does not retry the same oversized transcript,
+// and the warning is emitted once until a later save succeeds.
+func TestACPWorkspaceUncacheableTranscriptStopsRetrying(t *testing.T) {
+	// This test swaps the default logger to count warnings, so it must not
+	// run alongside other package tests that log.
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	w, cache := newHistoryTestWorkspace(t, Capabilities{ResumeSession: true}, &fakeSessionIO{})
+	require.True(t, w.ensureCacheWritable("sess"))
+
+	// A transcript that starts with an orphan tool result has no safe turn
+	// boundary, so Save reports ErrTooLarge without writing anything.
+	w.mu.Lock()
+	w.messages["sess"] = []message.Message{{
+		ID:        "orphan",
+		Role:      message.Tool,
+		SessionID: "sess",
+		Parts: []message.ContentPart{
+			message.ToolResult{ToolCallID: "call-1", Name: "bash", Content: "orphan"},
+		},
+	}}
+	w.mu.Unlock()
+	w.markTranscriptDirty("sess")
+	w.flushDirtyTranscripts()
+
+	w.cacheMu.Lock()
+	require.NotContains(t, w.cacheDirty, "sess", "an uncacheable transcript must not be retried every tick")
+	w.cacheMu.Unlock()
+	msgs, err := cache.Load("sess")
+	require.NoError(t, err)
+	require.Empty(t, msgs, "nothing is written when no turn boundary fits")
+	require.Equal(t, 1, strings.Count(logs.String(), "not caching it"))
+
+	// Another change to the same uncacheable transcript warns at most once.
+	w.markTranscriptDirty("sess")
+	w.flushDirtyTranscripts()
+	require.Equal(t, 1, strings.Count(logs.String(), "not caching it"))
+
+	// A cacheable transcript saves normally and re-arms the warning.
+	w.mu.Lock()
+	w.messages["sess"] = []message.Message{
+		cacheTestMessage("u-1", "prompt"),
+		cacheTestMessage("a-1", "answer"),
+	}
+	w.mu.Unlock()
+	w.markTranscriptDirty("sess")
+	w.flushDirtyTranscripts()
+
+	msgs, err = cache.Load("sess")
+	require.NoError(t, err)
+	require.Len(t, msgs, 2)
+	w.cacheMu.Lock()
+	require.False(t, w.cacheWarned["sess"], "a successful save re-arms the warning")
+	w.cacheMu.Unlock()
+}

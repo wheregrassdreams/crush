@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -287,4 +288,281 @@ func TestTryLockNilStore(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, release)
 	release()
+}
+
+// textMessage builds one plain transcript message.
+func textMessage(id string, role message.MessageRole, text string) message.Message {
+	return message.Message{
+		ID:        id,
+		Role:      role,
+		SessionID: "sess",
+		Parts:     []message.ContentPart{message.TextContent{Text: text}},
+	}
+}
+
+// toolTurn builds one complete three-message turn: a user prompt, an
+// assistant tool call, and the tool result it produced.
+func toolTurn(turn int) []message.Message {
+	callID := fmt.Sprintf("call-%d", turn)
+	return []message.Message{
+		textMessage(fmt.Sprintf("u-%d", turn), message.User, fmt.Sprintf("prompt %d", turn)),
+		{
+			ID:        fmt.Sprintf("a-%d", turn),
+			Role:      message.Assistant,
+			SessionID: "sess",
+			Parts: []message.ContentPart{
+				message.ToolCall{ID: callID, Name: "bash", Input: `{"command":"ls"}`, Finished: true},
+			},
+		},
+		{
+			ID:        fmt.Sprintf("t-%d", turn),
+			Role:      message.Tool,
+			SessionID: "sess",
+			Parts: []message.ContentPart{
+				message.ToolResult{ToolCallID: callID, Name: "bash", Content: "file.txt"},
+			},
+		},
+	}
+}
+
+// TestStoreCountTrimStartsAtTurnBoundary checks that the message-count bound
+// drops whole turns and that tool calls stay paired with their results. The
+// transcript is 170 three-message turns; the raw count cut at 10 would land
+// inside turn 3, so the trim must move forward to the next user message.
+func TestStoreCountTrimStartsAtTurnBoundary(t *testing.T) {
+	t.Parallel()
+
+	const turns = 170
+	msgs := make([]message.Message, 0, turns*3)
+	for turn := 0; turn < turns; turn++ {
+		msgs = append(msgs, toolTurn(turn)...)
+	}
+	require.Len(t, msgs, 510)
+
+	store := New(t.TempDir())
+	require.NoError(t, store.Save("sess", msgs))
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(got), maxMessages)
+	require.Equal(t, message.User, got[0].Role)
+	require.Equal(t, "u-4", got[0].ID, "the oldest complete fitting turn is kept")
+	require.Equal(t, "u-4", meta.FirstKeptMessageID)
+	require.Equal(t, 510, meta.TotalMessages)
+	require.Equal(t, 12, meta.DroppedMessages)
+	require.True(t, meta.Truncated)
+
+	// Every kept turn is intact and in order: the call precedes its result
+	// and the result references the call from the same turn.
+	for i := 0; i < len(got); i += 3 {
+		turn := 4 + i/3
+		require.Equal(t, fmt.Sprintf("u-%d", turn), got[i].ID)
+		calls := got[i+1].ToolCalls()
+		require.Len(t, calls, 1)
+		require.Equal(t, fmt.Sprintf("call-%d", turn), calls[0].ID)
+		results := got[i+2].ToolResults()
+		require.Len(t, results, 1)
+		require.Equal(t, calls[0].ID, results[0].ToolCallID)
+	}
+
+	// Load keeps its old behavior of returning messages only.
+	plain, err := store.Load("sess")
+	require.NoError(t, err)
+	require.Equal(t, got, plain)
+}
+
+// TestStoreByteTrimStartsAtTurnBoundary checks that the byte bound also drops
+// whole turns. Three roughly 3 MiB turns exceed the 8 MiB cap, so the oldest
+// turn goes and the kept transcript still starts with a user message.
+func TestStoreByteTrimStartsAtTurnBoundary(t *testing.T) {
+	t.Parallel()
+
+	big := strings.Repeat("x", 3<<20)
+	msgs := make([]message.Message, 0, 6)
+	for turn := 0; turn < 3; turn++ {
+		msgs = append(msgs,
+			textMessage(fmt.Sprintf("u-%d", turn), message.User, fmt.Sprintf("prompt %d", turn)),
+			textMessage(fmt.Sprintf("a-%d", turn), message.Assistant, big),
+		)
+	}
+
+	store := New(t.TempDir())
+	require.NoError(t, store.Save("sess", msgs))
+
+	data, err := os.ReadFile(store.path("sess"))
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(data), maxBytes, "the byte cap is a hard bound")
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Equal(t, message.User, got[0].Role)
+	require.Equal(t, "u-1", got[0].ID, "the oldest whole turn is dropped")
+	require.Equal(t, "u-1", meta.FirstKeptMessageID)
+	require.Equal(t, 6, meta.TotalMessages)
+	require.Equal(t, 2, meta.DroppedMessages)
+	require.True(t, meta.Truncated)
+}
+
+// TestStoreNeverStartsWithOrphanToolResult checks that a transcript whose
+// first message is a tool result or an assistant-only tool result fragment is
+// cut forward to the next user prompt instead of keeping the fragment.
+func TestStoreNeverStartsWithOrphanToolResult(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		head message.Message
+	}{
+		{
+			name: "tool role result",
+			head: message.Message{
+				ID:        "orphan-tool",
+				Role:      message.Tool,
+				SessionID: "sess",
+				Parts: []message.ContentPart{
+					message.ToolResult{ToolCallID: "call-dropped", Name: "bash", Content: "orphan"},
+				},
+			},
+		},
+		{
+			name: "assistant tool result only",
+			head: message.Message{
+				ID:        "orphan-assistant",
+				Role:      message.Assistant,
+				SessionID: "sess",
+				Parts: []message.ContentPart{
+					message.ToolResult{ToolCallID: "call-dropped", Name: "bash", Content: "orphan"},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			msgs := []message.Message{
+				tc.head,
+				textMessage("u-1", message.User, "real prompt"),
+				textMessage("a-1", message.Assistant, "real answer"),
+			}
+
+			store := New(t.TempDir())
+			require.NoError(t, store.Save("sess", msgs))
+
+			got, meta, err := store.LoadWithMeta("sess")
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			require.Equal(t, "u-1", got[0].ID, "the kept transcript starts at the user prompt")
+			require.Empty(t, got[0].ToolResults())
+			require.Equal(t, 3, meta.TotalMessages)
+			require.Equal(t, 1, meta.DroppedMessages)
+			require.True(t, meta.Truncated)
+		})
+	}
+}
+
+// TestStoreDoesNotCacheOversizedNewestTurn checks the documented policy: when
+// the newest turn alone is over the byte cap, nothing is cached rather than a
+// transcript that starts mid-turn. An existing snapshot is left untouched.
+func TestStoreDoesNotCacheOversizedNewestTurn(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	old := []message.Message{
+		textMessage("u-old", message.User, "old prompt"),
+		textMessage("a-old", message.Assistant, "old answer"),
+	}
+	require.NoError(t, store.Save("sess", old))
+
+	huge := textMessage("a-huge", message.Assistant, strings.Repeat("y", maxBytes+(1<<20)))
+	msgs := append(append([]message.Message{}, old...), textMessage("u-new", message.User, "new prompt"), huge)
+
+	err := store.Save("sess", msgs)
+	require.ErrorIs(t, err, ErrTooLarge, "an oversized newest turn must not be cached mid-turn")
+
+	got, err := store.Load("sess")
+	require.NoError(t, err)
+	require.Equal(t, old, got, "the previous good snapshot is preserved")
+
+	// A transcript with no user boundary and no safe start has nothing to
+	// cache either.
+	onlyTool := []message.Message{{
+		ID:        "tool-only",
+		Role:      message.Tool,
+		SessionID: "sess",
+		Parts:     []message.ContentPart{message.ToolResult{ToolCallID: "c", Content: "x"}},
+	}}
+	require.ErrorIs(t, New(t.TempDir()).Save("other", onlyTool), ErrTooLarge)
+}
+
+// TestStoreMetaBackwardCompatible checks that a snapshot written before the
+// metadata fields existed still loads and reports derived, truthful metadata.
+func TestStoreMetaBackwardCompatible(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	path := store.path("sess")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	legacy := `{"version":1,"session_id":"sess","saved_at":42,"messages":[` +
+		`{"id":"m1","role":"user","parts":[{"type":"text","data":{"text":"hi"}}]},` +
+		`{"id":"m2","role":"assistant","parts":[{"type":"text","data":{"text":"hello"}}]}]}`
+	require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+
+	got, meta, err := store.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, "hi", got[0].Content().Text)
+	require.Equal(t, 2, meta.TotalMessages, "an old snapshot reports its kept count as the total")
+	require.Equal(t, 0, meta.DroppedMessages)
+	require.Equal(t, "m1", meta.FirstKeptMessageID)
+	require.False(t, meta.Truncated)
+
+	onlyMeta, err := store.LoadMeta("sess")
+	require.NoError(t, err)
+	require.Equal(t, meta, onlyMeta)
+
+	// LoadMeta on a missing snapshot is zero metadata, not an error.
+	emptyMeta, err := store.LoadMeta("absent")
+	require.NoError(t, err)
+	require.Equal(t, Meta{}, emptyMeta)
+}
+
+// TestStoreMetaRoundTrips checks the persisted metadata fields for an
+// untrimmed snapshot and for LoadMeta on a nil store.
+func TestStoreMetaRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	msgs := []message.Message{
+		textMessage("m1", message.User, "hello"),
+		textMessage("m2", message.Assistant, "hi"),
+	}
+	require.NoError(t, store.Save("sess", msgs))
+
+	meta, err := store.LoadMeta("sess")
+	require.NoError(t, err)
+	require.Equal(t, "sess", meta.SessionID)
+	require.NotZero(t, meta.SavedAt)
+	require.Equal(t, 2, meta.TotalMessages)
+	require.Zero(t, meta.DroppedMessages)
+	require.Equal(t, "m1", meta.FirstKeptMessageID)
+	require.False(t, meta.Truncated)
+
+	// The raw snapshot carries the fields so another reader can use them
+	// without decoding the messages.
+	raw, err := os.ReadFile(store.path("sess"))
+	require.NoError(t, err)
+	for _, field := range []string{`"total_messages":2`, `"dropped_messages":0`, `"first_kept_message_id":"m1"`, `"truncated":false`} {
+		require.Contains(t, string(raw), field)
+	}
+
+	var disabled *Store
+	meta, err = disabled.LoadMeta("sess")
+	require.NoError(t, err)
+	require.Equal(t, Meta{}, meta)
+	msgsOut, meta, err := disabled.LoadWithMeta("sess")
+	require.NoError(t, err)
+	require.Empty(t, msgsOut)
+	require.Equal(t, Meta{}, meta)
 }

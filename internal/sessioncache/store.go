@@ -17,11 +17,19 @@
 // replaces it.
 //
 // The cache is bounded: it keeps the newest 500 messages or at most 8 MiB
-// per session, whichever limit is reached first. Oldest messages are dropped
-// first. A transcript with a single message larger than 8 MiB is not cached
-// at all. After a write, only the newest 100 snapshots are kept, so sessions
-// that are no longer opened eventually age out. Deleting a session removes
-// its snapshot immediately.
+// per session, whichever limit is reached first. It only ever cuts at a turn
+// boundary, so the kept transcript starts with a real user message and never
+// with a tool result orphaned from its call. Oldest turns are dropped first.
+// A newest turn that alone exceeds 8 MiB is not cached at all: a snapshot that
+// starts mid-turn is worse than no snapshot. After a write, only the newest
+// 100 snapshots are kept, so sessions that are no longer opened eventually age
+// out. Deleting a session removes its snapshot immediately.
+//
+// Each snapshot records what it kept: the total message count, how many were
+// dropped from the front, the ID of the first kept message, and whether the
+// transcript was truncated. These fields are additive: snapshots written by
+// older binaries still load, and older binaries ignore the fields they do not
+// know.
 //
 // A snapshot has at most one writer across processes. [Store.TryLock] takes
 // an exclusive advisory lock on a stable per-session lock file next to the
@@ -69,6 +77,11 @@ const (
 // ErrCorrupt is returned when a snapshot exists but cannot be decoded. The
 // caller should treat the session as having no local history.
 var ErrCorrupt = errors.New("session cache is corrupt")
+
+// ErrTooLarge reports that no complete turn fits the per-session bounds. Save
+// writes nothing in that case: a transcript that starts mid-turn is worse than
+// no snapshot, so the previous snapshot (if any) is left untouched.
+var ErrTooLarge = errors.New("session snapshot exceeds the cache bounds for every turn")
 
 // Store is a directory of per-session transcript snapshots. The zero value is
 // unusable except for the no-op behavior of a nil *Store; use [New]. A nil
@@ -145,12 +158,66 @@ func (s *Store) TryLock(sessionID string) (release func(), err error) {
 // returns [ErrCorrupt] so the caller can log it and fall back to an empty
 // transcript.
 func (s *Store) Load(sessionID string) ([]message.Message, error) {
+	msgs, _, err := s.LoadWithMeta(sessionID)
+	return msgs, err
+}
+
+// LoadWithMeta is Load plus the snapshot metadata. The metadata is persisted
+// in the snapshot, so callers can tell how much history was dropped without
+// scanning the messages. A snapshot written before the metadata existed
+// reports a total equal to its kept message count and a first-kept ID derived
+// from the first message; it still loads normally.
+func (s *Store) LoadWithMeta(sessionID string) ([]message.Message, Meta, error) {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
-		return nil, nil
+		return nil, Meta{}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	snap, err := s.readSnapshotLocked(sessionID)
+	if err != nil || snap == nil {
+		return nil, Meta{}, err
+	}
+	return decodeMessages(snap.Messages), metaOf(snap), nil
+}
+
+// LoadMeta returns only the snapshot metadata. It is the cheap path for
+// callers that want to know whether a cached transcript was truncated without
+// rebuilding every message. A missing cache returns a zero Meta and no error.
+func (s *Store) LoadMeta(sessionID string) (Meta, error) {
+	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
+		return Meta{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	snap, err := s.readSnapshotLocked(sessionID)
+	if err != nil || snap == nil {
+		return Meta{}, err
+	}
+	return metaOf(snap), nil
+}
+
+// Meta describes what a snapshot contains. It is stored alongside the messages
+// and is safe to extend: older snapshots decode with zero values for fields
+// they did not have, and older readers ignore fields they do not know.
+type Meta struct {
+	SessionID string `json:"session_id"`
+	SavedAt   int64  `json:"saved_at"`
+	// TotalMessages is the size of the full transcript that was saved.
+	TotalMessages int `json:"total_messages"`
+	// DroppedMessages is how many of the oldest messages were left out.
+	// Dropped messages always come from complete leading turns.
+	DroppedMessages int `json:"dropped_messages"`
+	// FirstKeptMessageID identifies the first message in the snapshot.
+	FirstKeptMessageID string `json:"first_kept_message_id,omitempty"`
+	// Truncated reports whether any messages were dropped.
+	Truncated bool `json:"truncated"`
+}
+
+// readSnapshotLocked opens, bounds-checks, and decodes one snapshot. A missing
+// file returns (nil, nil). Callers hold s.mu.
+func (s *Store) readSnapshotLocked(sessionID string) (*snapshot, error) {
 	f, err := os.Open(s.path(sessionID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -183,13 +250,33 @@ func (s *Store) Load(sessionID string) ([]message.Message, error) {
 	if snap.SessionID != sessionID {
 		return nil, fmt.Errorf("%w: snapshot is for another session", ErrCorrupt)
 	}
-	return decodeMessages(snap.Messages), nil
+	return &snap, nil
 }
 
-// Save writes a complete snapshot for a session, trimming the oldest messages
-// when the transcript exceeds the per-session bounds. An empty transcript is
-// not written; use Delete when a session goes away. Save is atomic and safe to
-// call concurrently with Load.
+// metaOf normalizes metadata read from disk. Snapshots written before the
+// metadata fields existed have no total or first-kept ID; deriving them from
+// the kept messages is truthful for those files.
+func metaOf(snap *snapshot) Meta {
+	meta := snap.Meta
+	if meta.TotalMessages == 0 {
+		meta.TotalMessages = len(snap.Messages)
+	}
+	if meta.FirstKeptMessageID == "" && len(snap.Messages) > 0 {
+		meta.FirstKeptMessageID = snap.Messages[0].ID
+	}
+	meta.Truncated = meta.Truncated || meta.DroppedMessages > 0
+	return meta
+}
+
+// Save writes a complete snapshot for a session, trimming the transcript at
+// turn boundaries when it exceeds the per-session bounds. An empty transcript
+// is not written; use Delete when a session goes away. Save is atomic and safe
+// to call concurrently with Load.
+//
+// Trimming drops the oldest complete turns first and never starts the kept
+// transcript mid-turn. If even the newest turn alone exceeds the bounds, Save
+// returns [ErrTooLarge] and writes nothing, leaving any previous snapshot in
+// place.
 //
 // Save serializes writers inside this process but not across processes. A
 // caller that shares the data directory with another process must hold the
@@ -278,52 +365,142 @@ func (s *Store) pruneSessionsLocked() {
 }
 
 // encodeSnapshot serializes a session, applying the per-session message and
-// byte bounds. It drops the oldest messages until the snapshot fits.
+// byte bounds at turn boundaries. It returns [ErrTooLarge] when no complete
+// turn fits, which means the newest turn alone is over the byte or message
+// cap.
+//
+// The kept transcript always starts at a turn start: the first message of the
+// original transcript (when it is not an orphaned tool result) or a user
+// message. Assistant and tool messages are never used as a cut point, so a
+// tool call and its result stay together.
 func encodeSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
-	if len(msgs) > maxMessages {
-		msgs = msgs[len(msgs)-maxMessages:]
+	total := len(msgs)
+	if total == 0 {
+		return nil, nil
 	}
-	for {
-		data, err := marshalSnapshot(sessionID, msgs)
+	savedAt := time.Now().Unix()
+
+	// No start before this can fit the message bound. Walk forward to the
+	// first safe boundary: turning at anything else could cut mid-turn.
+	first := total - maxMessages
+	if first < 0 {
+		first = 0
+	}
+	for first < total && !turnStart(msgs, first) {
+		first++
+	}
+	if first >= total {
+		return nil, ErrTooLarge
+	}
+
+	// Only the keepable tail is encoded; a very long live transcript does
+	// not cost a marshal of history that can never be kept.
+	kept := total - first
+	wire := make([]wireMessage, kept)
+	sizes := make([]int, kept)
+	for i := range wire {
+		wire[i] = encodeMessage(msgs[first+i])
+		encoded, err := json.Marshal(wire[i])
+		if err != nil {
+			return nil, fmt.Errorf("encode message %q: %w", msgs[first+i].ID, err)
+		}
+		sizes[i] = len(encoded)
+	}
+
+	// suffix[i] is what kept messages i..kept-1 add to an otherwise empty
+	// snapshot: their bodies plus one separator each. The exact snapshot
+	// length is base + suffix[i] - 1, because an empty snapshot already
+	// spends two bytes on "[]".
+	suffix := make([]int, kept+1)
+	for i := kept - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + sizes[i] + 1
+	}
+
+	for off := 0; off < kept; off++ {
+		start := first + off
+		if !turnStart(msgs, start) {
+			continue
+		}
+		meta := Meta{
+			SessionID:          sessionID,
+			SavedAt:            savedAt,
+			TotalMessages:      total,
+			DroppedMessages:    start,
+			FirstKeptMessageID: msgs[start].ID,
+			Truncated:          start > 0,
+		}
+		empty, err := marshalSnapshot(nil, meta)
 		if err != nil {
 			return nil, err
 		}
-		if len(data) <= maxBytes {
-			return data, nil
+		if len(empty)+suffix[off]-1 > maxBytes {
+			continue
 		}
-		if len(msgs) <= 1 {
-			return nil, fmt.Errorf("session snapshot exceeds %d bytes for one message", maxBytes)
-		}
-		// Drop a quarter at a time so a very large transcript does not
-		// need one full marshal per message.
-		cut := len(msgs) / 4
-		if cut < 1 {
-			cut = 1
-		}
-		msgs = msgs[cut:]
+		return marshalSnapshot(wire[off:], meta)
 	}
+	return nil, ErrTooLarge
 }
 
-// marshalSnapshot encodes one snapshot with no bounds applied.
-func marshalSnapshot(sessionID string, msgs []message.Message) ([]byte, error) {
-	snap := snapshot{
-		Version:   cacheVersion,
-		SessionID: sessionID,
-		SavedAt:   time.Now().Unix(),
-		Messages:  make([]wireMessage, 0, len(msgs)),
+// turnStart reports whether msgs[i] is a safe place to begin the kept
+// transcript. A turn begins at a real user prompt. The start of the original
+// transcript also qualifies, because nothing before it was dropped, as long
+// as it does not look like a fragment cut from a dropped turn: a bare tool
+// result (tool role) or an assistant message holding only tool results.
+//
+// Local `!` shell commands use the user role but are not prompts. They can be
+// recorded while a turn is running, so treating one as a turn boundary could
+// split an assistant/tool exchange; they stay inside the surrounding turn.
+func turnStart(msgs []message.Message, i int) bool {
+	if i == 0 {
+		return safeTranscriptStart(msgs[0])
 	}
-	for _, msg := range msgs {
-		snap.Messages = append(snap.Messages, encodeMessage(msg))
+	msg := msgs[i]
+	if msg.Role != message.User {
+		return false
 	}
-	return json.Marshal(snap)
+	if len(msg.Parts) == 0 {
+		return true
+	}
+	for _, part := range msg.Parts {
+		if _, ok := part.(message.ShellCommand); !ok {
+			return true
+		}
+	}
+	return false
 }
 
-// snapshot is the on-disk shape of one session transcript.
+// safeTranscriptStart reports whether the first message of a transcript can
+// stand on its own. A tool result with no visible tool call before it would
+// render as an orphan, which is what a cut mid-turn looks like.
+func safeTranscriptStart(msg message.Message) bool {
+	if msg.Role == message.Tool {
+		return false
+	}
+	if msg.Role == message.Assistant && len(msg.ToolResults()) > 0 && len(msg.ToolCalls()) == 0 {
+		return false
+	}
+	return true
+}
+
+// marshalSnapshot encodes one snapshot. An empty message slice is written as
+// an empty array, not null, so the size accounting in encodeSnapshot holds.
+func marshalSnapshot(msgs []wireMessage, meta Meta) ([]byte, error) {
+	if msgs == nil {
+		msgs = []wireMessage{}
+	}
+	return json.Marshal(snapshot{
+		Version:  cacheVersion,
+		Meta:     meta,
+		Messages: msgs,
+	})
+}
+
+// snapshot is the on-disk shape of one session transcript. Meta is embedded so
+// its fields sit at the top level next to version and messages.
 type snapshot struct {
-	Version   int           `json:"version"`
-	SessionID string        `json:"session_id"`
-	SavedAt   int64         `json:"saved_at"`
-	Messages  []wireMessage `json:"messages"`
+	Version int `json:"version"`
+	Meta
+	Messages []wireMessage `json:"messages"`
 }
 
 // wireMessage is message.Message without the interface-typed Parts field.
