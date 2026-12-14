@@ -99,3 +99,35 @@ func TestWriteFileAtomicCleansUpOnFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries, "a failed write must not leave a temporary file behind")
 }
+
+// TestWriteFileAtomicCleansUpOnRenameFailure proves that a failed rename
+// leaves the previous snapshot intact, removes the temporary file, and does
+// not touch the directory before the rename succeeds.
+func TestWriteFileAtomicCleansUpOnRenameFailure(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"v":1}`), 0o600))
+	wantErr := errors.New("rename failed")
+	dirSynced := false
+
+	err := writeFileAtomicWithRename(path, []byte(`{"v":2}`), 0o600,
+		(*os.File).Sync,
+		func(string) error {
+			dirSynced = true
+			return nil
+		},
+		func(string, string) error { return wantErr },
+	)
+	require.ErrorIs(t, err, wantErr)
+	require.False(t, dirSynced, "the directory is only synced after a successful rename")
+
+	data, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	require.JSONEq(t, `{"v":1}`, string(data), "a failed rename leaves the previous snapshot intact")
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a failed rename must not leave a temporary file behind")
+}
