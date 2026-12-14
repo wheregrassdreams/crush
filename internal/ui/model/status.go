@@ -45,6 +45,17 @@ type Status struct {
 	helpArea    image.Rectangle
 	noticeArea  image.Rectangle
 	helpHovered bool
+
+	// helpHoverSegment and helpSegments implement per-hint hover in short
+	// help mode: the index of the hint under the pointer and the painted
+	// screen columns of each rendered hint.
+	helpHoverSegment int
+	helpSegments     []helpSegment
+}
+
+// helpSegment is the screen column range of one short-help hint.
+type helpSegment struct {
+	start, end int
 }
 
 // NewStatus creates a new status bar and help model.
@@ -54,6 +65,7 @@ func NewStatus(com *common.Common, km help.KeyMap) *Status {
 	s.help = help.New()
 	s.help.Styles = com.Styles.Help
 	s.helpKm = km
+	s.helpHoverSegment = -1
 	return s
 }
 
@@ -136,14 +148,122 @@ func (s *Status) NoticeArea() image.Rectangle {
 	return s.noticeArea
 }
 
-// SetHelpHover updates the help hints' pointer affordance and reports
-// whether it changed.
-func (s *Status) SetHelpHover(hovered bool) bool {
-	if s.helpHovered == hovered {
+// SetHelpHoverAt updates the help hints' pointer affordance for the pointer
+// at (x, y) and reports whether it changed. In full help mode any point over
+// the hints highlights the whole bar; in short help mode only the hint
+// segment under the pointer is highlighted.
+func (s *Status) SetHelpHoverAt(x, y int) bool {
+	hovered, segment := false, -1
+	if !s.helpArea.Empty() && image.Pt(x, y).In(s.helpArea) {
+		if s.help.ShowAll {
+			hovered = true
+		} else if segment = s.helpSegmentAt(x); segment >= 0 {
+			hovered = true
+		}
+	}
+	if s.helpHovered == hovered && s.helpHoverSegment == segment {
 		return false
 	}
 	s.helpHovered = hovered
+	s.helpHoverSegment = segment
 	return true
+}
+
+// helpSegmentAt returns the index of the painted hint containing screen
+// column x, or -1 when x is over a separator, padding, or no hint.
+func (s *Status) helpSegmentAt(x int) int {
+	for i, seg := range s.helpSegments {
+		if x >= seg.start && x < seg.end {
+			return i
+		}
+	}
+	return -1
+}
+
+// helpStyles returns the help model's styles, underlined while the pointer
+// is over the hints in full help mode. The affordance is applied here, at
+// the model's style level, rather than by re-wrapping the rendered help
+// view: styling that view would re-escape its ANSI sequences and leak them
+// as literal text. Short help mode underlines only the hovered segment, in
+// [Status.shortHelpLine].
+func (s *Status) helpStyles() help.Styles {
+	st := s.com.Styles.Help
+	if !s.helpHovered || !s.help.ShowAll {
+		return st
+	}
+	st.Ellipsis = st.Ellipsis.Underline(true)
+	st.ShortKey = st.ShortKey.Underline(true)
+	st.ShortDesc = st.ShortDesc.Underline(true)
+	st.ShortSeparator = st.ShortSeparator.Underline(true)
+	st.FullKey = st.FullKey.Underline(true)
+	st.FullDesc = st.FullDesc.Underline(true)
+	st.FullSeparator = st.FullSeparator.Underline(true)
+	return st
+}
+
+// shortHelpLine renders the short help hints the same way
+// help.Model.ShortHelpView does, but in per-hint segments. It records each
+// rendered hint's column range so hover can underline exactly one of them.
+// Rendering the key and description separately from their styles, instead of
+// re-styling an already-styled line, keeps ANSI sequences intact.
+func (s *Status) shortHelpLine() (string, []helpSegment) {
+	bindings := s.helpKm.ShortHelp()
+	if len(bindings) == 0 {
+		return "", nil
+	}
+
+	var (
+		b     strings.Builder
+		total int
+		segs  []helpSegment
+	)
+	separator := s.help.Styles.ShortSeparator.Inline(true).Render(s.help.ShortSeparator)
+	for i, kb := range bindings {
+		if !kb.Enabled() {
+			continue
+		}
+
+		var sep string
+		if total > 0 && i < len(bindings) {
+			sep = separator
+		}
+
+		keyStyle := s.help.Styles.ShortKey
+		descStyle := s.help.Styles.ShortDesc
+		if s.helpHovered && s.helpHoverSegment == len(segs) {
+			keyStyle = keyStyle.Underline(true)
+			descStyle = descStyle.Underline(true)
+		}
+		item := keyStyle.Inline(true).Render(kb.Help().Key) + " " +
+			descStyle.Inline(true).Render(kb.Help().Desc)
+		w := lipgloss.Width(sep + item)
+
+		if tail, ok := s.shouldAddHelpItem(total, w); !ok {
+			if tail != "" {
+				b.WriteString(tail)
+			}
+			break
+		}
+
+		start := total + lipgloss.Width(sep)
+		b.WriteString(sep)
+		b.WriteString(item)
+		segs = append(segs, helpSegment{start: start, end: start + lipgloss.Width(item)})
+		total += w
+	}
+	return b.String(), segs
+}
+
+// shouldAddHelpItem mirrors help.Model.shouldAddItem so short help
+// truncation and ellipsis placement stay identical to the bubbles view.
+func (s *Status) shouldAddHelpItem(totalWidth, width int) (string, bool) {
+	if s.help.Width() > 0 && totalWidth+width > s.help.Width() {
+		tail := " " + s.help.Styles.Ellipsis.Inline(true).Render(s.help.Ellipsis)
+		if totalWidth+lipgloss.Width(tail) < s.help.Width() {
+			return tail, false
+		}
+	}
+	return "", true
 }
 
 // Draw draws the status bar onto the screen.
@@ -152,9 +272,6 @@ func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
 	s.noticeArea = image.Rectangle{}
 	if !s.hideHelp {
 		helpStyle := s.com.Styles.Status.Help
-		if s.helpHovered {
-			helpStyle = helpStyle.Underline(true)
-		}
 		helpWidth := area.Dx() - helpStyle.GetPaddingLeft() - helpStyle.GetPaddingRight()
 		badge := s.modeBadge()
 		if badge != "" {
@@ -163,14 +280,32 @@ func (s *Status) Draw(scr uv.Screen, area uv.Rectangle) {
 			helpWidth -= lipgloss.Width(badge) + 1 + badgeLeftInset
 		}
 		s.help.SetWidth(max(0, helpWidth))
-		helpView := helpStyle.Render(s.help.View(s.helpKm))
+		s.help.Styles = s.helpStyles()
+		var segments []helpSegment
+		var helpText string
+		if s.help.ShowAll {
+			// Full help is a multi-column block; per-hint hover is left to
+			// the whole-bar affordance.
+			helpText = s.help.View(s.helpKm)
+		} else {
+			helpText, segments = s.shortHelpLine()
+		}
+		helpView := helpStyle.Render(helpText)
+		prefixWidth := 0
 		if badge != "" {
 			// Indent the rows after the first so the expanded help lines up
 			// with the hints on the badge row.
-			indent := strings.Repeat(" ", badgeLeftInset+lipgloss.Width(badge)+1)
+			prefixWidth = badgeLeftInset + lipgloss.Width(badge) + 1
+			indent := strings.Repeat(" ", prefixWidth)
 			helpView = strings.ReplaceAll(helpView, "\n", "\n"+indent)
 			helpView = strings.Repeat(" ", badgeLeftInset) + badge + " " + helpView
 		}
+		offset := area.Min.X + helpStyle.GetPaddingLeft() + prefixWidth
+		for i := range segments {
+			segments[i].start += offset
+			segments[i].end += offset
+		}
+		s.helpSegments = segments
 		s.helpArea = image.Rect(
 			area.Min.X, area.Min.Y,
 			area.Min.X+min(lipgloss.Width(helpView), area.Dx()),

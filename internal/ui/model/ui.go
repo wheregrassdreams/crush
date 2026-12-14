@@ -3597,7 +3597,12 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 			ID:   "status-help",
 			Rect: helpRect,
 			Hover: func(e mouse.HoverEvent) bool {
-				changed := m.status.SetHelpHover(!e.Leave)
+				changed := false
+				if e.Leave {
+					changed = m.status.SetHelpHoverAt(-1, -1)
+				} else {
+					changed = m.status.SetHelpHoverAt(e.Mouse.X, e.Mouse.Y)
+				}
 				if changed {
 					m.invalidateFrames()
 				}
