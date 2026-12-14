@@ -235,6 +235,11 @@ type UI struct {
 	// inside hoverThrottle are dropped so a fast pointer does not flood the
 	// update loop or a remote SSH/tmux link.
 	lastHover time.Time
+	// backToBottomArea is the screen rectangle of the floating jump-to-end
+	// affordance, zero while it is hidden. backToBottomHovered tracks the
+	// pointer over it so the pill can brighten without a chat hover.
+	backToBottomArea    image.Rectangle
+	backToBottomHovered bool
 
 	focus uiFocusState
 	state uiState
@@ -1155,6 +1160,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// re-establishes it on that item, a click elsewhere leaves none.
 		m.clearChatHover()
 		m.chat.ClearMessageFocus()
+
+		// A click on the jump-to-end pill returns to the newest message.
+		if msg.Button == tea.MouseLeft && m.backToBottomHit(msg.X, msg.Y) {
+			m.chat.ScrollToBottom()
+			m.chat.SelectLast()
+			m.backToBottomHovered = false
+			m.invalidateFrames()
+			return m, tea.Batch(cmds...)
+		}
 
 		// Clicking a modified-file row opens it in the external editor.
 		if m.state == uiChat && !m.isCompact {
@@ -3220,6 +3234,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		m.chat.Draw(scr, layout.main)
+		m.drawBackToBottom(scr, layout.main)
 		m.drawHoverTooltip(scr, layout.main)
 		if layout.pills.Dy() > 0 && m.pillsView != "" {
 			uv.NewStyledString(m.pillsView).Draw(scr, layout.pills)
@@ -3363,6 +3378,29 @@ func (m *UI) handleChatHover(msg tea.MouseMotionMsg) {
 		return
 	}
 
+	// The jump-to-end pill sits over the transcript but is its own target:
+	// highlight it instead of the message underneath.
+	if m.backToBottomHit(msg.X, msg.Y) {
+		changed := false
+		if !m.backToBottomHovered {
+			m.backToBottomHovered = true
+			changed = true
+		}
+		if m.chat.ClearHover() {
+			changed = true
+		}
+		if changed {
+			m.invalidateFrames()
+		}
+		m.lastHover = time.Now()
+		m.markScrollOnly()
+		return
+	}
+	if m.backToBottomHovered {
+		m.backToBottomHovered = false
+		m.invalidateFrames()
+	}
+
 	pt := image.Pt(msg.X, msg.Y)
 	if pt.In(m.layout.sidebar) {
 		m.handleSidebarHover(pt)
@@ -3410,6 +3448,10 @@ func (m *UI) clearChatHover() {
 		m.sidebarHoverFile = 0
 		changed = true
 	}
+	if m.backToBottomHovered {
+		m.backToBottomHovered = false
+		changed = true
+	}
 	if changed {
 		m.invalidateFrames()
 	}
@@ -3443,6 +3485,40 @@ func (m *UI) handleSidebarHover(pt image.Point) {
 		m.invalidateFrames()
 	}
 	m.markScrollOnly()
+}
+
+// drawBackToBottom paints the floating jump-to-end affordance while the
+// transcript is scrolled away from the bottom. It sits over the last chat
+// row, right-aligned, so it never moves the content or the scrollbar.
+func (m *UI) drawBackToBottom(scr uv.Screen, area image.Rectangle) {
+	m.backToBottomArea = image.Rectangle{}
+	if m.chat == nil || !m.chat.HasContent() || m.chat.AtBottom() {
+		m.backToBottomHovered = false
+		return
+	}
+	sty := m.com.Styles.Chat.BackToBottom
+	if m.backToBottomHovered {
+		sty = m.com.Styles.Chat.BackToBottomHovered
+	}
+	view := sty.Render("↓ Back to bottom")
+	w, h := lipgloss.Size(view)
+	if w <= 0 || h <= 0 || w+2 > area.Dx() {
+		return
+	}
+	x := area.Max.X - w - 1
+	y := area.Max.Y - h
+	m.backToBottomArea = image.Rect(x, y, x+w, y+h)
+	uv.NewStyledString(view).Draw(scr, m.backToBottomArea)
+}
+
+// backToBottomVisible reports whether the indicator is on screen this frame.
+func (m *UI) backToBottomVisible() bool {
+	return !m.backToBottomArea.Empty()
+}
+
+// backToBottomHit reports whether a screen point is on the indicator.
+func (m *UI) backToBottomHit(x, y int) bool {
+	return m.backToBottomVisible() && image.Pt(x, y).In(m.backToBottomArea)
 }
 
 // drawHoverTooltip paints the hover tooltip over the chat area, near the

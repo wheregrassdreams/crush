@@ -1097,6 +1097,14 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.NoContent = lipgloss.NewStyle().Foreground(o.fgBase)
 	s.Messages.UserBlurred = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.primary).BorderStyle(lipgloss.NormalBorder())
+	s.Chat.BackToBottom = lipgloss.NewStyle().
+		Foreground(o.fgBase).
+		Background(o.bgMostVisible).
+		Padding(0, 1)
+	s.Chat.BackToBottomHovered = lipgloss.NewStyle().
+		Foreground(o.onPrimary).
+		Background(o.primary).
+		Padding(0, 1)
 	s.Messages.UserFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.primary).BorderStyle(messageFocussedBorder)
 	s.Messages.UserHovered = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
@@ -1105,7 +1113,7 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Messages.AssistantFocused = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
 		BorderForeground(o.successMostSubtle).BorderStyle(messageFocussedBorder)
 	s.Messages.AssistantHovered = s.Messages.NoContent.PaddingLeft(1).BorderLeft(true).
-		BorderForeground(o.primary).BorderStyle(messageFocussedBorder)
+		BorderForeground(o.successMostSubtle).BorderStyle(messageFocussedBorder)
 	s.Messages.Thinking = lipgloss.NewStyle().MaxHeight(10)
 	s.Messages.ErrorTag = lipgloss.NewStyle().Padding(0, 1).
 		Background(o.destructive).Foreground(o.onPrimary)

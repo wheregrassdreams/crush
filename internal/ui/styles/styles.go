@@ -133,6 +133,15 @@ type Styles struct {
 	// Text selection
 	TextSelection lipgloss.Style
 
+	// Chat holds the transcript chrome that is not part of a message.
+	Chat struct {
+		// BackToBottom is the floating "jump to the end" affordance shown
+		// only while the transcript is scrolled away from the bottom.
+		BackToBottom lipgloss.Style
+		// BackToBottomHovered is the same affordance under the pointer.
+		BackToBottomHovered lipgloss.Style
+	}
+
 	// Markdown & Chroma
 	Markdown      ansi.StyleConfig
 	QuietMarkdown ansi.StyleConfig
