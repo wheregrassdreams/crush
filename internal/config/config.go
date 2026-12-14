@@ -253,6 +253,14 @@ type Options struct {
 	// ACP has no rename method and many agents (DSH included) return no
 	// title at all, so the frontend keeps its own display names.
 	SessionTitles map[string]string `json:"session_titles,omitempty" jsonschema:"description=Local display titles for agent sessions, keyed by session ID."`
+	// ACPSelections remembers the last value the user picked for each
+	// agent-advertised configuration option, so a new session starts on a
+	// route known to work instead of the agent's default. The outer key is
+	// the stable agent identity (agentInfo.name, then title, then version);
+	// the inner key is the config option ID from session/new ("model",
+	// "reasoning_effort", ...) and the value is the selected value ID. Only
+	// user selections are stored; session IDs are never used as keys.
+	ACPSelections map[string]map[string]string `json:"acp_selections,omitempty" jsonschema:"description=Last user-selected ACP config option values, keyed by agent identity then option ID."`
 }
 
 // ACPOptions names the external Agent Client Protocol agent the TUI talks

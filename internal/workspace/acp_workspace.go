@@ -97,11 +97,21 @@ type ACPWorkspace struct {
 	// sessionIO handles session lifecycle calls. It is nil in production and
 	// then falls back to the ACP client; tests set a fake.
 	sessionIO acpSessionIO
-	store     *config.ConfigStore
-	cfg       *config.Config
-	cwd       string
-	ctx       context.Context
-	cancel    context.CancelFunc
+	// configIO handles session creation and set_config_option for the
+	// remembered-selection path. It is nil in production and then falls back
+	// to the ACP client; tests set a fake.
+	configIO acpConfigIO
+	// selectionMu serializes the read-modify-write of options.acp_selections
+	// so two quick user picks cannot lose one another.
+	selectionMu sync.Mutex
+	// selectionWarnOnce keeps a broken agent from logging one line per
+	// session for a remembered selection it cannot restore.
+	selectionWarnOnce sync.Once
+	store             *config.ConfigStore
+	cfg               *config.Config
+	cwd               string
+	ctx               context.Context
+	cancel            context.CancelFunc
 
 	// caps holds what the agent advertised. It is written once during the
 	// handshake, before the workspace is shared, and read-only afterwards.
@@ -464,7 +474,11 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 			w.warnSystemPromptUnsupported()
 		}
 	}
-	resp, err := w.client.NewSession(ctx, req)
+	client := w.configOptionClient()
+	if client == nil {
+		return session.Session{}, errors.New("ACP client is not running")
+	}
+	resp, err := client.NewSession(ctx, req)
 	if err != nil {
 		return session.Session{}, err
 	}
@@ -489,6 +503,10 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	// keeps the ownership rules uniform.
 	w.ensureCacheWritable(id)
 	w.applyConfigOptions(id, resp.ConfigOptions)
+	// Restore the user's last picks before this session can take a prompt.
+	// The call is bounded, never persists, and ignores failures, so a stale
+	// memory cannot fail session/new.
+	w.applyRememberedSelections(ctx, id, resp.ConfigOptions)
 	if resp.Modes != nil {
 		w.mu.Lock()
 		w.modes[id] = string(resp.Modes.CurrentModeId)
@@ -1308,15 +1326,27 @@ func (w *ACPWorkspace) ConfigOptions() []ConfigOption {
 }
 
 // SetConfigOption switches one option the agent advertised and folds the
-// response back into the cached option set.
+// response back into the cached option set. This is the user-initiated path:
+// the value the agent ends up on is remembered for this agent so the next
+// new session starts there.
 func (w *ACPWorkspace) SetConfigOption(ctx context.Context, optionID, valueID string) error {
 	w.mu.Lock()
 	sessionID := w.sessionIDLocked()
-	raw := w.options[sessionID]
 	w.mu.Unlock()
 	if sessionID == "" {
 		return errors.New("no active session to configure")
 	}
+	return w.setConfigOption(ctx, sessionID, optionID, valueID, true)
+}
+
+// setConfigOption applies one option to sessionID and folds the response back
+// into the cached option set. remember is true only for a user selection: the
+// automatic restore on session/new passes false so it never rewrites the
+// config it just read, which would loop and re-persist on every session.
+func (w *ACPWorkspace) setConfigOption(ctx context.Context, sessionID, optionID, valueID string, remember bool) error {
+	w.mu.Lock()
+	raw := w.options[sessionID]
+	w.mu.Unlock()
 	option, ok := rawConfigOption(raw, optionID)
 	if !ok {
 		return fmt.Errorf("agent does not advertise config option %q", optionID)
@@ -1344,11 +1374,18 @@ func (w *ACPWorkspace) SetConfigOption(ctx context.Context, optionID, valueID st
 		return fmt.Errorf("config option %q has no value type", optionID)
 	}
 
-	resp, err := w.client.SetConfigOption(ctx, req)
+	client := w.configOptionClient()
+	if client == nil {
+		return errors.New("ACP client is not running")
+	}
+	resp, err := client.SetConfigOption(ctx, req)
 	if err != nil {
 		return fmt.Errorf("set config option %q: %w", optionID, err)
 	}
 	w.applyConfigOptions(sessionID, resp.ConfigOptions)
+	if remember {
+		w.rememberSelection(optionID, selectedConfigValue(resp.ConfigOptions, optionID, valueID))
+	}
 	return nil
 }
 
