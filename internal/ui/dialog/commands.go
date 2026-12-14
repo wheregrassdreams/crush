@@ -11,7 +11,6 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/commands"
-	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -460,9 +459,7 @@ func (c *Commands) defaultCommands() []ListItem {
 		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
 		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
 		NewCommandItem(c.com.Styles, "reasoning_effort", "Reasoning Effort", "", ActionOpenReasoningEffort{}).WithAliases("effort", "thinking", "reasoning"),
-		NewCommandItem(c.com.Styles, "permission_normal", "Permission: Normal", "", ActionSetPermissionMode{Mode: permission.PermissionModeNormal}).WithAliases("permission", "permissions", "mode"),
-		NewCommandItem(c.com.Styles, "permission_yolo", "Permission: YOLO", "", ActionSetPermissionMode{Mode: permission.PermissionModeYolo}).WithAliases("permission", "permissions", "mode"),
-		NewCommandItem(c.com.Styles, "permission_sysadmin", "Permission: Sysadmin", "", ActionSetPermissionMode{Mode: permission.PermissionModeSysadmin}).WithAliases("permission", "permissions", "mode"),
+		NewCommandItem(c.com.Styles, "permission", "Permission", "", ActionOpenDialog{DialogID: PermissionModeID}).WithAliases("permission", "permissions", "mode", "yolo", "sysadmin"),
 		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
 		// Client-side commands over the ACP session the agent owns.
 		NewCommandItem(c.com.Styles, "copy_last_response", "Copy Last Response", "", ActionCopyLastResponse{}).WithAliases("copy"),

@@ -2183,6 +2183,7 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionSetPermissionMode:
 		m.dialog.CloseDialog(dialog.CommandsID)
+		m.dialog.CloseDialog(dialog.PermissionModeID)
 		cmds = append(cmds, m.setPermissionModeAndReport(msg.Mode))
 	case dialog.ActionOpenReasoningEffort:
 		m.dialog.CloseDialog(dialog.CommandsID)
@@ -5360,6 +5361,8 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openMCPConfigDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.PermissionModeID:
+		m.openPermissionModeDialog()
 	case dialog.FilePickerID:
 		if cmd := m.openFilesDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -5379,6 +5382,16 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		break
 	}
 	return tea.Batch(cmds...)
+}
+
+// openPermissionModeDialog opens the picker for the session's permission
+// mode.
+func (m *UI) openPermissionModeDialog() {
+	if m.dialog.ContainsDialog(dialog.PermissionModeID) {
+		m.dialog.BringToFront(dialog.PermissionModeID)
+		return
+	}
+	m.dialog.OpenDialog(dialog.NewPermissionMode(m.com))
 }
 
 // openQuitDialog opens the quit confirmation dialog.

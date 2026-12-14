@@ -174,13 +174,41 @@ func TestCommandsPaletteNoToggleQueue(t *testing.T) {
 
 // TestCommandsPaletteListsPermissionAndEffort proves the common controls are
 // reachable by name from the palette, not only through their key bindings.
+// Permission is one first-level entry that opens a picker; it must not be
+// flattened into one sibling per mode.
 func TestCommandsPaletteListsPermissionAndEffort(t *testing.T) {
 	t.Parallel()
 
 	d := newGroupedCommands(t, nil, true, false)
 	titles := commandTitles(d)
-	require.Contains(t, titles, "Permission: Normal")
-	require.Contains(t, titles, "Permission: YOLO")
-	require.Contains(t, titles, "Permission: Sysadmin")
+
+	permissionCount := 0
+	var permission *CommandItem
+	for _, item := range d.list.Items() {
+		cmd, ok := item.(*CommandItem)
+		if !ok {
+			continue
+		}
+		if cmd.title == "Permission" {
+			permissionCount++
+			permission = cmd
+		}
+	}
+	require.Equal(t, 1, permissionCount, "Permission must be exactly one first-level item")
+	require.NotNil(t, permission)
+	for _, old := range []string{
+		"Permission: Normal",
+		"Permission: YOLO",
+		"Permission: Sysadmin",
+	} {
+		require.NotContains(t, titles, old, "the mode siblings must not remain in the palette")
+	}
 	require.Contains(t, titles, "Reasoning Effort")
+
+	open, ok := permission.Action().(ActionOpenDialog)
+	require.True(t, ok, "Permission must open the picker, got %T", permission.Action())
+	require.Equal(t, PermissionModeID, open.DialogID)
+	for _, alias := range []string{"permission", "permissions", "mode", "yolo", "sysadmin"} {
+		require.Contains(t, permission.Filter(), alias, "Permission must remain searchable as %q", alias)
+	}
 }
