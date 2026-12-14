@@ -817,6 +817,13 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 
 	w.rememberPromptTitle(sessionID, prompt)
 
+	// A prompt can reach a session before any read has loaded it (a fast
+	// submit while the session opens). beginTurn marks the session loaded,
+	// so loading here is the last chance to restore a resume-only agent's
+	// cached transcript; otherwise the next flush overwrites it with just
+	// this turn. ensureLoaded may call the agent, so it runs without w.mu.
+	w.ensureLoaded(ctx, sessionID)
+
 	// Echo the first turn synchronously: callers expect the user message to
 	// exist as soon as AgentRun returns. Queued turns echo when they start.
 	first := w.beginTurn(sessionID, prompt, attachments)

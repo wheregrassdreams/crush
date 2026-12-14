@@ -122,6 +122,77 @@ func TestACPWorkspaceResumeOnlyLoadsCachedTranscript(t *testing.T) {
 	require.Equal(t, 1, io.resumeCalls)
 }
 
+// TestACPWorkspacePromptBeforeReadKeepsCachedTranscript reproduces a fast
+// submit during session opening: AgentRun reaches a resume-only session
+// before any read has called ensureLoaded. The prompt must attach and restore
+// the cached transcript instead of marking the session loaded and flushing
+// just the new turn over the cache.
+func TestACPWorkspacePromptBeforeReadKeepsCachedTranscript(t *testing.T) {
+	t.Setenv("ACP_MOCK_RESUME_ONLY", "1")
+	t.Setenv("ACP_MOCK_META", "1")
+	w := newConfigTestWorkspace(t)
+	// The helper boots without a config store, so give the workspace the same
+	// temporary cache a real data directory would provide before any session
+	// exists and the cache writer could observe the swap.
+	w.cache = sessioncache.New(t.TempDir())
+	w.cacheDirty = make(map[string]struct{})
+	ctx := context.Background()
+
+	sess, err := w.CreateSession(ctx, "prompt before read")
+	require.NoError(t, err)
+	require.True(t, w.caps.ResumeSession, "the agent must advertise session/resume")
+	require.False(t, w.caps.LoadSession, "the agent must not advertise session/load")
+
+	cached := []message.Message{
+		{
+			ID:        "user-1",
+			Role:      message.User,
+			SessionID: sess.ID,
+			CreatedAt: 100,
+			Parts:     []message.ContentPart{message.TextContent{Text: "old prompt"}},
+		},
+		{
+			ID:        "assistant-1",
+			Role:      message.Assistant,
+			SessionID: sess.ID,
+			CreatedAt: 101,
+			Parts:     []message.ContentPart{message.TextContent{Text: "old answer"}},
+		},
+	}
+	require.NoError(t, w.cache.Save(sess.ID, cached))
+
+	// Simulate a fresh process that has reattached but not read anything.
+	w.mu.Lock()
+	w.loaded[sess.ID] = false
+	w.messages[sess.ID] = nil
+	w.replay[sess.ID] = false
+	w.mu.Unlock()
+
+	// Submit directly, bypassing GetSession and ListMessages: this is the
+	// path that skipped ensureLoaded.
+	require.NoError(t, w.AgentRun(ctx, sess.ID, "new prompt"))
+
+	// beginTurn echoed synchronously, so the cached history must already be
+	// in memory behind the new turn.
+	msgs, err := w.ListMessages(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, msgs, len(cached)+2, "the new turn must be appended to the cached history")
+	require.Equal(t, "user-1", msgs[0].ID)
+	require.Equal(t, "assistant-1", msgs[1].ID)
+	require.Equal(t, 1, countMessages(msgs, message.User, "new prompt"))
+
+	waitIdle(t, w, sess.ID)
+
+	// The turn-completion flush must persist the whole transcript, not only
+	// the new turn.
+	flushed, err := w.cache.Load(sess.ID)
+	require.NoError(t, err)
+	require.Len(t, flushed, len(cached)+2, "the flush must not overwrite the cached history")
+	require.Equal(t, 1, countMessages(flushed, message.User, "old prompt"))
+	require.Equal(t, 1, countMessages(flushed, message.User, "new prompt"))
+	require.Equal(t, 1, countMessages(flushed, message.Assistant, "old answer"))
+}
+
 func TestACPWorkspaceResumeOnlyWithoutCacheStaysEmpty(t *testing.T) {
 	t.Parallel()
 
