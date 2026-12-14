@@ -38,6 +38,12 @@
 // message roles once and is trimmed forward to the first real user prompt if
 // it begins with an orphan chunk.
 //
+// Snapshots also carry the session's normalized turn-item set alongside the
+// rendered messages. The items field is additive: snapshots written before it
+// existed still load, and [Store.LoadWithItems] derives a deterministic item
+// set from their messages. The live item set is stored so a resume-only
+// session can restore stable item identities alongside its rendered transcript.
+//
 // A snapshot has at most one writer across processes. [Store.TryLock] takes
 // an exclusive advisory lock on a stable per-session lock file next to the
 // snapshot; a process that loses the race treats the session as read-only and
@@ -63,6 +69,7 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/turnitems"
 )
 
 const (
@@ -168,8 +175,16 @@ func (s *Store) TryLock(sessionID string) (release func(), err error) {
 // returns [ErrCorrupt] so the caller can log it and fall back to an empty
 // transcript.
 func (s *Store) Load(sessionID string) ([]message.Message, error) {
-	msgs, _, err := s.LoadWithMeta(sessionID)
+	msgs, _, _, err := s.LoadWithItems(sessionID)
 	return msgs, err
+}
+
+// LoadItems returns the cached turn-item set for a session. A snapshot from
+// before items were persisted derives a deterministic item set from its
+// messages instead of returning nil.
+func (s *Store) LoadItems(sessionID string) ([]turnitems.Item, error) {
+	_, items, _, err := s.LoadWithItems(sessionID)
+	return items, err
 }
 
 // LoadWithMeta is Load plus the snapshot metadata. The metadata is persisted
@@ -178,18 +193,27 @@ func (s *Store) Load(sessionID string) ([]message.Message, error) {
 // reports a total equal to its kept message count and a first-kept ID derived
 // from the first message; it still loads normally.
 func (s *Store) LoadWithMeta(sessionID string) ([]message.Message, Meta, error) {
+	msgs, _, meta, err := s.LoadWithItems(sessionID)
+	return msgs, meta, err
+}
+
+// LoadWithItems returns the cached messages, their turn-item set, and the
+// snapshot metadata. A snapshot written before items existed derives items
+// from the loaded messages. Items that belonged to trimmed leading turns are
+// dropped with those messages.
+func (s *Store) LoadWithItems(sessionID string) ([]message.Message, []turnitems.Item, Meta, error) {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
-		return nil, Meta{}, nil
+		return nil, nil, Meta{}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	snap, err := s.readSnapshotLocked(sessionID)
 	if err != nil || snap == nil {
-		return nil, Meta{}, err
+		return nil, nil, Meta{}, err
 	}
 	msgs := decodeMessages(snap.Messages)
-	meta, cut := normalizeLoadedMetadata(snap)
+	meta, cut, droppedTurns := normalizeLoadedSnapshot(snap)
 	if cut > 0 {
 		if cut >= len(msgs) {
 			msgs = nil
@@ -197,7 +221,13 @@ func (s *Store) LoadWithMeta(sessionID string) ([]message.Message, Meta, error) 
 			msgs = msgs[cut:]
 		}
 	}
-	return msgs, meta, nil
+	var items []turnitems.Item
+	if len(snap.Items) > 0 && len(msgs) > 0 {
+		items = turnitems.KeepItemsAfterTurns(snap.Items, droppedTurns)
+	} else if len(snap.Items) == 0 {
+		items = turnitems.FromMessages(sessionID, msgs)
+	}
+	return msgs, items, meta, nil
 }
 
 // LoadMeta returns only the snapshot metadata. It is the cheap path for
@@ -214,7 +244,7 @@ func (s *Store) LoadMeta(sessionID string) (Meta, error) {
 	if err != nil || snap == nil {
 		return Meta{}, err
 	}
-	meta, _ := normalizeLoadedMetadata(snap)
+	meta, _, _ := normalizeLoadedSnapshot(snap)
 	return meta, nil
 }
 
@@ -286,6 +316,14 @@ func (s *Store) readSnapshotLocked(sessionID string) (*snapshot, error) {
 // one edited outside this package) is trimmed forward to the first real user
 // prompt so a cache read never hands a caller an orphan turn fragment.
 func normalizeLoadedMetadata(snap *snapshot) (Meta, int) {
+	meta, cut, _ := normalizeLoadedSnapshot(snap)
+	return meta, cut
+}
+
+// normalizeLoadedSnapshot is normalizeLoadedMetadata plus the number of
+// leading turns whose messages were dropped, so persisted items can be trimmed
+// on the same boundary.
+func normalizeLoadedSnapshot(snap *snapshot) (Meta, int, int) {
 	meta := snap.Meta
 	totalKept := len(snap.Messages)
 	if meta.TotalMessages == 0 {
@@ -332,7 +370,21 @@ func normalizeLoadedMetadata(snap *snapshot) (Meta, int) {
 		meta.FirstKeptMessageID = snap.Messages[0].ID
 	}
 	meta.Truncated = meta.Truncated || meta.DroppedMessages > 0
-	return meta, cut
+	droppedTurns := 0
+	if cut > 0 {
+		starts := meta.TurnStarts
+		if len(starts) == 0 {
+			starts = wireTurnStarts(snap.Messages)
+		}
+		seen := make(map[int]bool, len(starts))
+		for _, start := range starts {
+			if start >= 0 && start < cut && !seen[start] {
+				seen[start] = true
+				droppedTurns++
+			}
+		}
+	}
+	return meta, cut, droppedTurns
 }
 
 // Save writes a complete snapshot for a session, trimming the transcript at
@@ -363,6 +415,19 @@ func (s *Store) Save(sessionID string, msgs []message.Message) error {
 // The kept turn starts are persisted in the snapshot metadata so later reads
 // and trims reuse them instead of re-deriving them from message roles.
 func (s *Store) SaveWithTurns(sessionID string, msgs []message.Message, turnStarts []int) error {
+	return s.SaveWithTurnsAndItems(sessionID, msgs, turnStarts, nil)
+}
+
+// SaveWithItems is Save with a turn-item set persisted alongside the message
+// snapshot.
+func (s *Store) SaveWithItems(sessionID string, msgs []message.Message, items []turnitems.Item) error {
+	return s.SaveWithTurnsAndItems(sessionID, msgs, nil, items)
+}
+
+// SaveWithTurnsAndItems is SaveWithTurns plus the session's turn-item set.
+// Items belonging to turns that are trimmed out of the message snapshot are
+// trimmed too, and both fields are encoded atomically in one snapshot.
+func (s *Store) SaveWithTurnsAndItems(sessionID string, msgs []message.Message, turnStarts []int, items []turnitems.Item) error {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
@@ -370,7 +435,7 @@ func (s *Store) SaveWithTurns(sessionID string, msgs []message.Message, turnStar
 		return nil
 	}
 
-	data, err := encodeSnapshot(sessionID, msgs, turnStarts)
+	data, err := encodeSnapshot(sessionID, msgs, turnStarts, items)
 	if err != nil {
 		return err
 	}
@@ -459,7 +524,7 @@ func (s *Store) pruneSessionsLocked() {
 // stay together, and a leading orphan fragment is trimmed forward to the next
 // turn start. Explicit turn starts are used when given; otherwise they are
 // derived from the message roles.
-func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []int) ([]byte, error) {
+func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []int, items []turnitems.Item) ([]byte, error) {
 	total := len(msgs)
 	if total == 0 {
 		return nil, nil
@@ -536,14 +601,23 @@ func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []i
 			Truncated:          start > 0,
 			TurnStarts:         starts,
 		}
-		empty, err := marshalSnapshot(nil, meta)
+		keptItems := turnitems.KeepItemsAfterTurns(items, bi)
+		itemsLen := 0
+		if len(keptItems) > 0 {
+			encodedItems, err := json.Marshal(keptItems)
+			if err != nil {
+				return nil, fmt.Errorf("encode items: %w", err)
+			}
+			itemsLen = len(`,"items":`) + len(encodedItems)
+		}
+		empty, err := marshalSnapshot(nil, meta, nil)
 		if err != nil {
 			return nil, err
 		}
-		if len(empty)+suffix[off]-1 > maxBytes {
+		if len(empty)+suffix[off]-1+itemsLen > maxBytes {
 			continue
 		}
-		return marshalSnapshot(wire[off:], meta)
+		return marshalSnapshot(wire[off:], meta, keptItems)
 	}
 	return nil, ErrTooLarge
 }
@@ -646,7 +720,7 @@ func normalizeStarts(total int, starts []int, isStart func(int) bool) []int {
 
 // marshalSnapshot encodes one snapshot. An empty message slice is written as
 // an empty array, not null, so the size accounting in encodeSnapshot holds.
-func marshalSnapshot(msgs []wireMessage, meta Meta) ([]byte, error) {
+func marshalSnapshot(msgs []wireMessage, meta Meta, items []turnitems.Item) ([]byte, error) {
 	if msgs == nil {
 		msgs = []wireMessage{}
 	}
@@ -654,6 +728,7 @@ func marshalSnapshot(msgs []wireMessage, meta Meta) ([]byte, error) {
 		Version:  cacheVersion,
 		Meta:     meta,
 		Messages: msgs,
+		Items:    items,
 	})
 }
 
@@ -662,7 +737,8 @@ func marshalSnapshot(msgs []wireMessage, meta Meta) ([]byte, error) {
 type snapshot struct {
 	Version int `json:"version"`
 	Meta
-	Messages []wireMessage `json:"messages"`
+	Messages []wireMessage    `json:"messages"`
+	Items    []turnitems.Item `json:"items,omitempty"`
 }
 
 // wireMessage is message.Message without the interface-typed Parts field.
