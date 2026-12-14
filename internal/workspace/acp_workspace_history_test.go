@@ -58,22 +58,23 @@ func newHistoryTestWorkspace(t *testing.T, caps Capabilities, io acpSessionIO) (
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	return &ACPWorkspace{
-		ctx:        ctx,
-		cancel:     cancel,
-		cwd:        t.TempDir(),
-		caps:       caps,
-		cache:      cache,
-		cacheDirty: make(map[string]struct{}),
-		sessionIO:  io,
-		options:    make(map[string][]acpsdk.SessionConfigOption),
-		modes:      make(map[string]string),
-		loaded:     make(map[string]bool),
-		replay:     make(map[string]bool),
-		sessions:   make(map[string]session.Session),
-		messages:   make(map[string][]message.Message),
-		files:      make(map[string]map[string]modifiedFile),
-		loadLocks:  make(map[string]*sync.Mutex),
-		events:     make(chan tea.Msg, 32),
+		ctx:         ctx,
+		cancel:      cancel,
+		cwd:         t.TempDir(),
+		caps:        caps,
+		cache:       cache,
+		cacheDirty:  make(map[string]uint64),
+		cacheWarned: make(map[string]bool),
+		sessionIO:   io,
+		options:     make(map[string][]acpsdk.SessionConfigOption),
+		modes:       make(map[string]string),
+		loaded:      make(map[string]bool),
+		replay:      make(map[string]bool),
+		sessions:    make(map[string]session.Session),
+		messages:    make(map[string][]message.Message),
+		files:       make(map[string]map[string]modifiedFile),
+		loadLocks:   make(map[string]*sync.Mutex),
+		events:      make(chan tea.Msg, 32),
 	}, cache
 }
 
@@ -135,7 +136,8 @@ func TestACPWorkspacePromptBeforeReadKeepsCachedTranscript(t *testing.T) {
 	// temporary cache a real data directory would provide before any session
 	// exists and the cache writer could observe the swap.
 	w.cache = sessioncache.New(t.TempDir())
-	w.cacheDirty = make(map[string]struct{})
+	w.cacheDirty = make(map[string]uint64)
+	w.cacheWarned = make(map[string]bool)
 	ctx := context.Background()
 
 	sess, err := w.CreateSession(ctx, "prompt before read")

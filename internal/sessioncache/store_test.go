@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -174,4 +175,66 @@ func TestStoreDoesNotPersistReplaySignatures(t *testing.T) {
 	require.Empty(t, reasoning.ThoughtSignature)
 	require.Empty(t, reasoning.ToolID)
 	require.Nil(t, reasoning.ResponsesData)
+}
+
+func TestStoreSaveIsDurableAndLeavesNoTempFiles(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	require.NoError(t, store.Save("sess", []message.Message{{
+		ID:        "msg-1",
+		Role:      message.User,
+		SessionID: "sess",
+		Parts:     []message.ContentPart{message.TextContent{Text: "hello"}},
+	}}))
+
+	// The temporary file is renamed into place; a stale .tmp would mean a
+	// crash could have orphaned a partial snapshot.
+	entries, err := os.ReadDir(store.dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, hashID("sess")+".json", entries[0].Name())
+	require.NotContains(t, entries[0].Name(), ".tmp")
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(store.dir)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), info.Mode().Perm(), "the cache directory stays private")
+
+		info, err = os.Stat(store.path("sess"))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the snapshot stays private")
+	}
+}
+
+// TestStoreSaveFailsAndRecovers simulates an unwritable cache without needing
+// root: the data directory is a regular file, so creating session_history
+// fails with ENOTDIR. Removing the blocker makes the next save succeed, which
+// is the recovery path the workspace retry loop relies on.
+func TestStoreSaveFailsAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.WriteFile(dataDir, []byte("not a directory"), 0o600))
+	store := New(dataDir)
+
+	msgs := []message.Message{{
+		ID:        "msg-1",
+		Role:      message.User,
+		SessionID: "sess",
+		Parts:     []message.ContentPart{message.TextContent{Text: "hello"}},
+	}}
+	require.Error(t, store.Save("sess", msgs))
+
+	require.NoError(t, os.Remove(dataDir))
+	require.NoError(t, store.Save("sess", msgs))
+
+	got, err := store.Load("sess")
+	require.NoError(t, err)
+	require.Equal(t, msgs, got)
+
+	entries, err := os.ReadDir(store.dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, hashID("sess")+".json", entries[0].Name())
 }

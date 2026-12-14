@@ -151,12 +151,13 @@ type ACPWorkspace struct {
 
 	// cache keeps the rendered transcript on disk so session/resume can
 	// restore it after a restart. It is nil when no data directory is
-	// configured. cacheMu guards only the dirty set; cacheFlushMu serializes
-	// snapshotting and writing so an older snapshot can never win a race
-	// with a newer one.
+	// configured. cacheMu guards the dirty set and the warning-dedupe set;
+	// cacheFlushMu serializes snapshotting and writing so an older snapshot
+	// can never win a race with a newer one.
 	cache        *sessioncache.Store
 	cacheMu      sync.Mutex
-	cacheDirty   map[string]struct{}
+	cacheDirty   map[string]uint64
+	cacheWarned  map[string]bool
 	cacheFlushMu sync.Mutex
 	cacheDone    chan struct{}
 	busy         map[string]bool
@@ -239,7 +240,8 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	}
 	if dataDir != "" {
 		w.cache = sessioncache.New(dataDir)
-		w.cacheDirty = make(map[string]struct{})
+		w.cacheDirty = make(map[string]uint64)
+		w.cacheWarned = make(map[string]bool)
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	if w.cache != nil {

@@ -9,10 +9,12 @@
 // One JSON snapshot is stored per session under
 // <data-directory>/session_history/. Session IDs are hashed into the file
 // name, so an ID with path separators or an unusual length cannot escape the
-// directory. Files are written atomically (temporary file plus rename), which
-// means a crash leaves either the previous snapshot or the new one, never a
-// half-written file. A damaged or truncated file is reported as [ErrCorrupt]
-// and ignored by callers; the next successful write replaces it.
+// directory. Files are written atomically (temporary file plus rename) and
+// durably (the file is synced before the rename and the directory is synced
+// after it), which means a crash leaves either the previous snapshot or the
+// new one, never a half-written or lost file. A damaged or truncated file is
+// reported as [ErrCorrupt] and ignored by callers; the next successful write
+// replaces it.
 //
 // The cache is bounded: it keeps the newest 500 messages or at most 8 MiB
 // per session, whichever limit is reached first. Oldest messages are dropped
@@ -36,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -159,29 +162,13 @@ func (s *Store) Save(sessionID string, msgs []message.Message) error {
 	defer s.mu.Unlock()
 
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
+		return fmt.Errorf("create session cache directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(s.dir, ".session-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	// No-op after a successful rename.
-	defer os.Remove(tmpName)
-
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, s.path(sessionID)); err != nil {
-		return err
+	// The helper writes a temporary file alongside the snapshot, syncs it,
+	// renames it into place, and (on Unix) syncs the directory entry. The
+	// snapshot is therefore complete and durable before Save returns.
+	if err := fsext.WriteFileAtomic(s.path(sessionID), data, 0o600); err != nil {
+		return fmt.Errorf("write session snapshot: %w", err)
 	}
 	s.pruneSessionsLocked()
 	return nil

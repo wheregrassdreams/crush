@@ -14,23 +14,26 @@ const transcriptFlushInterval = time.Second
 
 // markTranscriptDirty records that a session's rendered transcript changed.
 // The actual snapshot and disk write happen on the cache goroutine or inside
-// a turn goroutine, never on the UI goroutine.
+// a turn goroutine, never on the UI goroutine. The counter is a generation:
+// a flush only clears the marker it snapshotted, so a turn that arrives while
+// a write is in flight is not forgotten.
 func (w *ACPWorkspace) markTranscriptDirty(sessionID string) {
 	if w.cache == nil || sessionID == "" {
 		return
 	}
 	w.cacheMu.Lock()
 	if w.cacheDirty == nil {
-		w.cacheDirty = make(map[string]struct{})
+		w.cacheDirty = make(map[string]uint64)
 	}
-	w.cacheDirty[sessionID] = struct{}{}
+	w.cacheDirty[sessionID]++
 	w.cacheMu.Unlock()
 }
 
 // flushTranscript writes one session's current transcript immediately. It is
 // called on turn completion, where blocking is safe because no UI goroutine
 // is waiting. cacheFlushMu keeps snapshots ordered even when the periodic
-// writer runs at the same time.
+// writer runs at the same time. A failed save keeps the dirty marker set so
+// the next tick retries; warnings are deduplicated until a save succeeds.
 func (w *ACPWorkspace) flushTranscript(sessionID string) {
 	if w.cache == nil || sessionID == "" {
 		return
@@ -39,22 +42,63 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 	defer w.cacheFlushMu.Unlock()
 
 	w.cacheMu.Lock()
-	delete(w.cacheDirty, sessionID)
+	gen := w.cacheDirty[sessionID]
 	w.cacheMu.Unlock()
+	if gen == 0 {
+		return
+	}
 
 	msgs := w.transcriptSnapshot(sessionID)
 	if len(msgs) == 0 {
 		// An empty transcript is not a useful snapshot. Leaving any last
 		// good copy alone is safer than deleting it mid-load.
+		w.finishTranscriptFlush(sessionID, gen)
 		return
 	}
 	if err := w.cache.Save(sessionID, msgs); err != nil {
-		slog.Warn("ACP: could not cache session transcript", "sessionId", sessionID, "error", err)
+		// Do not clear the dirty marker: the transcript still only exists
+		// in memory. The next periodic tick retries, so a transient disk
+		// failure does not silently lose the last turn.
+		w.noteTranscriptFailure(sessionID, err)
+		return
+	}
+	w.finishTranscriptFlush(sessionID, gen)
+}
+
+// finishTranscriptFlush clears a session's dirty marker only when no newer
+// transcript change arrived while the snapshot was being written. A newer
+// generation stays dirty so the next tick writes the latest transcript. A
+// successful write also re-arms the one-time warning for a future failure.
+func (w *ACPWorkspace) finishTranscriptFlush(sessionID string, gen uint64) {
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	if w.cacheDirty[sessionID] == gen {
+		delete(w.cacheDirty, sessionID)
+	}
+	delete(w.cacheWarned, sessionID)
+}
+
+// noteTranscriptFailure warns once per failing session and leaves the dirty
+// marker in place. The periodic writer retries every transcriptFlushInterval,
+// which bounds the retry rate without a spin loop.
+func (w *ACPWorkspace) noteTranscriptFailure(sessionID string, err error) {
+	w.cacheMu.Lock()
+	if w.cacheWarned == nil {
+		w.cacheWarned = make(map[string]bool)
+	}
+	warn := !w.cacheWarned[sessionID]
+	w.cacheWarned[sessionID] = true
+	w.cacheMu.Unlock()
+
+	if warn {
+		slog.Warn("ACP: could not cache session transcript; will retry",
+			"sessionId", sessionID, "error", err)
 	}
 }
 
 // flushDirtyTranscripts writes every session whose transcript changed since
-// the last flush.
+// the last flush. Sessions whose save failed stay in the dirty set and are
+// retried on the next call.
 func (w *ACPWorkspace) flushDirtyTranscripts() {
 	if w.cache == nil {
 		return
@@ -131,6 +175,7 @@ func (w *ACPWorkspace) deleteCachedTranscript(sessionID string) {
 
 	w.cacheMu.Lock()
 	delete(w.cacheDirty, sessionID)
+	delete(w.cacheWarned, sessionID)
 	w.cacheMu.Unlock()
 
 	if err := w.cache.Delete(sessionID); err != nil {
