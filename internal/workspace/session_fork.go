@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/turnitems"
 )
 
 // SessionForkHost is the optional capability for workspaces whose agent can
@@ -60,9 +62,13 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	w.mu.Lock()
 	parent, ok := w.sessions[sessionID]
 	parentMessages := append([]message.Message(nil), w.messages[sessionID]...)
+	parentItems := turnitems.Clone(w.items[sessionID])
 	w.mu.Unlock()
 	if !ok {
 		return session.Session{}, fmt.Errorf("fork session %s: session not found", sessionID)
+	}
+	if len(parentItems) == 0 && len(parentMessages) > 0 {
+		parentItems = turnitems.FromMessages(sessionID, parentMessages)
 	}
 
 	servers, warnings, err := w.mcpServers()
@@ -115,6 +121,7 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	// transcript for display. Rewriting SessionID keeps the copied
 	// messages consistent with the session they now belong to.
 	transcript := transcriptForSession(parentMessages, id)
+	forkItems := itemsForSession(parentItems, sessionID, id)
 
 	w.mu.Lock()
 	_, known := w.sessions[id]
@@ -124,6 +131,7 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	}
 	w.messages[id] = transcript
 	w.copyTurnStartsLocked(sessionID, id)
+	w.setItemsLocked(id, forkItems, transcript)
 	w.loaded[id] = true
 	w.replay[id] = false
 	w.mu.Unlock()
@@ -160,6 +168,31 @@ func transcriptForSession(messages []message.Message, sessionID string) []messag
 		// parent's backing array.
 		msg.Parts = append([]message.ContentPart(nil), msg.Parts...)
 		out[i] = msg
+	}
+	return out
+}
+
+// itemsForSession rewrites a copied item set for a forked session while
+// preserving the ACP identifiers, sequence order and turn ordinals.
+func itemsForSession(items []Item, from, to string) []Item {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]Item, len(items))
+	prefix := from + ":"
+	for i, item := range items {
+		copied := item
+		copied.SessionID = to
+		if prefix != ":" && strings.HasPrefix(copied.ID, prefix) {
+			copied.ID = to + ":" + strings.TrimPrefix(copied.ID, prefix)
+		}
+		if ord, ok := turnitems.TurnOrdinal(copied.TurnID); ok {
+			copied.TurnID = turnitems.MakeTurnID(to, ord)
+		}
+		if copied.Payload != nil {
+			copied.Payload = append(json.RawMessage(nil), copied.Payload...)
+		}
+		out[i] = copied
 	}
 	return out
 }

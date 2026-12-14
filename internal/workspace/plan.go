@@ -58,3 +58,28 @@ func todoStatusFromPlan(status acpsdk.PlanEntryStatus) session.TodoStatus {
 		return session.TodoStatusPending
 	}
 }
+
+// planUpdatePlanID extracts the ACP planId from an unstable plan_update.
+func planUpdatePlanID(update *acpsdk.SessionPlanUpdate) string {
+	if update == nil {
+		return ""
+	}
+	if update.Plan.Items != nil {
+		return string(update.Plan.Items.PlanId)
+	}
+	if update.Plan.Markdown != nil {
+		return string(update.Plan.Markdown.PlanId)
+	}
+	return ""
+}
+
+// applyPlanUpdate folds the structured entries of an unstable plan_update
+// into the session's todo list, matching the complete-replacement semantics
+// of the stable plan update. Markdown-only plan updates stay item-visible
+// without inventing todo entries.
+func (w *ACPWorkspace) applyPlanUpdate(sessionID string, update *acpsdk.SessionPlanUpdate, emit bool) {
+	if update == nil || update.Plan.Items == nil {
+		return
+	}
+	w.applyPlan(sessionID, update.Plan.Items.Entries, emit)
+}

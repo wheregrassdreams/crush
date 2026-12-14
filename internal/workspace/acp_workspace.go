@@ -99,6 +99,8 @@ type promptCall func(context.Context, acpsdk.PromptRequest) (acpsdk.PromptRespon
 // targeting the turn's current assistant message.
 type activeTurn struct {
 	assistantID string
+	// id is the deterministic turn identity item updates attach to.
+	id string
 }
 
 // pendingPermission is one in-flight session/request_permission call, held
@@ -217,7 +219,21 @@ type ACPWorkspace struct {
 	sessions    map[string]session.Session
 	order       []string
 	messages    map[string][]message.Message
-	current     string
+	// items holds the per-session turn-item fold result: one normalized set
+	// that live turns and session/load replays both append to or patch. The
+	// message slice above stays the persisted projection renderers consume.
+	items map[string][]Item
+	// itemSeq is the deterministic per-session append sequence used for
+	// item Seq values and fallback IDs. turnSeq allocates deterministic
+	// TurnIDs. replayTurnIDs records the turn opened by a replayed user
+	// message. Guarded by mu.
+	itemSeq       map[string]uint64
+	turnSeq       map[string]uint64
+	replayTurnIDs map[string]string
+	// unknownLogged deduplicates the one-time debug log for unknown update
+	// variants per session and variant. Guarded by mu.
+	unknownLogged map[string]bool
+	current       string
 	// turnStartIDs holds, per session, the IDs of messages that begin a turn
 	// (a real user prompt, not a local shell command). The cache persists
 	// these boundaries instead of guessing them from roles on every reload.
@@ -579,6 +595,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.order = append(w.order, id)
 	w.messages[id] = nil
 	delete(w.turnStartIDs, id)
+	w.resetItemStateLocked(id)
 	w.loaded[id] = true
 	w.replay[id] = false
 	if w.sessionCaps == nil {
@@ -827,6 +844,10 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.sessions, sessionID)
 	delete(w.messages, sessionID)
 	delete(w.turnStartIDs, sessionID)
+	delete(w.items, sessionID)
+	delete(w.itemSeq, sessionID)
+	delete(w.turnSeq, sessionID)
+	delete(w.replayTurnIDs, sessionID)
 	delete(w.loaded, sessionID)
 	delete(w.replay, sessionID)
 	delete(w.busy, sessionID)
@@ -1154,8 +1175,19 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 	active := &activeTurn{assistantID: assistant.ID}
 
 	w.mu.Lock()
+	active.id = w.nextItemTurnIDLocked(sessionID)
+	delete(w.replayTurnIDs, sessionID)
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.recordTurnStartLocked(sessionID, user.ID)
+	if w.busy == nil {
+		w.busy = make(map[string]bool)
+	}
+	if w.replay == nil {
+		w.replay = make(map[string]bool)
+	}
+	if w.loaded == nil {
+		w.loaded = make(map[string]bool)
+	}
 	w.busy[sessionID] = true
 	w.replay[sessionID] = false
 	w.loaded[sessionID] = true
@@ -1795,15 +1827,22 @@ func (w *ACPWorkspace) setConfigOption(ctx context.Context, sessionID, optionID,
 // applyConfigOptions records the whole option set a session advertises. The
 // UI refreshes immediately instead of waiting for the periodic busy probe.
 func (w *ACPWorkspace) applyConfigOptions(sessionID string, options []acpsdk.SessionConfigOption) {
+	w.applyConfigOptionsWithEmit(sessionID, options, true)
+}
+
+// applyConfigOptionsWithEmit stores one complete config option set and, when
+// emit is true, announces it for the current session. Replayed updates pass
+// emit=false so session/load folds state without emitting UI events.
+func (w *ACPWorkspace) applyConfigOptionsWithEmit(sessionID string, options []acpsdk.SessionConfigOption, emit bool) {
 	if sessionID == "" {
 		return
 	}
 	stored := append([]acpsdk.SessionConfigOption(nil), options...)
 	w.mu.Lock()
 	w.options[sessionID] = stored
-	emit := w.current == "" || w.current == sessionID
+	announce := emit && (w.current == "" || w.current == sessionID)
 	w.mu.Unlock()
-	if emit {
+	if announce {
 		w.emit(pubsub.Event[[]ConfigOption]{
 			Type:    pubsub.UpdatedEvent,
 			Payload: configOptionsFromACP(stored),
@@ -2128,41 +2167,74 @@ func (w *ACPWorkspace) pump(sessionID string) {
 func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emit bool) {
 	switch {
 	case u.AgentMessageChunk != nil:
+		w.appendTurnItem(sessionID, ItemAssistantChunk, messageIDKey(u.AgentMessageChunk.MessageId), rawUpdatePayload(u))
 		w.applyAgentChunk(sessionID, u.AgentMessageChunk.Content, false, emit)
 	case u.AgentThoughtChunk != nil:
+		w.appendTurnItem(sessionID, ItemThoughtChunk, messageIDKey(u.AgentThoughtChunk.MessageId), rawUpdatePayload(u))
 		w.applyAgentChunk(sessionID, u.AgentThoughtChunk.Content, true, emit)
 	case u.UserMessageChunk != nil:
 		// Live prompts are rendered locally, so only replay rebuilds them.
 		// w.replay is cleared once the replayed transcript is applied; a
-		// live echo afterwards must not duplicate the prompt.
+		// live echo afterwards must not duplicate the prompt. User chunks
+		// are projection-only during replay, not turn items, so a live
+		// prompt and its replayed echo produce the same item set.
 		if w.isReplaying(sessionID) {
 			w.applyReplayUserChunk(sessionID, u.UserMessageChunk.Content, emit)
 		}
 	case u.ToolCall != nil:
+		w.upsertTurnItem(sessionID, ItemToolCall, string(u.ToolCall.ToolCallId), rawUpdatePayload(u))
 		w.applyToolCall(sessionID, u.ToolCall, emit)
 	case u.ToolCallUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemToolCall, string(u.ToolCallUpdate.ToolCallId), rawUpdatePayload(u))
 		w.applyToolCallUpdate(sessionID, u.ToolCallUpdate, emit)
 	case u.AvailableCommandsUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemCommands, "", rawUpdatePayload(u))
 		w.applyAvailableCommands(sessionID, u.AvailableCommandsUpdate.AvailableCommands, emit)
 	case u.ConfigOptionUpdate != nil:
-		w.applyConfigOptions(sessionID, u.ConfigOptionUpdate.ConfigOptions)
+		w.upsertTurnItem(sessionID, ItemConfigOption, "", rawUpdatePayload(u))
+		w.applyConfigOptionsWithEmit(sessionID, u.ConfigOptionUpdate.ConfigOptions, emit)
 	case u.CurrentModeUpdate != nil:
+		// Current mode is not one of the turn-item kinds, but it must not
+		// vanish from the fold: keep it as an unknown item and apply the
+		// mode projection as before.
+		w.recordUnknownUpdate(sessionID, "current_mode_update", u)
 		w.mu.Lock()
 		w.modes[sessionID] = string(u.CurrentModeUpdate.CurrentModeId)
 		w.mu.Unlock()
 	case u.SessionInfoUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemSessionInfo, "", rawUpdatePayload(u))
 		w.applySessionInfo(sessionID, u.SessionInfoUpdate, emit)
 	case u.Plan != nil:
+		w.upsertTurnItem(sessionID, ItemPlan, "", rawUpdatePayload(u))
 		w.applyPlan(sessionID, u.Plan.Entries, emit)
+	case u.PlanUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemPlan, planUpdatePlanID(u.PlanUpdate), rawUpdatePayload(u))
+		w.applyPlanUpdate(sessionID, u.PlanUpdate, emit)
+	case u.PlanRemoved != nil:
+		w.upsertTurnItem(sessionID, ItemPlan, string(u.PlanRemoved.PlanId), rawUpdatePayload(u))
 	case u.CompactionUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemCompaction, string(u.CompactionUpdate.CompactionId), rawUpdatePayload(u))
 		w.applyCompactionUpdate(sessionID, u.CompactionUpdate, emit)
 	case u.CompactionSummaryChunk != nil:
+		w.upsertTurnItem(sessionID, ItemCompaction, string(u.CompactionSummaryChunk.CompactionId), rawUpdatePayload(u))
 		w.applyCompactionSummaryChunk(sessionID, u.CompactionSummaryChunk, emit)
 	case u.UsageUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemUsage, "", rawUpdatePayload(u))
 		w.applyUsage(sessionID, u.UsageUpdate, emit)
 	case u.SubagentUpdate != nil:
+		w.upsertTurnItem(sessionID, ItemSubagent, string(u.SubagentUpdate.SessionId), rawUpdatePayload(u))
 		w.applySubagentUpdate(sessionID, u.SubagentUpdate, emit)
+	default:
+		w.recordUnknownUpdate(sessionID, unknownUpdateVariant(u), u)
 	}
+}
+
+// messageIDKey returns an optional ACP messageId pointer as a string key.
+func messageIDKey(id *acpsdk.MessageId) string {
+	if id == nil {
+		return ""
+	}
+	return string(*id)
 }
 
 // applySessionInfo folds a session_info_update into the local session: the
@@ -2707,10 +2779,11 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 		// Read before swapping the slice in: a periodic cache flush of the
 		// in-memory transcript can then never delete the only copy first.
 		w.ensureCacheWritable(sessionID)
-		cached, cachedTurns := w.cachedTranscript(sessionID)
+		cached, cachedTurns, cachedItems := w.cachedSnapshot(sessionID)
 		w.mu.Lock()
 		w.messages[sessionID] = cached
 		w.setTurnStartsLocked(sessionID, cached, cachedTurns)
+		w.setItemsLocked(sessionID, cachedItems, cached)
 		delete(w.files, sessionID)
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
@@ -2745,6 +2818,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	// twice next to the replay.
 	w.messages[sessionID] = nil
 	delete(w.turnStartIDs, sessionID)
+	w.resetItemStateLocked(sessionID)
 	// The replay is the source of truth for compaction too: a stale card
 	// must not survive a transcript that knows nothing about it.
 	delete(w.compactions, sessionID)
@@ -2758,6 +2832,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) {
 	}
 	w.mu.Lock()
 	w.replay[sessionID] = false
+	delete(w.replayTurnIDs, sessionID)
 	w.loaded[sessionID] = true
 	w.mu.Unlock()
 
@@ -2886,6 +2961,10 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
 		CreatedAt: time.Now().Unix(),
 	}
 	w.mu.Lock()
+	if w.replayTurnIDs == nil {
+		w.replayTurnIDs = make(map[string]string)
+	}
+	w.replayTurnIDs[sessionID] = w.nextItemTurnIDLocked(sessionID)
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.recordTurnStartLocked(sessionID, user.ID)
 	w.mu.Unlock()

@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/crush/internal/lock"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/sessioncache"
+	"github.com/charmbracelet/crush/internal/turnitems"
 )
 
 // transcriptFlushInterval bounds how long streamed content stays only in
@@ -159,14 +160,14 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		return
 	}
 
-	msgs, turnStarts := w.transcriptSnapshot(sessionID)
+	msgs, turnStarts, items := w.transcriptSnapshot(sessionID)
 	if len(msgs) == 0 {
 		// An empty transcript is not a useful snapshot. Leaving any last
 		// good copy alone is safer than deleting it mid-load.
 		w.finishTranscriptFlush(sessionID, gen)
 		return
 	}
-	if err := w.saveTranscript(sessionID, msgs, turnStarts); err != nil {
+	if err := w.saveTranscript(sessionID, msgs, turnStarts, items); err != nil {
 		if errors.Is(err, sessioncache.ErrTooLarge) {
 			// No complete turn fits the bounds, so there is nothing safe
 			// to cache. Retrying would only re-encode the same oversized
@@ -189,11 +190,11 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 // saveTranscript writes one snapshot through the optional test hook and falls
 // back to the cache store in production, passing the turn boundaries recorded
 // by this workspace so the cache does not have to infer them from roles.
-func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message, turnStarts []int) error {
+func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message, turnStarts []int, items []Item) error {
 	if w.cacheSave != nil {
 		return w.cacheSave(sessionID, msgs)
 	}
-	return w.cache.SaveWithTurns(sessionID, msgs, turnStarts)
+	return w.cache.SaveWithTurnsAndItems(sessionID, msgs, turnStarts, items)
 }
 
 // clearTranscriptDirty drops a session's dirty marker only when no newer
@@ -298,12 +299,12 @@ func (w *ACPWorkspace) runTranscriptCache() {
 // from the message IDs this workspace recorded when each turn was opened; an
 // empty result lets the store derive boundaries from roles for transcripts
 // constructed outside the turn paths (tests and legacy imports).
-func (w *ACPWorkspace) transcriptSnapshot(sessionID string) ([]message.Message, []int) {
+func (w *ACPWorkspace) transcriptSnapshot(sessionID string) ([]message.Message, []int, []Item) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	msgs := w.messages[sessionID]
 	if len(msgs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]message.Message, len(msgs))
 	for i, msg := range msgs {
@@ -317,7 +318,8 @@ func (w *ACPWorkspace) transcriptSnapshot(sessionID string) ([]message.Message, 
 			}
 		}
 	}
-	return out, starts
+	items := turnitems.Clone(w.items[sessionID])
+	return out, starts, items
 }
 
 // recordTurnStartLocked records that messageID opens a turn in sessionID.
@@ -369,19 +371,21 @@ func (w *ACPWorkspace) copyTurnStartsLocked(from, to string) {
 	w.turnStartIDs[to] = dst
 }
 
-// cachedTranscript reads a session's local transcript and its persisted turn
-// boundaries. A missing or corrupt cache yields nil: the caller keeps today's
-// empty-session behavior rather than failing to open the session.
-func (w *ACPWorkspace) cachedTranscript(sessionID string) ([]message.Message, []int) {
+// cachedSnapshot reads a session's local transcript, its persisted turn
+// boundaries and its item set. A snapshot from before items existed yields
+// items derived from its messages. A missing or corrupt cache yields nil: the
+// caller keeps today's empty-session behavior rather than failing to open the
+// session.
+func (w *ACPWorkspace) cachedSnapshot(sessionID string) ([]message.Message, []int, []Item) {
 	if w.cache == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	msgs, meta, err := w.cache.LoadWithMeta(sessionID)
+	msgs, items, meta, err := w.cache.LoadWithItems(sessionID)
 	if err != nil {
 		slog.Warn("ACP: could not read cached session transcript", "sessionId", sessionID, "error", err)
-		return nil, nil
+		return nil, nil, nil
 	}
-	return msgs, meta.TurnStarts
+	return msgs, meta.TurnStarts, items
 }
 
 // deleteCachedTranscript removes a deleted session's snapshot and any pending
