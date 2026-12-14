@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -120,6 +122,19 @@ func stdioServer(name string, mc config.MCPConfig, r config.VariableResolver) (a
 	command, err := r.ResolveValue(mc.Command)
 	if err != nil {
 		return acpsdk.McpServer{}, "", fmt.Errorf("mcp %q: command: %w", name, err)
+	}
+	// ACP requires a stdio server's command to be an absolute path. Users
+	// naturally write a bare name ("npx"); resolve it on our PATH so the
+	// agent does not reject the whole session with -32602.
+	if !filepath.IsAbs(command) {
+		resolved, lookErr := exec.LookPath(command)
+		if lookErr != nil {
+			return acpsdk.McpServer{}, fmt.Sprintf("mcp %q: command %q not found on PATH; server not sent", name, command), nil
+		}
+		if abs, absErr := filepath.Abs(resolved); absErr == nil {
+			resolved = abs
+		}
+		command = resolved
 	}
 	args, err := mc.ResolvedArgs(r)
 	if err != nil {

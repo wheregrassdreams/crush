@@ -3,6 +3,7 @@ package workspace
 import (
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -252,4 +253,31 @@ func headerStrings(headers []acpsdk.HttpHeader) []string {
 		out = append(out, h.Name+"="+h.Value)
 	}
 	return out
+}
+
+func TestBuildMCPServersResolvesRelativeCommand(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{MCP: config.MCPs{
+		"rel": {Type: config.MCPStdio, Command: "sh", Args: []string{"-c", "true"}},
+	}}
+	servers, warnings, err := buildMcpServers(cfg, mcpTestResolver{}, MCPTransportSupport{Stdio: true})
+	require.NoError(t, err)
+	require.Empty(t, warnings)
+	require.Len(t, servers, 1)
+	require.NotNil(t, servers[0].Stdio)
+	require.True(t, filepath.IsAbs(servers[0].Stdio.Command), "command must be absolute, got %q", servers[0].Stdio.Command)
+}
+
+func TestBuildMCPServersSkipsMissingCommand(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{MCP: config.MCPs{
+		"gone": {Type: config.MCPStdio, Command: "definitely-not-a-real-command-xyz"},
+	}}
+	servers, warnings, err := buildMcpServers(cfg, mcpTestResolver{}, MCPTransportSupport{Stdio: true})
+	require.NoError(t, err)
+	require.Empty(t, servers)
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "not found on PATH")
 }
