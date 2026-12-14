@@ -189,7 +189,11 @@ func (c *CommandItem) Render(width int) string {
 		} else if hovered {
 			descStyle = c.t.Dialog.HoveredItem
 		}
-		contentWidth := max(0, width-descStyle.GetHorizontalFrameSize()+1)
+		// Size the description to the row's content area (the item style's
+		// padding included), so its rendered line is exactly width wide.
+		// One extra column here overflows the scrollbar column the dialog
+		// reserved and makes every body row wrap.
+		contentWidth := max(0, width-descStyle.GetHorizontalFrameSize())
 		description := ansi.Truncate(strings.TrimSpace(c.description), contentWidth, "...")
 		descVisWidth := lipgloss.Width(description)
 		gap := strings.Repeat(" ", max(0, contentWidth-descVisWidth))

@@ -126,7 +126,31 @@ func (f *FilterableList) FilteredItems() []Item {
 }
 
 // Render renders the filterable list.
+//
+// It resyncs the visible items first, but only when the filtered result
+// actually differs from what the list holds. Calling SetItems on every
+// frame would reset offsetLine to zero, silently lifting the view off a
+// bottom position that depends on a partial-line offset and leaving the
+// last row below the viewport after every wheel tick.
 func (f *FilterableList) Render() string {
-	f.List.SetItems(f.FilteredItems()...)
+	f.syncItems()
 	return f.List.Render()
+}
+
+// syncItems applies the filtered item set when it differs from the list's
+// current items. The comparison is by pointer and order, so the common
+// case of an unchanged result is a no-op that leaves scroll geometry
+// alone.
+func (f *FilterableList) syncItems() {
+	items := f.FilteredItems()
+	if len(items) != f.List.Len() {
+		f.List.SetItems(items...)
+		return
+	}
+	for i, item := range items {
+		if f.List.ItemAt(i) != item {
+			f.List.SetItems(items...)
+			return
+		}
+	}
 }
