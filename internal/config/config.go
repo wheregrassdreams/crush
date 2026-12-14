@@ -249,6 +249,10 @@ type Options struct {
 	// ACP names the external Agent Client Protocol agent the TUI talks to.
 	// The command-line flag and CRUSH_ACP_AGENT override these values.
 	ACP *ACPOptions `json:"acp,omitempty" jsonschema:"description=ACP agent configuration. The TUI runs against an external Agent Client Protocol agent."`
+	// SessionTitles holds titles the user set locally for agent sessions.
+	// ACP has no rename method and many agents (DSH included) return no
+	// title at all, so the frontend keeps its own display names.
+	SessionTitles map[string]string `json:"session_titles,omitempty" jsonschema:"description=Local display titles for agent sessions, keyed by session ID."`
 }
 
 // ACPOptions names the external Agent Client Protocol agent the TUI talks

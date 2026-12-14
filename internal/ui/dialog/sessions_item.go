@@ -2,8 +2,6 @@ package dialog
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -104,50 +102,20 @@ func (s *SessionItem) Cursor() *tea.Cursor {
 	return s.updateTitleInput.Cursor()
 }
 
-// InfoText returns the secondary text shown on the right of the item: an
-// unknown timestamp is hidden instead of formatted (the zero Unix time would
-// otherwise render as "1970" or "56 years ago"), and the agent-reported cwd
-// is shortened for the compact column. A row the agent cannot reopen is
-// marked unavailable.
+// InfoText returns the secondary text shown on the right of the item. An
+// unknown timestamp is hidden instead of formatted: the zero Unix time would
+// otherwise render as "1970" or "56 years ago". The picker only lists
+// sessions from this workspace, so the cwd is not repeated on every row. A
+// row the agent cannot reopen is marked unavailable.
 func (s *SessionItem) InfoText() string {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 2)
 	if s.resumeReason != "" {
 		parts = append(parts, "unavailable")
 	}
 	if s.UpdatedAt > 0 {
 		parts = append(parts, humanize.Time(time.Unix(s.UpdatedAt, 0)))
 	}
-	if cwd := shortCwd(s.Cwd); cwd != "" {
-		parts = append(parts, cwd)
-	}
 	return strings.Join(parts, " · ")
-}
-
-// shortCwd shortens an absolute working directory for the compact info
-// column: a home directory becomes "~", and a deeper path keeps only its
-// last two elements behind an ellipsis.
-func shortCwd(cwd string) string {
-	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
-		return ""
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		switch {
-		case cwd == home:
-			return "~"
-		case strings.HasPrefix(cwd, home+string(filepath.Separator)):
-			cwd = "~" + cwd[len(home):]
-		}
-	}
-	parts := strings.Split(cwd, string(filepath.Separator))
-	if len(parts) > 0 && parts[0] == "" {
-		parts = parts[1:]
-	}
-	if len(parts) <= 2 {
-		return cwd
-	}
-	return "…" + string(filepath.Separator) +
-		strings.Join(parts[len(parts)-2:], string(filepath.Separator))
 }
 
 // SetHideInfo controls whether the timestamp info column is shown. The

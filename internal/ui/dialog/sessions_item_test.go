@@ -65,7 +65,7 @@ func TestSessionItemUsesCwdInFallbackTitle(t *testing.T) {
 	require.Contains(t, item.Render(60), expected)
 }
 
-func TestSessionItemShowsReportedCwdAndTime(t *testing.T) {
+func TestSessionItemShowsReportedTime(t *testing.T) {
 	t.Parallel()
 
 	item := newSessionItem(time.Now().Add(-2*time.Hour).Unix(), "a title")
@@ -73,11 +73,11 @@ func TestSessionItemShowsReportedCwdAndTime(t *testing.T) {
 
 	info := item.InfoText()
 	require.Contains(t, info, "hours ago")
-	require.Contains(t, info, "projects/crush")
+	require.NotContains(t, info, "projects/crush",
+		"the picker only lists this workspace, so its cwd is not repeated per row")
 
 	rendered := item.Render(80)
 	require.Contains(t, rendered, "hours ago")
-	require.Contains(t, rendered, "projects/crush")
 }
 
 func TestSessionItemHidesTimeMissingFromAgent(t *testing.T) {
@@ -87,7 +87,7 @@ func TestSessionItemHidesTimeMissingFromAgent(t *testing.T) {
 	item.Cwd = "/tmp/projects/crush"
 
 	require.NotContains(t, item.InfoText(), "ago", "a missing timestamp must not be invented")
-	require.Contains(t, item.InfoText(), "projects/crush")
+	require.Empty(t, item.InfoText())
 	require.NotContains(t, item.Render(80), "1970")
 }
 
@@ -106,12 +106,4 @@ func TestSessionItemDimsBlockedRow(t *testing.T) {
 	rendered := blocked.Render(80)
 	require.NotEqual(t, plain.Render(80), rendered, "a blocked row must render differently")
 	require.Contains(t, rendered, "\x1b[2;", "a blocked row must be dimmed")
-}
-
-func TestShortCwd(t *testing.T) {
-	t.Parallel()
-
-	require.Empty(t, shortCwd(""))
-	require.Equal(t, "/tmp", shortCwd("/tmp"))
-	require.Equal(t, "…/projects/crush", shortCwd("/opt/projects/crush"))
 }

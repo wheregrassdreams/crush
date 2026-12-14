@@ -213,6 +213,13 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		permissionTimeout: permissionTimeoutFromEnv(),
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
+	if cfg != nil && cfg.Options != nil {
+		for id, title := range cfg.Options.SessionTitles {
+			if title = strings.TrimSpace(title); title != "" {
+				w.titleOverride[id] = title
+			}
+		}
+	}
 
 	client, err := acp.NewClient(w.ctx, agentPath, args,
 		acp.WithCWD(cwd),
@@ -487,13 +494,85 @@ func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, err
 
 // SaveSession persists a session title locally. The agent owns the rest.
 func (w *ACPWorkspace) SaveSession(_ context.Context, sess session.Session) (session.Session, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	sess.UpdatedAt = time.Now().Unix()
+	w.mu.Lock()
 	w.sessions[sess.ID] = sess
 	// A local rename wins over the title the agent reports later.
-	w.titleOverride[sess.ID] = sess.Title
+	if title := strings.TrimSpace(sess.Title); title != "" {
+		w.titleOverride[sess.ID] = title
+	} else {
+		delete(w.titleOverride, sess.ID)
+	}
+	titles := w.sessionTitlesLocked()
+	w.mu.Unlock()
+	w.persistSessionTitles(titles)
 	return sess, nil
+}
+
+// rememberPromptTitle names a session from its first prompt. ACP has no
+// rename and DSH returns no title at all, so without this every session in
+// the picker is a hash. A title the user already set always wins.
+func (w *ACPWorkspace) rememberPromptTitle(sessionID, prompt string) {
+	w.mu.Lock()
+	sess, ok := w.sessions[sessionID]
+	if !ok || strings.TrimSpace(sess.Title) != "" || w.titleOverride[sessionID] != "" {
+		w.mu.Unlock()
+		return
+	}
+	title := sessionTitleFromPrompt(prompt)
+	if title == "" {
+		w.mu.Unlock()
+		return
+	}
+	sess.Title = title
+	w.sessions[sessionID] = sess
+	w.titleOverride[sessionID] = title
+	titles := w.sessionTitlesLocked()
+	w.mu.Unlock()
+
+	w.persistSessionTitles(titles)
+	w.emit(pubsub.Event[session.Session]{Type: pubsub.UpdatedEvent, Payload: sess})
+}
+
+// sessionTitlesLocked copies the non-empty local titles for persistence.
+// Callers must hold w.mu.
+func (w *ACPWorkspace) sessionTitlesLocked() map[string]string {
+	out := make(map[string]string, len(w.titleOverride))
+	for id, title := range w.titleOverride {
+		if title = strings.TrimSpace(title); title != "" {
+			out[id] = title
+		}
+	}
+	return out
+}
+
+// persistSessionTitles stores local display names in the global client
+// config. It runs off the update loop; a failure only loses a display name.
+func (w *ACPWorkspace) persistSessionTitles(titles map[string]string) {
+	if w.store == nil {
+		return
+	}
+	if err := w.store.SetConfigField(config.ScopeGlobal, "options.session_titles", titles); err != nil {
+		slog.Warn("ACP: could not persist local session titles", "error", err)
+	}
+}
+
+// sessionTitleFromPrompt turns the first line of a prompt into a compact
+// display title.
+func sessionTitleFromPrompt(prompt string) string {
+	for line := range strings.SplitSeq(prompt, "\n") {
+		title := strings.Join(strings.Fields(line), " ")
+		if title == "" {
+			continue
+		}
+		const maxTitleRunes = 60
+		runes := []rune(title)
+		if len(runes) > maxTitleRunes {
+			return strings.TrimSpace(string(runes[:maxTitleRunes-1])) + "…"
+		}
+		return title
+	}
+	return ""
 }
 
 // DeleteSession closes the agent-side session and forgets it.
@@ -688,6 +767,8 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 	}
 	w.busy[sessionID] = true
 	w.mu.Unlock()
+
+	w.rememberPromptTitle(sessionID, prompt)
 
 	// Echo the first turn synchronously: callers expect the user message to
 	// exist as soon as AgentRun returns. Queued turns echo when they start.
@@ -2040,7 +2121,9 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) {
 // mergeAgentSessionInfo folds the fields session/list actually reports into
 // a session. Timestamps stay zero when the agent omits them.
 func (w *ACPWorkspace) mergeAgentSessionInfo(sess session.Session, info acpsdk.SessionInfo) session.Session {
-	if title := sessionTitle(info); title != "" && w.titleOverride[string(info.SessionId)] == "" {
+	if title := strings.TrimSpace(w.titleOverride[string(info.SessionId)]); title != "" {
+		sess.Title = title
+	} else if title := sessionTitle(info); title != "" {
 		sess.Title = title
 	}
 	if info.Cwd != "" {
