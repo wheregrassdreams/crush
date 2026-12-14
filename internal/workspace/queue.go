@@ -80,34 +80,61 @@ func (w *ACPWorkspace) nextQueuedPromptLocked(sessionID string) (queuedPrompt, b
 }
 
 // AgentQueuedPrompts returns how many prompts wait behind the session's
-// running turn.
+// running turn: client-held prompts plus native-queued turns behind the
+// active head turn.
 func (w *ACPWorkspace) AgentQueuedPrompts(sessionID string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.queued[sessionID])
+	count := len(w.queued[sessionID])
+	if turns := w.activeTurns[sessionID]; len(turns) > 1 {
+		for _, turn := range turns[1:] {
+			if !turn.cleared {
+				count++
+			}
+		}
+	}
+	return count
 }
 
-// AgentQueuedPromptsList returns the queued prompt texts in submit order. The
-// queue pill shows them until each one starts its turn.
+// AgentQueuedPromptsList returns the queued prompt texts in submit order,
+// including native-queued prompts the workspace has already submitted to an
+// agent that owns its own queue. The queue pill shows them until each one
+// starts its turn.
 func (w *ACPWorkspace) AgentQueuedPromptsList(sessionID string) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	pending := w.queued[sessionID]
-	if len(pending) == 0 {
+	var native []string
+	if turns := w.activeTurns[sessionID]; len(turns) > 1 {
+		for _, turn := range turns[1:] {
+			if !turn.cleared {
+				native = append(native, turn.prompt)
+			}
+		}
+	}
+	if len(pending) == 0 && len(native) == 0 {
 		return nil
 	}
-	out := make([]string, len(pending))
-	for i, entry := range pending {
-		out[i] = entry.text
+	out := make([]string, 0, len(pending)+len(native))
+	for _, entry := range pending {
+		out = append(out, entry.text)
 	}
+	out = append(out, native...)
 	return out
 }
 
 // AgentClearQueue drops every queued prompt for a session. The running turn
-// is untouched: only the work behind it is discarded.
+// is untouched: only the work behind it is discarded. For native-queue
+// agents the workspace can only stop showing the queued prompts; the agent
+// already owns their execution.
 func (w *ACPWorkspace) AgentClearQueue(sessionID string) {
 	w.mu.Lock()
 	delete(w.queued, sessionID)
+	if turns := w.activeTurns[sessionID]; len(turns) > 1 {
+		for _, turn := range turns[1:] {
+			turn.cleared = true
+		}
+	}
 	w.mu.Unlock()
 }
 

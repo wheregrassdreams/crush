@@ -102,6 +102,12 @@ type activeTurn struct {
 	assistantID string
 	// id is the deterministic turn identity item updates attach to.
 	id string
+	// prompt is the user prompt text for this turn, exposed as a native
+	// queued prompt while it waits behind an earlier active turn.
+	prompt string
+	// cleared marks a native queued prompt the user removed from the queue
+	// view; it is no longer reported as queued.
+	cleared bool
 }
 
 // turnWatcher watches one in-flight session/prompt for idle stalls and for
@@ -1217,7 +1223,7 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 		Parts:     []message.ContentPart{},
 		CreatedAt: time.Now().Unix(),
 	}
-	active := &activeTurn{assistantID: assistant.ID}
+	active := &activeTurn{assistantID: assistant.ID, prompt: prompt}
 
 	w.mu.Lock()
 	active.id = w.nextItemTurnIDLocked(sessionID)

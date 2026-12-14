@@ -937,9 +937,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The fetch below shows the prompt if it was queued.
 		m.promptQueue.Settle(msg.pendingID)
 		if msg.err != nil {
-			// The run never started, so no terminal event is coming to
-			// retire its spinner.
-			m.endPendingTurn(msg.sessionID)
+			// A rejected queued submission must not retire the genuinely
+			// running turn's pending spinner/clock. Only a head submission
+			// that never started has a pending turn of its own to end.
+			if !msg.queued {
+				m.endPendingTurn(msg.sessionID)
+			}
 			cmds = append(cmds, util.ReportError(msg.err))
 		}
 		// A prompt was just accepted (run started or enqueued): fetch the
@@ -4438,7 +4441,7 @@ func (m *UI) ShortHelp() []key.Binding {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue.ServerQueued() {
+			} else if m.promptQueue.Shown() > 0 {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, cancelBinding)
@@ -4559,7 +4562,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue.ServerQueued() {
+			} else if m.promptQueue.Shown() > 0 {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, []key.Binding{cancelBinding})
@@ -5899,6 +5902,8 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 		attachments: append([]message.Attachment(nil), attachments...),
 		sessionID:   sessionID,
 	}
+	ws := m.com.Workspace
+	queuedSubmission := queued
 	cmds = append(cmds, func() tea.Msg {
 		// AgentRun is fire-and-forget: it returns once the prompt has
 		// been accepted (HTTP 202) or synchronously with a validation
@@ -5908,11 +5913,8 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 		if hidden {
 			runCtx = message.WithHiddenUserMessage(runCtx)
 		}
-		err := m.com.Workspace.AgentRun(runCtx, sessionID, content, attachments...)
-		if errors.Is(err, context.Canceled) {
-			err = nil
-		}
-		return agentRunSubmittedMsg{sessionID: sessionID, pendingID: pendingID, err: err}
+		err := ws.AgentRun(runCtx, sessionID, content, attachments...)
+		return agentRunSubmittedMsg{sessionID: sessionID, pendingID: pendingID, queued: queuedSubmission, err: err}
 	})
 	return tea.Batch(cmds...)
 }
@@ -5977,21 +5979,37 @@ func (m *UI) runShellCommand(command string) tea.Cmd {
 	cmds = append(cmds, func() tea.Msg {
 		resp, err := m.com.Workspace.AgentRunShellCommand(ctx, sessionID, command, contentWidth, onProgress)
 		close(streamCh)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			return util.InfoMsg{
-				Type: util.InfoTypeError,
-				Msg:  fmt.Sprintf("shell: %v", err),
+		switch {
+		case errors.Is(err, context.Canceled):
+			// Keep cancellation distinct from success; the item renders the
+			// conventional SIGINT exit code and stops spinning.
+			return shellResultMsg{
+				PendingID: pendingID,
+				Command:   command,
+				Output:    resp.Output,
+				ExitCode:  130,
 			}
-		}
-		exitCode := resp.ExitCode
-		if errors.Is(err, context.Canceled) {
-			exitCode = 130 // conventional SIGINT exit code
-		}
-		return shellResultMsg{
-			PendingID: pendingID,
-			Command:   command,
-			Output:    resp.Output,
-			ExitCode:  exitCode,
+		case err != nil:
+			// Finish the pending shell card with the error text so it never
+			// stays spinning forever.
+			output := resp.Output
+			if output != "" && !strings.HasSuffix(output, "\n") {
+				output += "\n"
+			}
+			output += fmt.Sprintf("shell: %v", err)
+			return shellResultMsg{
+				PendingID: pendingID,
+				Command:   command,
+				Output:    output,
+				ExitCode:  1,
+			}
+		default:
+			return shellResultMsg{
+				PendingID: pendingID,
+				Command:   command,
+				Output:    resp.Output,
+				ExitCode:  resp.ExitCode,
+			}
 		}
 	})
 	return tea.Batch(cmds...)
@@ -6042,16 +6060,21 @@ func (m *UI) cancelAgent() tea.Cmd {
 	}
 
 	// Queued prompts pending: esc clears the queue, decided from the cached
-	// queue rather than a synchronous workspace probe.
-	if m.promptQueue.ServerQueued() {
+	// queue (fetched plus optimistic pending) rather than a synchronous
+	// workspace probe.
+	if cleared := m.promptQueue.Shown(); cleared > 0 {
 		m.com.Workspace.AgentClearQueue(m.session.ID)
-		m.promptQueue.ClearServer()
+		m.promptQueue.ClearAll()
 		m.promptQueueCheckedAt = time.Now()
 		// Bump the queue generation so a fetch started before this clear
 		// cannot land and repopulate the pill we just emptied.
 		m.invalidatePromptQueue()
 		m.updateLayoutAndSize()
-		return nil
+		noun := "prompts"
+		if cleared == 1 {
+			noun = "prompt"
+		}
+		return util.ReportInfo(fmt.Sprintf("Cleared %d queued %s", cleared, noun))
 	}
 
 	// First escape press - set canceling state and start timer.

@@ -174,7 +174,9 @@ func TestNativeQueueRoutesConcurrentTurns(t *testing.T) {
 		t.Fatal("native queued turn never submitted")
 	}
 
-	require.Zero(t, w.AgentQueuedPrompts("sess"))
+	require.Equal(t, 1, w.AgentQueuedPrompts("sess"),
+		"a native prompt waiting behind the active head is exposed as queued")
+	require.Equal(t, []string{"second"}, w.AgentQueuedPromptsList("sess"))
 	w.mu.Lock()
 	require.Len(t, w.activeTurns["sess"], 2)
 	require.Len(t, w.messages["sess"], 4)
@@ -317,4 +319,56 @@ func TestSteerAdvertisedUsesPromptWithoutQueueing(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no turn")
 	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestNativeQueueExposesAndClearsQueuedPrompts(t *testing.T) {
+	t.Parallel()
+
+	set := queueSet(t, `{"crush":{"extensions":["queue"]}}`)
+	started := make(chan int, 2)
+	release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	var mu sync.Mutex
+	var calls int
+	call := func(context.Context, acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+		mu.Lock()
+		idx := calls
+		calls++
+		mu.Unlock()
+		started <- idx
+		<-release[idx]
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}
+	w := newQueueCapabilityWorkspace(t, set, call)
+	w.messages["sess"] = nil
+	w.busy["sess"] = false
+	w.loaded["sess"] = false
+
+	require.NoError(t, w.run(context.Background(), "sess", "first", nil))
+	select {
+	case idx := <-started:
+		require.Equal(t, 0, idx)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first turn never submitted")
+	}
+	require.NoError(t, w.run(context.Background(), "sess", "second", nil))
+	select {
+	case idx := <-started:
+		require.Equal(t, 1, idx)
+	case <-time.After(2 * time.Second):
+		t.Fatal("native queued turn never submitted")
+	}
+
+	require.Equal(t, 1, w.AgentQueuedPrompts("sess"))
+	require.Equal(t, []string{"second"}, w.AgentQueuedPromptsList("sess"))
+
+	w.AgentClearQueue("sess")
+	require.Zero(t, w.AgentQueuedPrompts("sess"), "clear hides native queued prompts")
+	require.Empty(t, w.AgentQueuedPromptsList("sess"))
+	require.True(t, w.AgentIsSessionBusy("sess"), "clearing the queue leaves the running turn alone")
+
+	close(release[0])
+	close(release[1])
+	require.Eventually(t, func() bool {
+		return !w.AgentIsSessionBusy("sess")
+	}, 2*time.Second, 5*time.Millisecond)
 }

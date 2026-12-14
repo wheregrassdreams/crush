@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,25 +164,27 @@ func TestQueuedPrompt_SessionSwitchDropsPending(t *testing.T) {
 	require.Zero(t, m.promptQueue.Shown())
 }
 
-// TestQueuedPrompt_EscWithOnlyPendingCancels pins that esc clears only the
-// server queue: prompts still being submitted are not there to clear, so
-// esc arms and then cancels the running turn instead.
-func TestQueuedPrompt_EscWithOnlyPendingCancels(t *testing.T) {
+// Optimistic pending prompts count as queued for esc: clearing empties both
+// the pending pill and the server queue and reports what happened.
+func TestQueuedPrompt_EscClearsPendingAndToasts(t *testing.T) {
 	m, ws := newQueueUI(t)
 
 	submit(t, m, "next")
 	ws.queued = nil
 	require.Equal(t, 1, m.promptQueue.Shown())
 
-	m.cancelAgent()
-	require.True(t, m.isCanceling, "first esc arms the cancel")
-	require.Zero(t, ws.clearQueueCalls)
-	m.cancelAgent()
-	require.Equal(t, 1, ws.cancelCalls, "second esc cancels the turn")
+	cmd := m.cancelAgent()
+	require.NotNil(t, cmd)
+	info, ok := cmd().(util.InfoMsg)
+	require.True(t, ok, "clearing the queue shows a toast")
+	require.Contains(t, info.Msg, "Cleared 1 queued prompt")
+	require.False(t, m.isCanceling, "clearing the queue does not arm cancel")
+	require.Equal(t, 1, ws.clearQueueCalls)
+	require.Zero(t, ws.cancelCalls)
+	require.Zero(t, m.promptQueue.Shown(), "optimistic pending prompts clear too")
 }
 
-// The esc hint must match what esc does: with only pending prompts it does
-// not clear a queue.
+// The esc hint must match what esc does: pending prompts are clearable too.
 func TestQueuedPrompt_EscHelpMatchesQueue(t *testing.T) {
 	m, ws := newQueueUI(t)
 	m.state = uiChat
@@ -199,7 +202,7 @@ func TestQueuedPrompt_EscHelpMatchesQueue(t *testing.T) {
 
 	submit(t, m, "next")
 	ws.queued = nil
-	require.NotContains(t, escHelps(), "clear queue", "pending prompts are not in the queue esc clears")
+	require.Equal(t, []string{"clear queue", "clear queue"}, escHelps())
 
 	ws.queued = []string{"next"}
 	fetch(m, ws)

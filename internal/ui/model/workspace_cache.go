@@ -129,7 +129,10 @@ type agentRunSubmittedMsg struct {
 	sessionID string
 	// pendingID is the optimistic queue entry for the prompt, or zero.
 	pendingID uint64
-	err       error
+	// queued reports that the prompt was enqueued behind a running turn
+	// rather than starting a turn of its own.
+	queued bool
+	err    error
 }
 
 // agentModelChangedMsg reports that the coordinator's model was updated

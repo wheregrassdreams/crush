@@ -36,12 +36,6 @@ func (q *promptQueue) Shown() int {
 	return len(q.fetched) + len(q.pending)
 }
 
-// ServerQueued reports whether the server queue holds any prompts. Pending
-// submissions do not count: there is nothing on the server to clear yet.
-func (q *promptQueue) ServerQueued() bool {
-	return len(q.fetched) > 0
-}
-
 // SetFetched stores a fetched queue. Settled pending prompts are dropped,
 // as is any pending prompt the fetch reports, since the server now owns it.
 func (q *promptQueue) SetFetched(fetched []string) {
@@ -63,6 +57,12 @@ func (q *promptQueue) SetFetched(fetched []string) {
 // with settled submissions.
 func (q *promptQueue) ClearServer() {
 	q.SetFetched(nil)
+}
+
+// ClearAll empties the fetched queue and every optimistic pending prompt.
+func (q *promptQueue) ClearAll() {
+	q.fetched = nil
+	q.pending = nil
 }
 
 // Add records a prompt being submitted behind a busy turn and returns its id.
