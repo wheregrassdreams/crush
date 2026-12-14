@@ -600,7 +600,9 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 			break
 		}
 	}
+	titles := w.sessionTitlesLocked()
 	w.mu.Unlock()
+	w.persistSessionTitles(titles)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	return nil
 }
