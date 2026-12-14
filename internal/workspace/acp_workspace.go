@@ -182,7 +182,9 @@ type ACPWorkspace struct {
 	cacheReadOnly map[string]bool
 	cacheFlushMu  sync.Mutex
 	cacheDone     chan struct{}
-	busy          map[string]bool
+	// cacheSave overrides the snapshot write in tests; nil uses cache.Save.
+	cacheSave func(sessionID string, msgs []message.Message) error
+	busy      map[string]bool
 	// queued holds prompts submitted while a session was running a turn.
 	// ACP has no queue: the client starts the next session/prompt when the
 	// running one returns.

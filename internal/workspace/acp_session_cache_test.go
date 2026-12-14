@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -90,6 +91,71 @@ func TestACPWorkspaceFailedFlushStaysDirtyAndRetries(t *testing.T) {
 	require.Len(t, got, 2)
 	require.Equal(t, "first", got[0].Content().Text)
 	require.Equal(t, "latest", got[1].Content().Text, "the last turn must survive the retry")
+}
+
+// TestACPWorkspaceInjectedSaveFailureRetriesWithoutLosingTurn uses the save
+// hook to fail flushes deterministically: the dirty flag stays set, the
+// failure warns once per streak, and the next flush writes every message.
+func TestACPWorkspaceInjectedSaveFailureRetriesWithoutLosingTurn(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	w, cache := newHistoryTestWorkspace(t, Capabilities{ResumeSession: true}, &fakeSessionIO{})
+	require.True(t, w.ensureCacheWritable("sess"))
+
+	w.mu.Lock()
+	w.messages["sess"] = []message.Message{
+		cacheTestMessage("msg-1", "first"),
+		cacheTestMessage("msg-2", "second"),
+	}
+	w.mu.Unlock()
+
+	failures := 1
+	w.cacheSave = func(sessionID string, msgs []message.Message) error {
+		if failures > 0 {
+			failures--
+			return errors.New("injected transient write failure")
+		}
+		return cache.Save(sessionID, msgs)
+	}
+
+	w.markTranscriptDirty("sess")
+	w.flushDirtyTranscripts()
+
+	w.cacheMu.Lock()
+	require.Contains(t, w.cacheDirty, "sess", "a failed save must leave the session dirty")
+	require.True(t, w.cacheWarned["sess"])
+	w.cacheMu.Unlock()
+	require.Equal(t, 1, strings.Count(logs.String(), "could not cache session transcript"))
+
+	// A second failed tick retries the same streak without warning again.
+	failures = 1
+	w.flushDirtyTranscripts()
+	require.Equal(t, 1, strings.Count(logs.String(), "could not cache session transcript"))
+	w.cacheMu.Lock()
+	require.Contains(t, w.cacheDirty, "sess")
+	w.cacheMu.Unlock()
+
+	// The retry must include a newer turn that arrived during the outage.
+	w.mu.Lock()
+	w.messages["sess"] = append(w.messages["sess"], cacheTestMessage("msg-3", "last"))
+	w.mu.Unlock()
+	w.markTranscriptDirty("sess")
+	w.flushDirtyTranscripts()
+
+	w.cacheMu.Lock()
+	require.NotContains(t, w.cacheDirty, "sess", "a successful retry clears the dirty marker")
+	require.False(t, w.cacheWarned["sess"], "a successful save re-arms the warning")
+	w.cacheMu.Unlock()
+
+	got, err := cache.Load("sess")
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, "first", got[0].Content().Text)
+	require.Equal(t, "second", got[1].Content().Text)
+	require.Equal(t, "last", got[2].Content().Text, "the last turn must survive the retry")
 }
 
 // TestFinishTranscriptFlushKeepsNewerGeneration covers the in-flight race:

@@ -1,6 +1,7 @@
 package sessioncache
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -207,6 +208,38 @@ func TestStoreSaveIsDurableAndLeavesNoTempFiles(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the snapshot stays private")
 	}
+}
+
+// TestStoreSaveFailureKeepsPreviousSnapshot injects a save failure and checks
+// that the previous snapshot and directory stay untouched until a later save
+// succeeds with the complete transcript.
+func TestStoreSaveFailureKeepsPreviousSnapshot(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	first := []message.Message{textMessage("m1", message.User, "first")}
+	require.NoError(t, store.Save("sess", first))
+
+	wantErr := errors.New("injected write failure")
+	store.writeFile = func(string, []byte, os.FileMode) error { return wantErr }
+	second := []message.Message{
+		textMessage("m1", message.User, "first"),
+		textMessage("m2", message.Assistant, "second"),
+	}
+	require.ErrorIs(t, store.Save("sess", second), wantErr)
+
+	got, err := store.Load("sess")
+	require.NoError(t, err)
+	require.Equal(t, first, got, "a failed save leaves the previous snapshot intact")
+	entries, err := os.ReadDir(store.dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a failed save leaves no temporary file behind")
+
+	store.writeFile = nil
+	require.NoError(t, store.Save("sess", second))
+	got, err = store.Load("sess")
+	require.NoError(t, err)
+	require.Equal(t, second, got, "the next attempt persists the complete transcript")
 }
 
 // TestStoreSaveFailsAndRecovers simulates an unwritable cache without needing

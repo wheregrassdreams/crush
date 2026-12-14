@@ -91,6 +91,9 @@ type Store struct {
 	// mu serializes reads and writes in this process. Atomic rename keeps
 	// readers in other processes safe.
 	mu sync.Mutex
+	// writeFile persists one encoded snapshot; tests replace it to inject a
+	// save failure. Nil means [fsext.WriteFileAtomic].
+	writeFile func(path string, data []byte, perm os.FileMode) error
 }
 
 // New returns a store under dataDir, the frontend data directory shared with
@@ -300,10 +303,14 @@ func (s *Store) Save(sessionID string, msgs []message.Message) error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("create session cache directory: %w", err)
 	}
+	write := s.writeFile
+	if write == nil {
+		write = fsext.WriteFileAtomic
+	}
 	// The helper writes a temporary file alongside the snapshot, syncs it,
 	// renames it into place, and (on Unix) syncs the directory entry. The
 	// snapshot is therefore complete and durable before Save returns.
-	if err := fsext.WriteFileAtomic(s.path(sessionID), data, 0o600); err != nil {
+	if err := write(s.path(sessionID), data, 0o600); err != nil {
 		return fmt.Errorf("write session snapshot: %w", err)
 	}
 	s.pruneSessionsLocked()

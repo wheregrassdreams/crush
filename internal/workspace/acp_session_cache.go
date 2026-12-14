@@ -154,7 +154,7 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		w.finishTranscriptFlush(sessionID, gen)
 		return
 	}
-	if err := w.cache.Save(sessionID, msgs); err != nil {
+	if err := w.saveTranscript(sessionID, msgs); err != nil {
 		if errors.Is(err, sessioncache.ErrTooLarge) {
 			// No complete turn fits the bounds, so there is nothing safe
 			// to cache. Retrying would only re-encode the same oversized
@@ -172,6 +172,15 @@ func (w *ACPWorkspace) flushTranscript(sessionID string) {
 		return
 	}
 	w.finishTranscriptFlush(sessionID, gen)
+}
+
+// saveTranscript writes one snapshot through the optional test hook and falls
+// back to the cache store in production.
+func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message) error {
+	if w.cacheSave != nil {
+		return w.cacheSave(sessionID, msgs)
+	}
+	return w.cache.Save(sessionID, msgs)
 }
 
 // clearTranscriptDirty drops a session's dirty marker only when no newer
