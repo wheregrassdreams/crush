@@ -450,9 +450,9 @@ func (c *Commands) defaultCommands() []ListItem {
 	// separate: before the agent advertises anything, an empty "Agent
 	// Commands" heading and an explanatory hint are just noise.
 	commands := []ListItem{}
-	if len(c.agentCommands) > 0 {
+	if agentItems := c.agentCommandItems(); len(agentItems) > 0 {
 		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_agent", "Agent Commands"))
-		for _, item := range c.agentCommandItems() {
+		for _, item := range agentItems {
 			commands = append(commands, item)
 		}
 		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
@@ -582,9 +582,11 @@ func (c *Commands) defaultCommands() []ListItem {
 }
 
 // agentCommandItems builds the palette rows for the agent-advertised
-// commands. They are grouped by kind: skills (a flavor-declared prefix) and
-// plain agent commands. Only the display name loses the prefix; the inserted
-// text keeps the exact advertised name, because the agent executes it.
+// commands. Plain agent commands share the unified row style with the rest of
+// the palette, so they carry no inner heading; skills (a flavor-declared
+// prefix) are the only agent subgroup, marked by a Skills heading. Only the
+// display name loses the prefix; the inserted text keeps the exact advertised
+// name, because the agent executes it.
 func (c *Commands) agentCommandItems() []*CommandItem {
 	items := make([]*CommandItem, 0, len(c.agentCommands))
 	group := ""
@@ -593,12 +595,14 @@ func (c *Commands) agentCommandItems() []*CommandItem {
 			continue
 		}
 		display := cmd.Name
-		label := "Agent commands"
+		label := ""
 		badge := ""
 		if prefix := c.skillPrefix; prefix != "" && strings.HasPrefix(cmd.Name, prefix) {
 			if stripped := strings.TrimPrefix(cmd.Name, prefix); stripped != "" {
 				display = stripped
 				label = "Skills"
+				// Kept for filtering only; the Skills eyebrow marks the group
+				// and the row never renders an info-column badge.
 				badge = "skill"
 			}
 		}
@@ -624,10 +628,12 @@ func (c *Commands) agentCommandItems() []*CommandItem {
 		if desc != "" {
 			item = item.WithDescription(desc)
 		}
-		// A heading opens each contiguous group, keeping the list flat
-		// while still separating skills from ordinary commands.
+		// Only an actual subgroup opens with a heading; a heading opens each
+		// contiguous Skills run, keeping the list flat.
 		if label != group {
-			item = item.WithGroup(label)
+			if label != "" {
+				item = item.WithGroup(label)
+			}
 			group = label
 		}
 		items = append(items, item)

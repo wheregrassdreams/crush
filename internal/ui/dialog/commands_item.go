@@ -17,7 +17,8 @@ type CommandItem struct {
 	title       string
 	shortcut    string
 	description string
-	// badge labels the item's group in the info column, e.g. "skill".
+	// badge is search-only metadata for the item's group, e.g. "skill".
+	// It is never rendered in the info column so rows share one visual style.
 	badge string
 	// group is an optional heading rendered above this item. It is set on
 	// the first item of each agent-command group only.
@@ -59,8 +60,8 @@ func (c *CommandItem) WithDescription(desc string) *CommandItem {
 	return c
 }
 
-// WithBadge sets the short label shown in the item's info column, such as
-// "skill". It stays visible when the shortcut column is hidden for width.
+// WithBadge sets search-only metadata for the item's group, such as "skill".
+// The badge participates in filtering but is never rendered in the row.
 func (c *CommandItem) WithBadge(badge string) *CommandItem {
 	c.badge = badge
 	return c
@@ -81,6 +82,9 @@ func (c *CommandItem) Filter() string {
 	}
 	if c.badge != "" {
 		base += " " + c.badge
+	}
+	if c.group != "" {
+		base += " " + c.group
 	}
 	if c.description != "" {
 		base = base + " " + c.description
@@ -139,15 +143,10 @@ func (c *CommandItem) Shortcut() string {
 	return c.shortcut
 }
 
-// InfoText implements infoColumnItem; the command shortcut is its info,
-// with a badge (e.g. "skill") taking precedence when both exist.
+// InfoText implements infoColumnItem; the command shortcut is its only info,
+// so agent and client rows share the same info column. Badges are never
+// rendered.
 func (c *CommandItem) InfoText() string {
-	if c.badge != "" && c.shortcut != "" {
-		return c.badge + " " + c.shortcut
-	}
-	if c.badge != "" {
-		return c.badge
-	}
 	return c.shortcut
 }
 
@@ -176,10 +175,7 @@ func (c *CommandItem) Render(width int) string {
 	}
 	shortcut := c.InfoText()
 	if c.hideInfo {
-		// The badge is still the one thing worth keeping: it tells the
-		// reader this row is a skill even when the info column is too
-		// narrow for shortcut hints.
-		shortcut = c.badge
+		shortcut = ""
 	}
 	rendered := renderItem(styles, c.title, shortcut, c.focused, hovered, width, c.cache, &c.m)
 	if c.description != "" {

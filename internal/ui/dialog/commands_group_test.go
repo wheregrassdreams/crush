@@ -81,6 +81,10 @@ func TestCommandsPaletteGroupsAgentCommands(t *testing.T) {
 	rendered := dialogText(d)
 	require.Contains(t, rendered, "Agent Commands")
 	require.Contains(t, rendered, "Client Commands")
+	require.NotContains(t, rendered, "Agent commands",
+		"plain agent rows must not repeat the section as an inner heading")
+	require.Equal(t, 1, strings.Count(rendered, "Agent Commands"),
+		"the Agent Commands eyebrow renders once")
 	require.Contains(t, rendered, "/review")
 	require.Contains(t, rendered, "Review the current diff · paths or refs")
 	require.Contains(t, rendered, "/test")
@@ -206,6 +210,7 @@ func TestCommandsPaletteEmptyAgentSectionHidden(t *testing.T) {
 	d := newGroupedCommands(t, nil, false, false)
 	rendered := dialogText(d)
 	require.NotContains(t, rendered, "Agent Commands")
+	require.NotContains(t, rendered, "Agent commands")
 	require.NotContains(t, rendered, "Agent commands appear after the first message.")
 	require.NotContains(t, rendered, "Client Commands")
 	require.Contains(t, rendered, "New Session")
