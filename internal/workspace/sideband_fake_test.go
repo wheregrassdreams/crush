@@ -51,7 +51,6 @@ type wsFakeSideband struct {
 	permissionCurrentCalls  []string
 	permissionSetCalls      []map[string]any
 	permissionSetErr        *wsFakeSidebandRPCError
-
 	subagentMu              sync.Mutex
 	subagentListFn          func(parentSessionID string) ([]any, *wsFakeSidebandRPCError)
 	subagentTranscriptFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
@@ -65,6 +64,16 @@ type wsFakeSideband struct {
 	compactionMu           sync.Mutex
 	compactionSummaryFn    func(sessionID string) (any, *wsFakeSidebandRPCError)
 	compactionSummaryCalls []string
+
+	sessionsMu                 sync.Mutex
+	sessionsListFn             func() ([]map[string]any, *wsFakeSidebandRPCError)
+	sessionsMetadataFn         func(sessionIDs []string) ([]map[string]any, *wsFakeSidebandRPCError)
+	sessionsRenameFn           func(sessionID, title string) (map[string]any, *wsFakeSidebandRPCError)
+	sessionsTranscriptFn       func(params map[string]any) (map[string]any, *wsFakeSidebandRPCError)
+	sessionsListRequests       []map[string]any
+	sessionsMetadataRequests   []map[string]any
+	sessionsRenameRequests     []map[string]any
+	sessionsTranscriptRequests []map[string]any
 }
 
 type wsFakeCommandExecute struct {
@@ -137,6 +146,19 @@ func defaultWSFakeFeatures() map[string]any {
 				"approval/request",
 			},
 			"services":          []string{"permissionPresets", "approval"},
+			"servicesAvailable": true,
+		},
+		"sessions": map[string]any{
+			"version": 1,
+			"state":   "ready",
+			"methods": []string{
+				"sessions.list",
+				"sessions.metadata",
+				"sessions.rename",
+				"sessions.transcript",
+				"sessions/updated",
+			},
+			"services":          []string{"sessions", "sessionQuery", "sessionTitle"},
 			"servicesAvailable": true,
 		},
 	}
@@ -366,8 +388,9 @@ func (s *wsFakeSideband) supportedChannels() []string {
 		"jobs":           "jobs",
 		"subagents":      "subagents",
 		"compaction":     "compaction",
+		"session-meta":   "sessions",
 	}
-	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction"}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta"}
 	var supported []string
 	for _, channel := range order {
 		feature, ok := s.features[featuresForChannel[channel]]
@@ -567,6 +590,183 @@ func (s *wsFakeSideband) permissionCurrentRequests() []string {
 	s.permissionMu.Lock()
 	defer s.permissionMu.Unlock()
 	return append([]string(nil), s.permissionCurrentCalls...)
+}
+
+func (s *wsFakeSideband) setSessionsList(fn func() ([]map[string]any, *wsFakeSidebandRPCError)) {
+	s.sessionsMu.Lock()
+	s.sessionsListFn = fn
+	s.sessionsMu.Unlock()
+}
+
+func (s *wsFakeSideband) setSessionsMetadata(fn func(sessionIDs []string) ([]map[string]any, *wsFakeSidebandRPCError)) {
+	s.sessionsMu.Lock()
+	s.sessionsMetadataFn = fn
+	s.sessionsMu.Unlock()
+}
+
+func (s *wsFakeSideband) setSessionsRename(fn func(sessionID, title string) (map[string]any, *wsFakeSidebandRPCError)) {
+	s.sessionsMu.Lock()
+	s.sessionsRenameFn = fn
+	s.sessionsMu.Unlock()
+}
+
+func (s *wsFakeSideband) setSessionsTranscript(fn func(params map[string]any) (map[string]any, *wsFakeSidebandRPCError)) {
+	s.sessionsMu.Lock()
+	s.sessionsTranscriptFn = fn
+	s.sessionsMu.Unlock()
+}
+
+func (s *wsFakeSideband) sessionsListRequestsSnapshot() []map[string]any {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return cloneFakeMaps(s.sessionsListRequests)
+}
+
+func (s *wsFakeSideband) sessionsMetadataRequestsSnapshot() []map[string]any {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return cloneFakeMaps(s.sessionsMetadataRequests)
+}
+
+func (s *wsFakeSideband) sessionsRenameRequestsSnapshot() []map[string]any {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return cloneFakeMaps(s.sessionsRenameRequests)
+}
+
+func (s *wsFakeSideband) sessionsTranscriptRequestsSnapshot() []map[string]any {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return cloneFakeMaps(s.sessionsTranscriptRequests)
+}
+
+func (s *wsFakeSideband) handleSessionsRequest(c *wsFakeSidebandConn, id json.RawMessage, method string, params json.RawMessage) bool {
+	requestParams := map[string]any{}
+	if len(params) > 0 && string(params) != "null" {
+		_ = json.Unmarshal(params, &requestParams)
+	}
+	sendRPCError := func(rpcErr *wsFakeSidebandRPCError) {
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"error": map[string]any{
+				"code":    rpcErr.Code,
+				"message": rpcErr.Message,
+				"data":    rpcErr.Data,
+			},
+		})
+	}
+	switch method {
+	case "sessions.list", "sessions/list", "session/list":
+		s.sessionsMu.Lock()
+		s.sessionsListRequests = append(s.sessionsListRequests, cloneFakeMap(requestParams))
+		fn := s.sessionsListFn
+		s.sessionsMu.Unlock()
+		var sessions []map[string]any
+		if fn != nil {
+			var rpcErr *wsFakeSidebandRPCError
+			sessions, rpcErr = fn()
+			if rpcErr != nil {
+				sendRPCError(rpcErr)
+				return true
+			}
+		}
+		if sessions == nil {
+			sessions = []map[string]any{}
+		}
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  map[string]any{"sessions": sessions},
+		})
+		return true
+	case "sessions.metadata", "sessions/metadata":
+		ids := []string{}
+		if raw, ok := requestParams["sessionIds"].([]any); ok {
+			for _, item := range raw {
+				if value, ok := item.(string); ok {
+					ids = append(ids, value)
+				}
+			}
+		}
+		if single, ok := requestParams["sessionId"].(string); ok && single != "" {
+			ids = append(ids, single)
+		}
+		s.sessionsMu.Lock()
+		s.sessionsMetadataRequests = append(s.sessionsMetadataRequests, cloneFakeMap(requestParams))
+		fn := s.sessionsMetadataFn
+		s.sessionsMu.Unlock()
+		var sessions []map[string]any
+		if fn != nil {
+			var rpcErr *wsFakeSidebandRPCError
+			sessions, rpcErr = fn(ids)
+			if rpcErr != nil {
+				sendRPCError(rpcErr)
+				return true
+			}
+		}
+		if sessions == nil {
+			sessions = []map[string]any{}
+		}
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  map[string]any{"sessions": sessions},
+		})
+		return true
+	case "sessions.rename", "sessions/rename", "session/rename":
+		sessionID, _ := requestParams["sessionId"].(string)
+		title, _ := requestParams["title"].(string)
+		s.sessionsMu.Lock()
+		s.sessionsRenameRequests = append(s.sessionsRenameRequests, cloneFakeMap(requestParams))
+		fn := s.sessionsRenameFn
+		s.sessionsMu.Unlock()
+		if fn == nil {
+			sendRPCError(&wsFakeSidebandRPCError{Code: -32601, Message: "Method not found: " + method})
+			return true
+		}
+		result, rpcErr := fn(sessionID, title)
+		if rpcErr != nil {
+			sendRPCError(rpcErr)
+			return true
+		}
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  result,
+		})
+		return true
+	case "sessions.transcript", "sessions/transcript", "session/transcript":
+		sessionID, _ := requestParams["sessionId"].(string)
+		s.sessionsMu.Lock()
+		s.sessionsTranscriptRequests = append(s.sessionsTranscriptRequests, cloneFakeMap(requestParams))
+		fn := s.sessionsTranscriptFn
+		s.sessionsMu.Unlock()
+		var result map[string]any
+		if fn != nil {
+			var rpcErr *wsFakeSidebandRPCError
+			result, rpcErr = fn(cloneFakeMap(requestParams))
+			if rpcErr != nil {
+				sendRPCError(rpcErr)
+				return true
+			}
+		}
+		if result == nil {
+			result = map[string]any{
+				"sessionId": sessionID,
+				"cursor":    -1,
+				"events":    []any{},
+				"hasMore":   false,
+			}
+		}
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  result,
+		})
+		return true
+	}
+	return false
 }
 
 func (s *wsFakeSideband) handlePermissionRequest(c *wsFakeSidebandConn, id json.RawMessage, method string, params json.RawMessage) bool {
@@ -1087,6 +1287,9 @@ func (c *wsFakeSidebandConn) serve() {
 			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {
+				if c.server.handleSessionsRequest(c, env.ID, env.Method, env.Params) {
+					continue
+				}
 				if c.server.handlePermissionRequest(c, env.ID, env.Method, env.Params) {
 					continue
 				}
@@ -1179,4 +1382,8 @@ func (c *wsFakeSidebandConn) pushPermissionChanged(state map[string]any) error {
 
 func (c *wsFakeSidebandConn) pushApprovalRequest(params map[string]any) error {
 	return c.notify("approval/request", params)
+}
+
+func (c *wsFakeSidebandConn) pushSessionUpdated(params map[string]any) error {
+	return c.notify("sessions/updated", params)
 }

@@ -188,6 +188,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 		sidebandJobsChannel,
 		sidebandSubagentsChannel,
 		sidebandCompactionChannel,
+		sidebandSessionsChannel,
 	}
 	for {
 		opts := sideband.Options{
@@ -202,6 +203,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 				sidebandJobsFeature,
 				sidebandSubagentsFeature,
 				sidebandCompactionFeature,
+				sidebandSessionsFeature,
 			},
 			RequiredFeatures:           []string{"streaming", "session-events"},
 			Sessions:                   []string{"*"},
@@ -320,6 +322,9 @@ func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
 		go w.refreshLoadedSidebandCompaction()
 	} else {
 		w.clearSidebandCompaction()
+	}
+	if sidebandSessionsAvailableFor(client) {
+		go w.refreshSidebandSessionsOnAttach(client)
 	}
 }
 

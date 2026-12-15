@@ -23,18 +23,19 @@ func newSidebandStreamWorkspace(t *testing.T) *ACPWorkspace {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &ACPWorkspace{
-		ctx:         ctx,
-		cancel:      cancel,
-		events:      make(chan tea.Msg, 512),
-		messages:    make(map[string][]message.Message),
-		replay:      make(map[string]bool),
-		activeTurns: make(map[string][]*activeTurn),
-		options:     make(map[string][]acpsdk.SessionConfigOption),
-		sessions:    make(map[string]session.Session),
-		loaded:      make(map[string]bool),
-		files:       make(map[string]map[string]modifiedFile),
-		modes:       make(map[string]string),
-		sessionIO:   &fakeSessionIO{},
+		ctx:           ctx,
+		cancel:        cancel,
+		events:        make(chan tea.Msg, 512),
+		messages:      make(map[string][]message.Message),
+		replay:        make(map[string]bool),
+		activeTurns:   make(map[string][]*activeTurn),
+		options:       make(map[string][]acpsdk.SessionConfigOption),
+		sessions:      make(map[string]session.Session),
+		loaded:        make(map[string]bool),
+		files:         make(map[string]map[string]modifiedFile),
+		modes:         make(map[string]string),
+		sessionIO:     &fakeSessionIO{},
+		titleOverride: make(map[string]string),
 	}
 	t.Cleanup(func() {
 		cancel()

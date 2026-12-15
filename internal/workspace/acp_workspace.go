@@ -418,6 +418,11 @@ type ACPWorkspace struct {
 	sidebandCommandsObserved map[string]bool
 	sidebandCommandsGen      map[string]uint64
 
+	// sidebandSessionMu guards per-session sideband transcript bookkeeping
+	// used to decide whether a reconnect should attempt a snapshot refresh.
+	sidebandSessionMu   sync.Mutex
+	sidebandTranscripts map[string]sidebandTranscriptState
+
 	closeOnce sync.Once
 }
 
@@ -867,6 +872,10 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 // updated first so --continue resumes the newest one. Hidden sessions are
 // always skipped, even if the agent still lists them.
 func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, error) {
+	// Sideband metadata is folded first so ACP session/list remains
+	// authoritative for every field it reports; explicit local renames still
+	// win over both sources.
+	w.refreshSidebandSessionsBestEffort(ctx)
 	listErr := w.mergeAgentSessions(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -894,21 +903,46 @@ func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, err
 	return out, nil
 }
 
-// SaveSession persists a session title locally. The agent owns the rest.
-func (w *ACPWorkspace) SaveSession(_ context.Context, sess session.Session) (session.Session, error) {
+// SaveSession persists a session title. When the sideband sessions feature is
+// available and the title changed, the rename goes through sessions.rename and
+// the returned metadata is applied; a failure leaves local state untouched and
+// is returned to the caller as a user-visible error. Without the sideband the
+// existing local title override persistence remains the fallback.
+func (w *ACPWorkspace) SaveSession(ctx context.Context, sess session.Session) (session.Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.mu.Lock()
+	current, known := w.sessions[sess.ID]
+	w.mu.Unlock()
+	titleChanged := !known || strings.TrimSpace(sess.Title) != strings.TrimSpace(current.Title)
+	if titleChanged && strings.TrimSpace(sess.Title) != "" {
+		if client := w.sidebandSessionClient(); client != nil {
+			return w.renameSessionViaSideband(ctx, client, sess, sess.Title)
+		}
+	}
+	return w.saveSessionLocally(sess), nil
+}
+
+// saveSessionLocally implements the local title persistence fallback used
+// when the sideband is absent or unavailable.
+func (w *ACPWorkspace) saveSessionLocally(sess session.Session) session.Session {
 	sess.UpdatedAt = time.Now().Unix()
 	w.mu.Lock()
 	w.sessions[sess.ID] = sess
 	// A local rename wins over the title the agent reports later.
 	if title := strings.TrimSpace(sess.Title); title != "" {
+		if w.titleOverride == nil {
+			w.titleOverride = make(map[string]string)
+		}
 		w.titleOverride[sess.ID] = title
-	} else {
+	} else if w.titleOverride != nil {
 		delete(w.titleOverride, sess.ID)
 	}
 	titles := w.sessionTitlesLocked()
 	w.mu.Unlock()
 	w.persistSessionTitles(titles)
-	return sess, nil
+	return sess
 }
 
 // rememberPromptTitle names a session from its first prompt. ACP has no
@@ -1110,6 +1144,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.forgetSidebandJobs(sessionID)
 	w.forgetSidebandSubagents(sessionID)
 	w.forgetSidebandCompaction(sessionID)
+	w.forgetSidebandSession(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
 	case deleteErr != nil:
@@ -3775,13 +3810,35 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		// in-memory transcript can then never delete the only copy first.
 		w.ensureCacheWritable(sessionID)
 		cached, cachedTurns, cachedItems := w.cachedSnapshot(sessionID)
-		w.mu.Lock()
-		w.messages[sessionID] = cached
-		w.setTurnStartsLocked(sessionID, cached, cachedTurns)
-		w.setItemsLocked(sessionID, cachedItems, cached)
-		delete(w.files, sessionID)
-		w.loaded[sessionID] = true
-		w.mu.Unlock()
+		sidebandLoaded := false
+		if len(cached) == 0 {
+			if client := w.sidebandSessionClient(); client != nil {
+				w.refreshSidebandSessionMetadataBestEffort(loadCtx, client, sessionID)
+				fetchCtx, fetchCancel := context.WithTimeout(loadCtx, sidebandTranscriptRefreshTimeout)
+				events, partial, cursor, fetchErr := w.fetchSidebandTranscript(fetchCtx, client, sessionID)
+				fetchCancel()
+				if fetchErr != nil {
+					if !sidebandSessionCallQuiet(fetchErr) {
+						slog.Debug("Sideband transcript unavailable; opening without history",
+							"sessionId", sessionID, "error", fetchErr)
+					}
+				} else if w.sidebandClientActive(client) && sidebandTranscriptRenderable(events) {
+					if count, ok := w.loadSidebandTranscript(sessionID, events, false); ok {
+						w.setSidebandTranscriptState(sessionID, partial, cursor, count)
+						sidebandLoaded = true
+					}
+				}
+			}
+		}
+		if !sidebandLoaded {
+			w.mu.Lock()
+			w.messages[sessionID] = cached
+			w.setTurnStartsLocked(sessionID, cached, cachedTurns)
+			w.setItemsLocked(sessionID, cachedItems, cached)
+			delete(w.files, sessionID)
+			w.loaded[sessionID] = true
+			w.mu.Unlock()
+		}
 		w.applyConfigOptions(sessionID, resp.ConfigOptions)
 		if resp.Modes != nil {
 			w.mu.Lock()

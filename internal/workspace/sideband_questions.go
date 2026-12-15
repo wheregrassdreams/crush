@@ -163,6 +163,8 @@ func sidebandClientFeatureAvailable(client *sideband.Client, feature string) boo
 		channel = sidebandSubagentsChannel
 	case sidebandCompactionFeature:
 		channel = sidebandCompactionChannel
+	case sidebandSessionsFeature:
+		channel = sidebandSessionsChannel
 	}
 	if channel != "" {
 		sub := client.SubscribeResult()
@@ -219,6 +221,8 @@ func (w *ACPWorkspace) handleSidebandNotification(method string, params json.Raw
 		w.handleSidebandCompactionUpdate(params)
 	case sidebandCompactionSummaryChunkMethod:
 		w.handleSidebandCompactionSummaryChunk(params)
+	case sidebandSessionsUpdatedMethod:
+		w.handleSidebandSessionsUpdated(params)
 	case sidebandUserQuestionsResolvedMethod, sidebandUserQuestionsCancelledMethod:
 		var notification sidebandUserQuestionNotification
 		if err := json.Unmarshal(params, &notification); err != nil || notification.RequestID == "" {

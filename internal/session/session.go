@@ -89,4 +89,14 @@ type Session struct {
 	Channel          string
 	CreatedAt        int64
 	UpdatedAt        int64
+	// Running reports whether a live agent is currently running a turn for
+	// the session. It is advisory metadata from the sideband sessions feature.
+	Running bool
+	// Blank reports whether the durable log has no user/message event.
+	Blank bool
+	// Origin is the session origin reported by the sideband, currently only
+	// "subagent" when present. Ordinary sessions leave it empty.
+	Origin string
+	// Archived reports the sideband workspace archive state when reported.
+	Archived bool
 }
