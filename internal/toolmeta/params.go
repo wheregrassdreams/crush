@@ -141,12 +141,17 @@ func (p *QuestionParams) UnmarshalJSON(data []byte) error {
 
 // QuestionItem is a single question from the tool input.
 type QuestionItem struct {
+	// ID is the stable DSH question id echoed in an ask_user_question
+	// answer. Legacy question-tool inputs leave it empty.
+	ID          string           `json:"id,omitempty"`
 	Label       string           `json:"label,omitempty" description:"Short tab header label (3 words max)."`
+	Header      string           `json:"header,omitempty"` // DSH alias for Label.
 	Type        string           `json:"type" description:"The type of question: yes_no, single_choice, multi_choice, or free_text"`
 	Question    string           `json:"question" description:"The question text"`
 	Description string           `json:"description" description:"Required markdown description shown below the question"`
 	Choices     []QuestionChoice `json:"choices,omitempty" description:"List of choices"`
 	Options     []QuestionChoice `json:"options,omitempty"` // alias for Choices
+	MultiSelect bool             `json:"multi_select,omitempty"`
 }
 
 // GetChoices returns choices, preferring the Choices field over Options.

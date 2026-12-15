@@ -59,7 +59,7 @@ func (q *QuestionToolRenderContext) RenderTool(sty *styles.Styles, width int, op
 		return header
 	}
 
-	body := formatQuestionAnswers(sty, opts.Result, cappedWidth-toolBodyLeftPaddingTotal)
+	body := formatQuestionAnswersForTool(sty, params, opts.Result, cappedWidth-toolBodyLeftPaddingTotal)
 	if body == "" {
 		return header
 	}
@@ -74,22 +74,18 @@ func questionSummary(params tools.QuestionParams) string {
 		return ""
 	}
 	if n == 1 {
-		text := params.Questions[0].Question
-		if len(text) > 60 {
-			text = text[:59] + "…"
-		}
-		return text
+		return ansi.Truncate(params.Questions[0].Question, 60, "…")
 	}
-	first := params.Questions[0].Question
-	if len(first) > 40 {
-		first = first[:39] + "…"
-	}
+	first := ansi.Truncate(params.Questions[0].Question, 40, "…")
 	return fmt.Sprintf("%s (+%d more)", first, n-1)
 }
 
 // formatQuestionAnswers renders each question with its answer and notes
 // from the tool's structured metadata.
 func formatQuestionAnswers(sty *styles.Styles, result *message.ToolResult, width int) string {
+	if result == nil {
+		return ""
+	}
 	var meta tools.QuestionResponseMetadata
 	if err := json.Unmarshal([]byte(result.Metadata), &meta); err != nil {
 		// Results saved before the tool emitted metadata.
@@ -99,7 +95,12 @@ func formatQuestionAnswers(sty *styles.Styles, result *message.ToolResult, width
 		}
 		return strings.Join(lines, "\n")
 	}
+	return renderQuestionAnswers(sty, meta, width)
+}
 
+// renderQuestionAnswers renders structured questions and answers as one
+// native answer line per question with any attached notes.
+func renderQuestionAnswers(sty *styles.Styles, meta tools.QuestionResponseMetadata, width int) string {
 	var lines []string
 	for i, a := range meta.Answers {
 		var q question.Question
@@ -119,6 +120,147 @@ func formatQuestionAnswers(sty *styles.Styles, result *message.ToolResult, width
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// dshQuestionAnswer is one answer item in DSH ask_user_question's JSON tool
+// result. Selected holds option labels; Custom is the free-text answer.
+type dshQuestionAnswer struct {
+	ID       string   `json:"id"`
+	Selected []string `json:"selected"`
+	Custom   string   `json:"custom,omitempty"`
+}
+
+// dshQuestionResult is the JSON object DSH's ask_user_question tool stores as
+// its result content. A timed call can return Pending instead of Answers.
+type dshQuestionResult struct {
+	Answers []dshQuestionAnswer `json:"answers"`
+	Pending bool                `json:"pending,omitempty"`
+}
+
+// formatQuestionAnswersForTool prefers structured result metadata. DSH's
+// ask_user_question tool has no metadata part, so its JSON result is decoded
+// against the questions from the tool input to render the same native card
+// instead of raw JSON.
+func formatQuestionAnswersForTool(sty *styles.Styles, params tools.QuestionParams, result *message.ToolResult, width int) string {
+	if result == nil {
+		return ""
+	}
+	if strings.TrimSpace(result.Metadata) != "" {
+		return formatQuestionAnswers(sty, result, width)
+	}
+	parsed, ok := parseDSHQuestionResult(result.Content)
+	if !ok {
+		return formatQuestionAnswers(sty, result, width)
+	}
+	if parsed.Pending && len(parsed.Answers) == 0 {
+		return sty.Tool.TodoStatusNote.Render(ansi.Truncate("Waiting for the user's answer…", width, "…"))
+	}
+	meta, ok := dshQuestionResponseMetadata(params, parsed.Answers)
+	if !ok {
+		return formatQuestionAnswers(sty, result, width)
+	}
+	return renderQuestionAnswers(sty, meta, width)
+}
+
+// parseDSHQuestionResult decodes DSH's ask_user_question JSON result. Other
+// plain-text results (errors, cancelled calls) are rejected so they keep the
+// existing text fallback.
+func parseDSHQuestionResult(content string) (dshQuestionResult, bool) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return dshQuestionResult{}, false
+	}
+	var parsed dshQuestionResult
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return dshQuestionResult{}, false
+	}
+	if parsed.Answers == nil && !parsed.Pending {
+		return dshQuestionResult{}, false
+	}
+	return parsed, true
+}
+
+// dshQuestionResponseMetadata maps DSH's label-based answers onto the native
+// question/answer metadata shape using the question input for text and
+// choices.
+func dshQuestionResponseMetadata(params tools.QuestionParams, answers []dshQuestionAnswer) (tools.QuestionResponseMetadata, bool) {
+	if len(answers) == 0 {
+		return tools.QuestionResponseMetadata{}, false
+	}
+	meta := tools.QuestionResponseMetadata{
+		Questions: make([]question.Question, 0, len(answers)),
+		Answers:   make([]question.Answer, 0, len(answers)),
+	}
+	used := make(map[int]bool, len(answers))
+	for i, answer := range answers {
+		idx := dshAnswerQuestionIndex(params.Questions, answer.ID, i, used)
+		var item tools.QuestionItem
+		if idx >= 0 {
+			item = params.Questions[idx]
+			used[idx] = true
+		}
+		q := questionFromItem(item)
+		q.ID = answer.ID
+		meta.Questions = append(meta.Questions, q)
+		meta.Answers = append(meta.Answers, question.Answer{
+			QuestionID:  answer.ID,
+			SelectedIDs: append([]string(nil), answer.Selected...),
+			FillInText:  answer.Custom,
+		})
+	}
+	return meta, true
+}
+
+// dshAnswerQuestionIndex matches an answer id to its question, falling back to
+// positional order for older tool inputs without ids.
+func dshAnswerQuestionIndex(items []tools.QuestionItem, id string, fallback int, used map[int]bool) int {
+	if id != "" {
+		for i, item := range items {
+			if item.ID == id && !used[i] {
+				return i
+			}
+		}
+	}
+	if fallback >= 0 && fallback < len(items) && !used[fallback] {
+		return fallback
+	}
+	for i := range items {
+		if !used[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+// questionFromItem converts a tool input question into the UI question model.
+// DSH options carry labels and optional descriptions but no separate ids, so
+// the label doubles as the choice id echoed by the tool result.
+func questionFromItem(item tools.QuestionItem) question.Question {
+	label := item.Label
+	if label == "" {
+		label = item.Header
+	}
+	q := question.Question{
+		ID:          item.ID,
+		Label:       label,
+		Text:        item.Question,
+		Description: item.Description,
+	}
+	if q.Text == "" {
+		q.Text = item.Header
+	}
+	for _, choice := range item.GetChoices() {
+		id := choice.ID
+		if id == "" {
+			id = choice.Label
+		}
+		q.Choices = append(q.Choices, question.Choice{
+			ID:          id,
+			Label:       choice.Label,
+			Description: choice.Description,
+		})
+	}
+	return q
 }
 
 // styleAnswer renders an answer on a single line.

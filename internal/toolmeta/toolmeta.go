@@ -27,6 +27,10 @@ const (
 	SourcegraphToolName = "sourcegraph"
 	TodosToolName       = "todos"
 	QuestionToolName    = "question"
+	// AskUserQuestionToolName is DSH's model-facing question tool. It uses
+	// the same native question dialog and transcript card as the legacy
+	// question tool, with DSH's tool-schema shapes.
+	AskUserQuestionToolName = "ask_user_question"
 
 	// BashNoOutput is the result content the bash tool returns for a
 	// command that printed nothing.

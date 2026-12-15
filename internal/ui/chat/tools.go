@@ -377,7 +377,7 @@ func NewToolMessageItem(
 		item = NewWebSearchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.TodosToolName:
 		item = NewTodosToolMessageItem(sty, toolCall, result, canceled)
-	case tools.QuestionToolName:
+	case tools.QuestionToolName, tools.AskUserQuestionToolName:
 		item = NewQuestionToolMessageItem(sty, toolCall, result, canceled)
 	default:
 		if strings.HasPrefix(toolCall.Name, "mcp_") {
