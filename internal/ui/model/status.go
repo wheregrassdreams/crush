@@ -80,10 +80,12 @@ type helpHintActioner interface {
 	HelpHintAction(key.Binding) helpHintAction
 }
 
-// helpSegment is the screen column range of one short-help hint.
+// helpSegment is the screen column range of one short-help hint and the
+// key binding it renders, so pointer clicks can replay the same key.
 type helpSegment struct {
 	start, end int
 	action     helpHintAction
+	binding    key.Binding
 }
 
 // NewStatus creates a new status bar and help model.
@@ -248,6 +250,19 @@ func (s *Status) HelpActionAt(x, y int) helpHintAction {
 	return helpHintNone
 }
 
+// HelpBindingAt returns the key binding rendered by the short-help hint at
+// (x, y). Full help is a multi-column block without per-hint segments, so
+// it reports false and keeps its whole-bar behavior.
+func (s *Status) HelpBindingAt(x, y int) (key.Binding, bool) {
+	if s.helpArea.Empty() || !image.Pt(x, y).In(s.helpArea) || s.help.ShowAll {
+		return key.Binding{}, false
+	}
+	if i := s.helpSegmentAt(x); i >= 0 {
+		return s.helpSegments[i].binding, true
+	}
+	return key.Binding{}, false
+}
+
 // helpStyles returns the help model's styles, underlined while the pointer
 // is over the hints in full help mode. The affordance is applied here, at
 // the model's style level, rather than by re-wrapping the rendered help
@@ -321,9 +336,10 @@ func (s *Status) shortHelpLine() (string, []helpSegment) {
 			action = actioner.HelpHintAction(kb)
 		}
 		segs = append(segs, helpSegment{
-			start:  start,
-			end:    start + lipgloss.Width(item),
-			action: action,
+			start:   start,
+			end:     start + lipgloss.Width(item),
+			action:  action,
+			binding: kb,
 		})
 		total += w
 	}

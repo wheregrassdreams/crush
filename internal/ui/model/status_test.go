@@ -332,13 +332,16 @@ func TestStatusHelpHoverRepaints(t *testing.T) {
 	u.Update(tea.MouseMotionMsg(tea.Mouse{X: point.X, Y: max(0, area.Min.Y-1)}))
 	require.False(t, u.status.helpHovered, "leaving the help hints must clear the affordance")
 
-	// Re-entering and clicking a hint that has no pointer action must not
-	// invent an action: the help bar stays collapsed.
+	// Re-entering and clicking an actionable hint runs its own key action;
+	// it must not toggle the full help bar.
 	u.Update(tea.MouseMotionMsg(tea.Mouse{X: point.X, Y: point.Y}))
 	require.True(t, u.status.helpHovered)
-	require.Equal(t, helpHintNone, u.status.helpSegments[1].action)
+	binding, ok := u.status.HelpBindingAt(point.X, point.Y)
+	require.True(t, ok, "a hovered short-help hint must carry its key binding")
+	require.True(t, binding.Enabled())
+	require.Equal(t, segs[1].binding.Keys(), binding.Keys())
 	u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseLeft}))
-	require.False(t, u.status.ShowingAll(), "a hint with no action must not toggle help")
+	require.False(t, u.status.ShowingAll(), "clicking a hint must not toggle full help")
 }
 
 func TestStatusHelpHoverUnderlinesHintWithBadge(t *testing.T) {

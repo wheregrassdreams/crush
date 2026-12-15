@@ -4217,13 +4217,27 @@ func (m *UI) statusHelpRegion() image.Rectangle {
 	return rect
 }
 
-// clickStatusHelp runs the pointer action of the short-help hint under the
-// pointer. Hints with no action are consumed without inventing behavior.
+// clickStatusHelp executes the short-help hint under the pointer by
+// synthesizing the binding's key press and routing it through the key
+// handler, so focus and state logic is shared with the keyboard. Semantic
+// actions remain as a fallback for bindings whose key cannot be parsed.
 func (m *UI) clickStatusHelp(x, y int) tea.Cmd {
-	if m.status == nil {
+	if m.status == nil || m.dialog.HasDialogs() {
 		return nil
 	}
-	switch m.status.HelpActionAt(x, y) {
+	if m.status.ShowingAll() {
+		m.invalidateFrames()
+		return m.openHelpDialog()
+	}
+	binding, ok := m.status.HelpBindingAt(x, y)
+	if !ok {
+		return nil
+	}
+	if msg, ok := keyPressMsgFromBinding(binding); ok {
+		m.clearChatHover()
+		return m.handleKeyPressMsg(msg)
+	}
+	switch m.HelpHintAction(binding) {
 	case helpHintOpenHelp:
 		m.invalidateFrames()
 		return m.openHelpDialog()
@@ -4638,6 +4652,8 @@ func (m *UI) ShortHelp() []key.Binding {
 		commands.SetHelp("/ or ctrl+p", "commands")
 	}
 
+	// Show the focused context's own actions first, then shared controls,
+	// with quit and help always last.
 	switch m.state {
 	case uiInitialize:
 	case uiChat:
@@ -4659,36 +4675,43 @@ func (m *UI) ShortHelp() []key.Binding {
 			tab.SetHelp("tab", "focus editor")
 		}
 
-		binds = append(
-			binds,
-			tab,
-			k.ShiftTab,
-			commands,
-			k.Models,
-		)
-		if m.isCompact {
-			binds = append(binds, k.Chat.Details)
-		}
-
-		if m.canToggleSidebar() {
-			binds = append(binds, k.Chat.ToggleSidebar)
-		}
-
 		switch m.focus {
 		case uiFocusEditor:
 			binds = append(
 				binds,
+				tab,
 				k.Editor.Newline,
+				commands,
+				k.Models,
+				k.ShiftTab,
 			)
+			if m.canToggleSidebar() {
+				binds = append(binds, k.Chat.ToggleSidebar)
+			}
+			if m.isCompact {
+				binds = append(binds, k.Chat.Details)
+			}
 		case uiFocusSidebar:
 			binds = append(
 				binds,
+				tab,
 				k.Chat.UpDown,
 				k.Chat.FocusChat,
+				commands,
+				k.Models,
+				k.ShiftTab,
 			)
+			if m.canToggleSidebar() {
+				binds = append(binds, k.Chat.ToggleSidebar)
+			}
+			if m.isCompact {
+				binds = append(binds, k.Chat.Details)
+			}
 		case uiFocusMain:
 			binds = append(
 				binds,
+				tab,
+				k.Chat.Copy,
 				k.Chat.UpDown,
 				k.Chat.UpDownOneItem,
 				k.Chat.PageUp,
@@ -4696,10 +4719,35 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.FocusMessage,
 				k.Chat.Activate,
 				k.Chat.Actions,
-				k.Chat.Copy,
 			)
 			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
 				binds = append(binds, k.Chat.PillLeft)
+			}
+			binds = append(
+				binds,
+				k.ShiftTab,
+				commands,
+				k.Models,
+			)
+			if m.canToggleSidebar() {
+				binds = append(binds, k.Chat.ToggleSidebar)
+			}
+			if m.isCompact {
+				binds = append(binds, k.Chat.Details)
+			}
+		default:
+			binds = append(
+				binds,
+				tab,
+				k.ShiftTab,
+				commands,
+				k.Models,
+			)
+			if m.isCompact {
+				binds = append(binds, k.Chat.Details)
+			}
+			if m.canToggleSidebar() {
+				binds = append(binds, k.Chat.ToggleSidebar)
 			}
 		}
 	default:
@@ -4707,11 +4755,11 @@ func (m *UI) ShortHelp() []key.Binding {
 		// if m.session == nil {
 		// no session selected
 		binds = append(binds,
-			k.Tab,
-			commands,
-			k.ShiftTab,
-			k.Models,
+			tab,
 			k.Editor.Newline,
+			commands,
+			k.Models,
+			k.ShiftTab,
 		)
 	}
 

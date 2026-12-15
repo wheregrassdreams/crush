@@ -250,7 +250,8 @@ func TestStatusDetailsHintClickTogglesDetails(t *testing.T) {
 	t.Parallel()
 
 	u := newFrameTestUI(t)
-	u.width, u.height = 100, 30
+	// Wide enough for every hint and short enough to stay in compact mode.
+	u.width, u.height = 360, 25
 	u.header = newHeader(u.com)
 	u.session = &session.Session{ID: "s1", Title: "Status details hint"}
 	u.updateLayoutAndSize()
@@ -264,16 +265,20 @@ func TestStatusDetailsHintClickTogglesDetails(t *testing.T) {
 	seg := u.status.helpSegments[idx]
 	require.Contains(t, chromeContentLine(u.View().Content, u.status.HelpArea().Min.Y), "ctrl+d")
 
-	// A hint with no action might exist before the details hint; clicking it
-	// must not toggle anything.
+	// Every visible hint carries its binding and a click on another hint
+	// runs that hint's action without opening details or toggling help.
 	for _, other := range u.status.helpSegments {
-		if other.action != helpHintNone {
+		require.True(t, other.binding.Enabled(), "every short-help segment must carry an enabled binding")
+		if other.binding.Help().Desc != "copy" {
 			continue
 		}
 		point := image.Pt((other.start+other.end)/2, u.status.HelpArea().Min.Y)
+		got, ok := u.status.HelpBindingAt(point.X, point.Y)
+		require.True(t, ok)
+		require.Equal(t, other.binding.Help(), got.Help())
 		u.Update(tea.MouseClickMsg(tea.Mouse{X: point.X, Y: point.Y, Button: tea.MouseLeft}))
-		require.False(t, u.detailsOpen, "a non-actionable hint must not open details")
-		require.False(t, u.status.ShowingAll(), "a non-actionable hint must not toggle help")
+		require.False(t, u.detailsOpen, "another hint must not open details")
+		require.False(t, u.status.ShowingAll(), "another hint must not toggle help")
 		break
 	}
 
