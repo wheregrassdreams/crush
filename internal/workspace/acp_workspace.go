@@ -3254,7 +3254,140 @@ func (w *ACPWorkspace) applyToolCall(sessionID string, call *acpsdk.SessionUpdat
 	}
 }
 
+// toolCallContentText folds standard tool_call_update content blocks into
+// result text. Text blocks keep their order and are joined with newlines;
+// images, audio, resources, terminals and diffs become compact text markers
+// so they are visible without crashing the fold. Diff paths are always kept.
+func toolCallContentText(content []acpsdk.ToolCallContent) string {
+	parts := make([]string, 0, len(content))
+	for _, item := range content {
+		switch {
+		case item.Content != nil:
+			parts = append(parts, contentBlockText(item.Content.Content)...)
+		case item.Diff != nil:
+			if path := strings.TrimSpace(item.Diff.Path); path != "" {
+				parts = append(parts, "diff: "+path)
+			}
+		case item.Terminal != nil:
+			if id := strings.TrimSpace(string(item.Terminal.TerminalId)); id != "" {
+				parts = append(parts, "terminal: "+id)
+			}
+		case item.Session != nil:
+			if id := strings.TrimSpace(string(item.Session.SessionId)); id != "" {
+				parts = append(parts, "session: "+id)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// contentBlockText renders one standard content block as result text. Empty
+// blocks produce nothing; non-text blocks use the same square-bracket
+// placeholders the tool result renderer uses for media.
+func contentBlockText(block acpsdk.ContentBlock) []string {
+	switch {
+	case block.Text != nil:
+		if block.Text.Text == "" {
+			return nil
+		}
+		return []string{block.Text.Text}
+	case block.Image != nil:
+		if mime := strings.TrimSpace(block.Image.MimeType); mime != "" {
+			return []string{"[Image: " + mime + "]"}
+		}
+		return []string{"[Image]"}
+	case block.Audio != nil:
+		if mime := strings.TrimSpace(block.Audio.MimeType); mime != "" {
+			return []string{"[Audio: " + mime + "]"}
+		}
+		return []string{"[Audio]"}
+	case block.ResourceLink != nil:
+		link := block.ResourceLink
+		switch {
+		case link.Name != "" && link.Uri != "":
+			return []string{link.Name + " (" + link.Uri + ")"}
+		case link.Uri != "":
+			return []string{link.Uri}
+		case link.Name != "":
+			return []string{link.Name}
+		}
+	case block.Resource != nil:
+		switch {
+		case block.Resource.Resource.TextResourceContents != nil:
+			if text := block.Resource.Resource.TextResourceContents.Text; text != "" {
+				return []string{text}
+			}
+		case block.Resource.Resource.BlobResourceContents != nil:
+			blob := block.Resource.Resource.BlobResourceContents
+			if blob.MimeType != nil {
+				if mime := strings.TrimSpace(*blob.MimeType); mime != "" {
+					return []string{"[Resource: " + mime + "]"}
+				}
+			}
+			return []string{"[Resource]"}
+		}
+	}
+	return nil
+}
+
+// toolCallUpdateOutput extracts the result text carried by one update. An
+// explicit RawOutput wins when present; otherwise standard content blocks are
+// folded into text. A status-less update that carries output is also treated
+// as final for older agents that never send a terminal status.
+func toolCallUpdateOutput(update *acpsdk.SessionToolCallUpdate) (string, bool) {
+	if raw, ok := update.RawOutput.Value(); ok && len(raw) > 0 {
+		return string(raw), true
+	}
+	content, ok := update.Content.Value()
+	if !ok {
+		return "", false
+	}
+	text := toolCallContentText(content)
+	if text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+// toolCallUpdateStatus reads the optional status patch, treating an empty
+// string as unset.
+func toolCallUpdateStatus(update *acpsdk.SessionToolCallUpdate) (acpsdk.ToolCallStatus, bool) {
+	status, ok := update.Status.Value()
+	if !ok || strings.TrimSpace(string(status)) == "" {
+		return "", false
+	}
+	return status, true
+}
+
+// isTerminalToolCallStatus reports whether a status ends a tool call.
+func isTerminalToolCallStatus(status acpsdk.ToolCallStatus) bool {
+	switch strings.ToLower(strings.TrimSpace(string(status))) {
+	case "completed", "failed", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+// isFailedToolCallStatus reports whether a status is a failure.
+func isFailedToolCallStatus(status acpsdk.ToolCallStatus) bool {
+	return strings.EqualFold(strings.TrimSpace(string(status)), "failed")
+}
+
+// isCancelledToolCallStatus reports whether a status is a cancellation.
+func isCancelledToolCallStatus(status acpsdk.ToolCallStatus) bool {
+	switch strings.ToLower(strings.TrimSpace(string(status))) {
+	case "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.SessionToolCallUpdate, emit bool) {
+	if update == nil {
+		return
+	}
 	// tool_call_update is where most agents send the diff and the final
 	// locations, so fold them in before the message bookkeeping; the update
 	// is still a file change when the call has no message to attach to.
@@ -3275,6 +3408,17 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	filesChanged := emit && w.recordToolCallFiles(sessionID, kind, locations, content)
 
 	id := string(update.ToolCallId)
+	output, hasOutput := toolCallUpdateOutput(update)
+	status, hasStatus := toolCallUpdateStatus(update)
+	terminal := hasStatus && isTerminalToolCallStatus(status)
+	if !hasStatus && hasOutput {
+		// Legacy agents report the final output on a status-less update.
+		// Treat that as terminal so their result is not left pending.
+		terminal = true
+	}
+	failed := hasStatus && isFailedToolCallStatus(status)
+	cancelled := hasStatus && isCancelledToolCallStatus(status)
+
 	w.mu.Lock()
 	// The update belongs to the message that owns the call. A conclusion
 	// message split off after the tools finished is newer, so it must not
@@ -3295,33 +3439,95 @@ func (w *ACPWorkspace) applyToolCallUpdate(sessionID string, update *acpsdk.Sess
 	}
 	msg := &w.messages[sessionID][idx]
 	var name string
-	var isError bool
-	out := ""
-	if raw, ok := update.RawOutput.Value(); ok && len(raw) > 0 {
-		out = string(raw)
-	}
+	changed := false
+	resultIdx := -1
 	for i, part := range msg.Parts {
-		if tc, ok := part.(message.ToolCall); ok && tc.ID == id {
-			tc.Finished = true
-			msg.Parts[i] = tc
-			name = tc.Name
+		switch p := part.(type) {
+		case message.ToolCall:
+			if p.ID != id {
+				continue
+			}
+			name = p.Name
+			if terminal && !p.Finished {
+				p.Finished = true
+				msg.Parts[i] = p
+				changed = true
+			}
+		case message.ToolResult:
+			if p.ToolCallID == id && resultIdx < 0 {
+				resultIdx = i
+			}
 		}
 	}
 	if name == "" {
-		if v, ok := update.Title.Value(); ok {
-			name = v
+		if v, ok := update.Name.Value(); ok && strings.TrimSpace(v) != "" {
+			name = strings.TrimSpace(v)
 		}
 	}
-	if v, ok := update.Status.Value(); ok && strings.Contains(strings.ToLower(string(v)), "fail") {
-		isError = true
+	if name == "" {
+		if v, ok := update.Title.Value(); ok && strings.TrimSpace(v) != "" {
+			name = strings.TrimSpace(v)
+		}
 	}
-	msg.Parts = append(msg.Parts, message.ToolResult{
-		ToolCallID:   id,
-		Name:         name,
-		Content:      out,
-		IsError:      isError,
-		FinishedAtMs: time.Now().UnixMilli(),
-	})
+	if resultIdx < 0 && !terminal && !hasOutput {
+		// Metadata-only progress update: leave the card running without
+		// creating an empty result part.
+		w.mu.Unlock()
+		if filesChanged {
+			w.emitFileChanges(sessionID)
+		}
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	var result message.ToolResult
+	if resultIdx >= 0 {
+		result = msg.Parts[resultIdx].(message.ToolResult)
+	}
+	before := result
+	if result.ToolCallID == "" {
+		result.ToolCallID = id
+	}
+	if name != "" {
+		result.Name = name
+	}
+	// Fold the latest output into the result even while a streaming agent
+	// is still in progress, but only a terminal status (or a status-less
+	// legacy update carrying output) finishes the call and stamps
+	// FinishedAtMs.
+	if hasOutput {
+		result.Content = output
+	}
+	if terminal {
+		if hasStatus {
+			result.IsError = failed || cancelled
+		}
+		if cancelled && result.Content == "" {
+			// message.ToolResult has no dedicated cancelled state; use the
+			// existing "User cancelled" convention so the card renders as an
+			// interruption instead of an empty success.
+			result.Content = "User cancelled"
+		}
+		if result.FinishedAtMs == 0 {
+			result.FinishedAtMs = now
+		}
+	}
+	if resultIdx >= 0 {
+		if result != before {
+			msg.Parts[resultIdx] = result
+			changed = true
+		}
+	} else {
+		msg.Parts = append(msg.Parts, result)
+		changed = true
+	}
+	if !changed {
+		w.mu.Unlock()
+		if filesChanged {
+			w.emitFileChanges(sessionID)
+		}
+		return
+	}
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()
