@@ -29,9 +29,20 @@ type MultiChoice struct {
 // NewMultiChoice creates a new inline multi-choice component.
 func NewMultiChoice(sty *styles.Styles, req question.Question) *MultiChoice {
 	cl := newChoiceList(sty, req)
+	selected := make(map[int]bool)
+	if len(req.DefaultValues) > 0 {
+		for i, ch := range req.Choices {
+			for _, want := range req.DefaultValues {
+				if ch.ID == want {
+					selected[i] = true
+					break
+				}
+			}
+		}
+	}
 	return &MultiChoice{
 		choiceList: cl,
-		selected:   make(map[int]bool),
+		selected:   selected,
 		keyToggle:  key.NewBinding(key.WithKeys(" ", "space"), key.WithHelp("space", "toggle")),
 		keyDone:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "done")),
 	}

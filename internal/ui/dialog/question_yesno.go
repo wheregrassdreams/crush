@@ -3,6 +3,7 @@ package dialog
 import (
 	"image"
 	"maps"
+	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -38,10 +39,16 @@ type YesNo struct {
 
 // NewYesNo creates a new inline yes/no question component.
 func NewYesNo(sty *styles.Styles, req question.Question) *YesNo {
+	selectedNo := true
+	if raw := strings.TrimSpace(req.DefaultText); raw != "" {
+		if yes, err := strconv.ParseBool(raw); err == nil {
+			selectedNo = !yes
+		}
+	}
 	return &YesNo{
 		questionEditor: newQuestionEditor(sty),
 		Request:        req,
-		selectedNo:     true, // Default to "No" for safety.
+		selectedNo:     selectedNo,
 		keyLeftRight:   key.NewBinding(key.WithKeys("left", "right", "h", "l"), key.WithHelp("←/→", "switch")),
 		keyEnter:       key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "confirm")),
 		keyYes:         key.NewBinding(key.WithKeys("y", "Y"), key.WithHelp("y", "yes")),

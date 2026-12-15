@@ -962,7 +962,9 @@ func (cc *crushClient) ReleaseTerminal(_ context.Context, params acp.ReleaseTerm
 	return acp.ReleaseTerminalResponse{}, nil
 }
 
-// CreateElicitation dispatches to the installed CLI handler.
+// CreateElicitation dispatches to the installed client handler. The handler
+// may block until the user responds; the SDK dispatches each incoming request
+// in its own goroutine.
 func (cc *crushClient) CreateElicitation(ctx context.Context, req acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
 	if cc.client.elicitationHandler == nil {
 		return acp.CreateElicitationResponse{}, acp.NewMethodNotFound("elicitation/create")

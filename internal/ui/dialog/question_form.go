@@ -32,6 +32,9 @@ type questionResponder interface {
 type QuestionForm struct {
 	Styles       *styles.Styles
 	BatchID      string
+	title        string
+	description  string
+	allowDecline bool
 	questions    []questionResponder // includes ConfirmComponent as last item for batches
 	labels       []string            // includes "Confirm" for batches
 	requestIDs   []string
@@ -46,6 +49,7 @@ type QuestionForm struct {
 	keyPrevTab key.Binding
 	keyNextTab key.Binding
 	keyClose   key.Binding
+	keyDecline key.Binding
 
 	// Compositor for tab hit detection. Built during Draw() from
 	// tab layers positioned at their screen coordinates.
@@ -62,6 +66,11 @@ type QuestionForm struct {
 	// the entire question batch. The UI sets this to wire up
 	// workspace cancellation.
 	OnCancel func()
+
+	// OnDecline is called when the form offers an explicit decline
+	// action and the user invokes it. The UI sets this to wire up
+	// workspace decline handling.
+	OnDecline func()
 }
 
 var _ CollapsibleInlineEditor = (*QuestionForm)(nil)
@@ -122,6 +131,9 @@ func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 	f := &QuestionForm{
 		Styles:       sty,
 		BatchID:      batch.ID,
+		title:        batch.Title,
+		description:  batch.Description,
+		allowDecline: batch.AllowDecline,
 		questions:    comps,
 		labels:       allLabels,
 		requestIDs:   ids,
@@ -138,7 +150,8 @@ func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 			key.WithKeys("]", "ctrl+right"),
 			key.WithHelp("]", "next tab"),
 		),
-		keyClose: CloseKey,
+		keyClose:   CloseKey,
+		keyDecline: key.NewBinding(key.WithKeys("ctrl+d"), key.WithHelp("ctrl+d", "decline")),
 	}
 
 	// Wire confirm callbacks.
@@ -201,6 +214,12 @@ func (f *QuestionForm) firstUnanswered() int {
 // HandleKey routes keys to the active tab. Returns true when the
 // entire batch is submitted.
 func (f *QuestionForm) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
+	// An explicit decline applies to the whole batch from any tab.
+	if f.allowDecline && key.Matches(msg, f.keyDecline) {
+		f.decline()
+		return true, nil
+	}
+
 	// Tab navigation works on all tabs including confirm.
 	switch {
 	case key.Matches(msg, f.keyNextTab):
@@ -327,24 +346,60 @@ func (f *QuestionForm) cancel() {
 	}
 }
 
+// decline calls OnDecline to signal an explicit refusal to answer.
+func (f *QuestionForm) decline() {
+	if f.OnDecline != nil {
+		f.OnDecline()
+	}
+}
+
 // ShortHelp returns key bindings for the status bar.
 func (f *QuestionForm) ShortHelp() []key.Binding {
+	var bindings []key.Binding
 	if f.isConfirmTab() {
-		return f.confirmComp.ShortHelp()
+		bindings = append(bindings, f.confirmComp.ShortHelp()...)
+	} else {
+		bindings = append(bindings, f.keyPrevTab, f.keyNextTab)
+		if f.activeIdx < f.numQuestions {
+			bindings = append(bindings, f.questions[f.activeIdx].ShortHelp()...)
+		}
 	}
-	bindings := []key.Binding{f.keyPrevTab, f.keyNextTab}
-	if f.activeIdx < f.numQuestions {
-		bindings = append(bindings, f.questions[f.activeIdx].ShortHelp()...)
+	if f.allowDecline {
+		bindings = append(bindings, f.keyDecline)
 	}
 	return bindings
+}
+
+// headerLines renders the optional batch title and description, ending
+// with a blank separator when present.
+func (f *QuestionForm) headerLines(width int) []string {
+	if f.title == "" && f.description == "" {
+		return nil
+	}
+	if width < 1 {
+		width = 1
+	}
+	var lines []string
+	if f.title != "" {
+		for _, l := range strings.Split(ansi.Wrap(f.title, width, ""), "\n") {
+			lines = append(lines, f.Styles.Editor.QuestionUnselected.Render(l))
+		}
+	}
+	if f.description != "" {
+		for _, l := range strings.Split(ansi.Wrap(f.description, width, ""), "\n") {
+			lines = append(lines, f.Styles.Editor.QuestionBody.Render(l))
+		}
+	}
+	lines = append(lines, "")
+	return lines
 }
 
 // Height returns the total height using the max tab height so
 // switching tabs doesn't cause layout jumps.
 func (f *QuestionForm) Height(width int) int {
-	h := 0
+	h := len(f.headerLines(width))
 	if f.showTabs {
-		h = 4 // bordered tab row (top + label + bottom) + blank line
+		h += 4 // bordered tab row (top + label + bottom) + blank line
 	}
 	maxQ := 0
 	for _, q := range f.questions {
@@ -449,9 +504,22 @@ func (f *QuestionForm) getQuestionText(idx int) string {
 func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	contentY := area.Min.Y
 
+	if header := f.headerLines(area.Dx()); len(header) > 0 {
+		headerH := min(len(header), max(area.Dy(), 0))
+		for i := range headerH {
+			if header[i] == "" {
+				continue
+			}
+			y := area.Min.Y + i
+			uv.NewStyledString(header[i]).Draw(scr, image.Rect(area.Min.X, y, area.Max.X, y+1))
+		}
+		contentY += headerH
+	}
+
 	if f.showTabs {
 		const tabPadX = 1
 		tabHeight := 3
+		topY := contentY
 
 		// Compute display labels.
 		labels := make([]string, len(f.labels))
@@ -586,7 +654,7 @@ func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 		// Determine hovered tab via simple bounds check.
 		hoveredTab := -1
-		if f.hoverY >= area.Min.Y && f.hoverY < area.Min.Y+tabHeight {
+		if f.hoverY >= topY && f.hoverY < topY+tabHeight {
 			tx := area.Min.X
 			for i := range labels {
 				tw := tabWidths[i]
@@ -616,7 +684,7 @@ func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			labelWidth := ansi.StringWidth(label)
 			tabWidth := tabWidths[i]
 
-			tabArea := image.Rect(x, area.Min.Y, x+tabWidth, area.Min.Y+tabHeight)
+			tabArea := image.Rect(x, topY, x+tabWidth, topY+tabHeight)
 
 			border := f.Styles.Tab.InactiveBorder
 			textStyle := f.Styles.Tab.InactiveStyle
@@ -658,14 +726,14 @@ func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 			// Create an invisible hit layer for this tab.
 			hitStr := strings.Repeat(strings.Repeat(" ", tabWidth)+"\n", tabHeight-1) + strings.Repeat(" ", tabWidth)
-			layers = append(layers, lipgloss.NewLayer(hitStr).X(x).Y(area.Min.Y).ID(fmt.Sprintf("tab_%d", i)))
+			layers = append(layers, lipgloss.NewLayer(hitStr).X(x).Y(topY).ID(fmt.Sprintf("tab_%d", i)))
 
 			x += tabWidth
 		}
 
 		f.compositor = lipgloss.NewCompositor(layers...)
 
-		lineY := area.Min.Y + tabHeight - 1
+		lineY := topY + tabHeight - 1
 		lineSide := f.Styles.Tab.InactiveBorder.Bottom
 		if !f.focused {
 			lineSide = f.Styles.Tab.InactiveBorderBlurred.Bottom
@@ -678,7 +746,7 @@ func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			scr.SetCell(lx, lineY, c)
 		}
 
-		contentY = area.Min.Y + tabHeight + 1
+		contentY = topY + tabHeight + 1
 	} else {
 		f.compositor = nil
 	}

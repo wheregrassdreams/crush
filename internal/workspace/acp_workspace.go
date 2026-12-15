@@ -37,7 +37,6 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
-	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/sessioncache"
 )
@@ -337,6 +336,14 @@ type ACPWorkspace struct {
 	// the modal is never answered.
 	permissionTimeout time.Duration
 
+	// elicitMu guards pendingElicitations, the in-flight elicitation/create
+	// calls awaiting a TUI answer, decline or cancel.
+	elicitMu            sync.Mutex
+	pendingElicitations map[string]*pendingElicitation
+	// elicitationTimeout bounds how long an elicitation may block the agent
+	// when its form is never answered.
+	elicitationTimeout time.Duration
+
 	events chan tea.Msg
 	msgSeq atomic.Uint64
 
@@ -366,31 +373,33 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		dataDir = cfg.Options.DataDirectory
 	}
 	w := &ACPWorkspace{
-		store:             store,
-		cfg:               cfg,
-		cwd:               cwd,
-		bang:              bang.New(dataDir),
-		options:           make(map[string][]acpsdk.SessionConfigOption),
-		commands:          make(map[string][]AgentCommand),
-		modes:             make(map[string]string),
-		compactions:       make(map[string][]Compaction),
-		loaded:            make(map[string]bool),
-		replay:            make(map[string]bool),
-		lastStop:          make(map[string]string),
-		sessions:          make(map[string]session.Session),
-		messages:          make(map[string][]message.Message),
-		busy:              make(map[string]bool),
-		queued:            make(map[string][]queuedPrompt),
-		titleOverride:     make(map[string]string),
-		hidden:            make(map[string]bool),
-		files:             make(map[string]map[string]modifiedFile),
-		usage:             make(map[string]SessionUsage),
-		subagents:         make(map[string]map[string]Subagent),
-		loadLocks:         make(map[string]*sync.Mutex),
-		pending:           make(map[string]*pendingPermission),
-		events:            make(chan tea.Msg, 512),
-		agentExitCh:       make(chan struct{}),
-		permissionTimeout: permissionTimeoutFromEnv(),
+		store:               store,
+		cfg:                 cfg,
+		cwd:                 cwd,
+		bang:                bang.New(dataDir),
+		options:             make(map[string][]acpsdk.SessionConfigOption),
+		commands:            make(map[string][]AgentCommand),
+		modes:               make(map[string]string),
+		compactions:         make(map[string][]Compaction),
+		loaded:              make(map[string]bool),
+		replay:              make(map[string]bool),
+		lastStop:            make(map[string]string),
+		sessions:            make(map[string]session.Session),
+		messages:            make(map[string][]message.Message),
+		busy:                make(map[string]bool),
+		queued:              make(map[string][]queuedPrompt),
+		titleOverride:       make(map[string]string),
+		hidden:              make(map[string]bool),
+		files:               make(map[string]map[string]modifiedFile),
+		usage:               make(map[string]SessionUsage),
+		subagents:           make(map[string]map[string]Subagent),
+		loadLocks:           make(map[string]*sync.Mutex),
+		pending:             make(map[string]*pendingPermission),
+		pendingElicitations: make(map[string]*pendingElicitation),
+		events:              make(chan tea.Msg, 512),
+		agentExitCh:         make(chan struct{}),
+		permissionTimeout:   permissionTimeoutFromEnv(),
+		elicitationTimeout:  elicitationTimeoutFromEnv(),
 	}
 	if dataDir != "" {
 		w.cache = sessioncache.New(dataDir)
@@ -416,6 +425,7 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	opts := []acp.ClientOption{
 		acp.WithCWD(cwd),
 		acp.WithPermissionHandler(w.handlePermission),
+		acp.WithElicitationHandler(w.handleElicitation),
 		acp.WithExitHandler(w.handleAgentExit),
 	}
 	if dataDir != "" {
@@ -512,6 +522,7 @@ func (w *ACPWorkspace) handleAgentExit(exit acp.ProcessExit) {
 		"error", stored.Error(), "exitCode", stored.ExitCode, "stderrTail", stored.StderrTail)
 	// Announce the exit before waking in-flight turns so the persistent
 	// notice is queued ahead of their error RunComplete events.
+	w.cancelAllElicitations()
 	w.emit(AgentExited{
 		Err:        stored,
 		StderrTail: append([]string(nil), stored.StderrTail...),
@@ -603,6 +614,12 @@ func clientCapabilities() acpsdk.ClientCapabilities {
 			// Advertise the custom-gateway extension so an agent that can
 			// route through an OpenAI-compatible endpoint offers it.
 			Meta: acpsdk.Meta{"gateway": json.RawMessage("true")},
+		},
+		// Advertise both elicitation modes: the workspace installs a
+		// handler and renders forms/URLs through the question UI.
+		Elicitation: &acpsdk.ElicitationCapabilities{
+			Form: &acpsdk.ElicitationFormCapabilities{},
+			Url:  &acpsdk.ElicitationUrlCapabilities{},
 		},
 		Subagents: &acpsdk.SubagentCapabilities{},
 	}
@@ -2332,12 +2349,6 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 
 // --- Host context / questions / pinentry / ssh ---
 
-// QuestionAnswer always reports that no batch was pending.
-func (w *ACPWorkspace) QuestionAnswer(string, []question.Answer) bool { return false }
-
-// QuestionCancel always reports that no batch was pending.
-func (w *ACPWorkspace) QuestionCancel(string) bool { return false }
-
 // --- Config ---
 
 // Config returns the loaded configuration so UI panels can render. It reads
@@ -2743,6 +2754,7 @@ func (w *ACPWorkspace) Subscribe(program *tea.Program) {
 func (w *ACPWorkspace) Shutdown() {
 	w.closeOnce.Do(func() {
 		w.cancel()
+		w.cancelAllElicitations()
 		_ = w.client.Close()
 		if w.cacheDone != nil {
 			// The cache goroutine flushes dirty sessions on cancellation.

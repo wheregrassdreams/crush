@@ -44,11 +44,18 @@ const (
 
 // NewFreeText creates a new free-text question component.
 func NewFreeText(sty *styles.Styles, req question.Question) *FreeText {
-	ta := newQuestionTextarea(sty, "Type your answer...", 1000)
+	placeholder := "Type your answer..."
+	if req.Optional {
+		placeholder = "Optional — leave blank to skip"
+	}
+	ta := newQuestionTextarea(sty, placeholder, 1000)
 	ta.DynamicHeight = false
 	ta.MinHeight = freeTextMinEditorHeight
 	ta.MaxHeight = freeTextMaxEditorHeight
 	ta.SetHeight(freeTextMinEditorHeight)
+	if req.DefaultText != "" {
+		ta.SetValue(req.DefaultText)
+	}
 
 	return &FreeText{
 		Styles:     sty,
@@ -70,7 +77,7 @@ func (d *FreeText) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, nil
 	case key.Matches(msg, d.keyEnter):
 		val := strings.TrimSpace(d.editor.Value())
-		if val != "" {
+		if val != "" || d.Request.Optional {
 			d.answer(question.Answer{
 				QuestionID: d.Request.ID,
 				FillInText: val,
@@ -97,6 +104,9 @@ func (d *FreeText) answer(resp question.Answer) {
 func (d *FreeText) Response() question.Answer {
 	if val := strings.TrimSpace(d.editor.Value()); val != "" {
 		return question.Answer{QuestionID: d.Request.ID, FillInText: val}
+	}
+	if d.Request.Optional {
+		return question.Answer{QuestionID: d.Request.ID}
 	}
 	return d.lastResponse
 }

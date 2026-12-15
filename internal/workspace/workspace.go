@@ -196,6 +196,10 @@ type Workspace interface {
 	// given ID.
 	QuestionCancel(batchID string) bool
 
+	// QuestionDecline explicitly declines the pending question batch
+	// with the given ID, distinct from cancellation.
+	QuestionDecline(batchID string) bool
+
 	// Config (read-only data)
 	Config() *config.Config
 	WorkingDir() string

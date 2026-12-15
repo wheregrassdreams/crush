@@ -46,6 +46,18 @@ type Question struct {
 	Text        string   `json:"question"`
 	Description string   `json:"description,omitempty"`
 	Choices     []Choice `json:"choices,omitempty"`
+	// Optional marks a question that may be left unanswered. Free-text
+	// answers may be submitted empty, and a single-choice field may
+	// represent the omitted value with an explicit skip choice.
+	Optional bool `json:"optional,omitempty"`
+	// Strict hides the free-form "Something else?" fill-in row on
+	// choice questions so only the declared choices are accepted.
+	Strict bool `json:"strict,omitempty"`
+	// DefaultText pre-fills free-text and yes/no questions.
+	DefaultText string `json:"default_text,omitempty"`
+	// DefaultValues pre-selects single- and multi-choice questions by
+	// choice ID.
+	DefaultValues []string `json:"default_values,omitempty"`
 }
 
 // QuestionNoteKey is the Answer.Notes key for a note on the question
@@ -68,12 +80,19 @@ func (a Answer) HasNotes() bool { return len(a.Notes) > 0 }
 // one or more Questions. A single question renders without tabs;
 // multiple questions render as a tabbed form with confirmation.
 type Request struct {
-	ID                 string     `json:"id"`
-	SessionID          string     `json:"session_id"`
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	// Title and Description carry optional batch-level context, such as
+	// the prompt and session an elicitation belongs to.
+	Title              string     `json:"title,omitempty"`
+	Description        string     `json:"description,omitempty"`
 	ToolCallID         string     `json:"tool_call_id"`
 	Questions          []Question `json:"questions"`
 	ConfirmTitle       string     `json:"confirm_title,omitempty"`
 	ConfirmDescription string     `json:"confirm_description,omitempty"`
+	// AllowDecline lets the form offer an explicit decline action
+	// distinct from cancel.
+	AllowDecline bool `json:"allow_decline,omitempty"`
 }
 
 // Validate checks that a Request has valid fields. For multiple

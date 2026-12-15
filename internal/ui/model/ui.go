@@ -6770,6 +6770,9 @@ func (m *UI) openBatchFormDialog(batch question.Request) bool {
 	form.OnCancel = func() {
 		m.com.Workspace.QuestionCancel(batch.ID)
 	}
+	form.OnDecline = func() {
+		m.com.Workspace.QuestionDecline(batch.ID)
+	}
 	m.activeInline = form
 	m.textarea.Blur()
 	m.focus = uiFocusEditor
@@ -6779,15 +6782,19 @@ func (m *UI) openBatchFormDialog(batch question.Request) bool {
 }
 
 // handleQuestionNotification dismisses an open question form when
-// any client resolved the pending batch. Only one question can be
-// pending at a time, so any notification means the current form
-// is stale regardless of BatchID.
-func (m *UI) handleQuestionNotification(_ question.Notification) {
-	if _, ok := m.activeInline.(*dialog.QuestionForm); ok {
-		m.activeInline = nil
-		m.textarea.Focus()
-		m.updateLayoutAndSize()
+// the batch it shows has been resolved. Notifications for other
+// concurrent batches leave the active form alone.
+func (m *UI) handleQuestionNotification(notification question.Notification) {
+	qf, ok := m.activeInline.(*dialog.QuestionForm)
+	if !ok || qf == nil {
+		return
 	}
+	if notification.BatchID != "" && qf.BatchID != "" && notification.BatchID != qf.BatchID {
+		return
+	}
+	m.activeInline = nil
+	m.textarea.Focus()
+	m.updateLayoutAndSize()
 }
 
 // editorAttachmentsHeight returns the number of rows the composer's

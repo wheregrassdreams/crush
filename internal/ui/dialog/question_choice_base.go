@@ -95,16 +95,26 @@ func newChoiceList(sty *styles.Styles, req question.Question) choiceList {
 }
 
 func (c *choiceList) itemCount() int {
+	if c.Request.Strict {
+		return len(c.Request.Choices)
+	}
 	return len(c.Request.Choices) + 1 // +1 for fill-in
 }
 
 func (c *choiceList) isFillIn() bool {
+	if c.Request.Strict {
+		return false
+	}
 	return c.cursorIdx == len(c.Request.Choices)
 }
 
 // moveUp moves the cursor up, wrapping around. Closes any active
 // note editor since the note context changes with the cursor.
 func (c *choiceList) moveUp() {
+	if c.itemCount() == 0 {
+		c.cursorIdx = 0
+		return
+	}
 	c.wheelActive = false
 	if c.mouseActive {
 		// Adopt the hovered item as the anchor so the first arrow
@@ -127,6 +137,10 @@ func (c *choiceList) moveUp() {
 // moveDown moves the cursor down, wrapping around. Closes any
 // active note editor since the note context changes with the cursor.
 func (c *choiceList) moveDown() {
+	if c.itemCount() == 0 {
+		c.cursorIdx = 0
+		return
+	}
 	c.wheelActive = false
 	if c.mouseActive {
 		// Adopt the hovered item as the anchor so the first arrow
@@ -350,7 +364,9 @@ func (c *choiceList) buildLines(innerWidth int, fillInPrefix string, itemFn choi
 		fillBar = barActive
 	}
 	linesBeforeFillIn := len(lines)
-	c.drawFillIn(&lines, innerWidth, fillBar, fillInPrefix, c.isFillIn(), false)
+	if !c.Request.Strict {
+		c.drawFillIn(&lines, innerWidth, fillBar, fillInPrefix, c.isFillIn(), false)
+	}
 
 	// Record fill-in row range for wheel-scroll bounds checking.
 	c.fillInTop = -1

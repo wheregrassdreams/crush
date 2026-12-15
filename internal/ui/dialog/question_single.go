@@ -26,10 +26,20 @@ type SingleChoice struct {
 
 // NewSingleChoice creates a new inline single-choice component.
 func NewSingleChoice(sty *styles.Styles, req question.Question) *SingleChoice {
-	return &SingleChoice{
+	d := &SingleChoice{
 		choiceList: newChoiceList(sty, req),
 		keyEnter:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")),
 	}
+	if len(req.DefaultValues) > 0 {
+		want := req.DefaultValues[0]
+		for i, ch := range req.Choices {
+			if ch.ID == want {
+				d.cursorIdx = i
+				break
+			}
+		}
+	}
+	return d
 }
 
 // HandleKey processes key events. Returns true when the user has
