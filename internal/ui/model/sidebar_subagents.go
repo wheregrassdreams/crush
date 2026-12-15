@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -142,6 +143,9 @@ func (m *UI) subagentOpenBlockReason(subagent workspace.Subagent) string {
 	if m.com == nil || m.com.Workspace == nil {
 		return "This child session cannot be opened: no workspace is connected."
 	}
+	if m.canOpenSubagentTranscript(subagent) {
+		return ""
+	}
 	host, ok := m.com.Workspace.(workspace.SessionResumeHost)
 	if !ok {
 		return ""
@@ -151,6 +155,20 @@ func (m *UI) subagentOpenBlockReason(subagent workspace.Subagent) string {
 		return ""
 	}
 	return "This child session cannot be opened: sessions cannot be resumed by " + m.connectedAgentLabel() + "."
+}
+
+// canOpenSubagentTranscript reports whether the child has a sideband-backed
+// transcript the workspace can read directly. Such children are excluded from
+// ACP session loading, so the read-only transcript dialog is their open path.
+func (m *UI) canOpenSubagentTranscript(subagent workspace.Subagent) bool {
+	if !subagent.CanReadTranscript || strings.TrimSpace(subagent.SessionID) == "" {
+		return false
+	}
+	if m.com == nil || m.com.Workspace == nil {
+		return false
+	}
+	_, ok := m.com.Workspace.(workspace.SubagentTranscriptHost)
+	return ok
 }
 
 // connectedAgentLabel names the connected agent in a blocked-row warning.
@@ -181,6 +199,16 @@ func (m *UI) clickSidebarSubagent(index int) tea.Cmd {
 	subagent := m.sessionSubagents[index]
 	if reason := m.subagentOpenBlockReason(subagent); reason != "" {
 		return util.ReportWarn(reason)
+	}
+	if m.canOpenSubagentTranscript(subagent) {
+		parentID := ""
+		if m.session != nil {
+			parentID = m.session.ID
+		}
+		m.dialog.CloseDialog(dialog.SubagentTranscriptID)
+		d := dialog.NewSubagentTranscript(m.com, parentID, subagent)
+		m.dialog.OpenDialog(d)
+		return d.Load()
 	}
 	return m.beginSessionLoad(subagent.SessionID)
 }

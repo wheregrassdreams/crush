@@ -337,6 +337,21 @@ type ACPWorkspace struct {
 	// session starts empty.
 	subagents   map[string]map[string]Subagent
 	subagentSeq uint64
+	// sidebandSubagents holds sideband-reported child records keyed by child
+	// session ID, and sidebandSubagentParents maps each parent session to the
+	// children shown in its sidebar. sidebandSubagentGen invalidates in-flight
+	// subagents.list refreshes. Guarded by mu.
+	sidebandSubagents       map[string]*sidebandSubagentRecord
+	sidebandSubagentParents map[string]map[string]bool
+	sidebandSubagentGen     map[string]uint64
+	// compactionACP marks compaction IDs owned by ACP so sideband updates for
+	// the same ID are ignored (ACP stays authoritative). compactionSideband
+	// records the IDs that came from the sideband so a disconnect can drop
+	// them. compactionGen invalidates in-flight compaction.summary seeds.
+	// Guarded by mu.
+	compactionACP      map[string]map[string]bool
+	compactionSideband map[string]map[string]bool
+	compactionGen      map[string]uint64
 	// loadLocks serializes session/load per session so two callers cannot
 	// replay the same transcript at once.
 	loadLocks map[string]*sync.Mutex
@@ -816,6 +831,8 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
 	w.emitMCPWarnings(id, warnings)
 	w.requestSidebandCommandsRefresh(id)
+	w.requestSidebandSubagentsRefresh(id)
+	w.requestSidebandCompactionRefresh(id)
 	return sess, nil
 }
 
@@ -1075,6 +1092,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.activeTurns, sessionID)
 	delete(w.loadLocks, sessionID)
 	delete(w.sidebandSessions, sessionID)
+	resetCompactionSourcesLocked(w, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
 			w.order = append(w.order[:i], w.order[i+1:]...)
@@ -1090,6 +1108,8 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.cancelSidebandQuestionsForSession(sessionID, "session closed")
 	w.forgetSidebandCommands(sessionID)
 	w.forgetSidebandJobs(sessionID)
+	w.forgetSidebandSubagents(sessionID)
+	w.forgetSidebandCompaction(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
 	case deleteErr != nil:
@@ -1123,6 +1143,8 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.current = sessionID
 	w.mu.Unlock()
 	w.requestSidebandCommandsRefresh(sessionID)
+	w.requestSidebandSubagentsRefresh(sessionID)
+	w.requestSidebandCompactionRefresh(sessionID)
 	w.requestPermissionStateRefresh(sessionID)
 	return nil
 }
@@ -3700,12 +3722,16 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandSubagentsRefresh(sessionID)
+		w.requestSidebandCompactionRefresh(sessionID)
 		return nil
 	}
 	if io == nil {
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandSubagentsRefresh(sessionID)
+		w.requestSidebandCompactionRefresh(sessionID)
 		return nil
 	}
 	w.replay[sessionID] = false
@@ -3765,6 +3791,8 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		go w.pump(sessionID)
 		w.emitMCPWarnings(sessionID, warnings)
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandSubagentsRefresh(sessionID)
+		w.requestSidebandCompactionRefresh(sessionID)
 		return nil
 	}
 
@@ -3796,6 +3824,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	// The replay is the source of truth for compaction too: a stale card
 	// must not survive a transcript that knows nothing about it.
 	delete(w.compactions, sessionID)
+	resetCompactionSourcesLocked(w, sessionID)
 	// session/load replays no tool-call history, so a resumed session
 	// starts with no modified files. Never reconstruct one from the cache.
 	delete(w.files, sessionID)
@@ -3813,6 +3842,8 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	go w.pump(sessionID)
 	w.emitMCPWarnings(sessionID, warnings)
 	w.requestSidebandCommandsRefresh(sessionID)
+	w.requestSidebandSubagentsRefresh(sessionID)
+	w.requestSidebandCompactionRefresh(sessionID)
 	return nil
 }
 

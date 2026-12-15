@@ -153,6 +153,8 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
 	w.emitMCPWarnings(id, warnings)
 	w.requestSidebandCommandsRefresh(id)
+	w.requestSidebandSubagentsRefresh(id)
+	w.requestSidebandCompactionRefresh(id)
 	return sess, nil
 }
 

@@ -90,6 +90,7 @@ func (w *ACPWorkspace) applyCompactionUpdate(sessionID string, update *acpsdk.Se
 	}
 
 	w.mu.Lock()
+	markCompactionACPSourceLocked(w, sessionID, compactionID)
 	if w.compactions == nil {
 		w.compactions = make(map[string][]Compaction)
 	}
@@ -137,6 +138,7 @@ func (w *ACPWorkspace) applyCompactionSummaryChunk(sessionID string, chunk *acps
 	block := CompactionSummaryBlock{Text: contentText(chunk.Content)}
 
 	w.mu.Lock()
+	markCompactionACPSourceLocked(w, sessionID, compactionID)
 	if w.compactions == nil {
 		w.compactions = make(map[string][]Compaction)
 	}

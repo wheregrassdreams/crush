@@ -39,6 +39,15 @@ type Subagent struct {
 	State SubagentState
 	// CanCancel reports whether the agent lets the client cancel the child.
 	CanCancel bool
+	// CanPrompt reports whether the sideband allows sending a prompt to the
+	// child. ACP subagents leave this false.
+	CanPrompt bool
+	// CanInterrupt reports whether the sideband lets the client interrupt
+	// the child. ACP subagents leave this false.
+	CanInterrupt bool
+	// CanReadTranscript reports whether the child transcript can be read
+	// through the sideband subagents.transcript method.
+	CanReadTranscript bool
 	// StateSince is when State last changed, in client wall-clock time.
 	StateSince time.Time
 	// UpdatedAt is when any field last changed.
@@ -86,12 +95,19 @@ func (w *ACPWorkspace) applySubagentUpdate(sessionID string, update *acpsdk.Sess
 	}
 	entry, known := track[childID]
 	if !known {
-		w.subagentSeq++
+		seq := uint64(0)
+		if rec := w.sidebandSubagents[childID]; rec != nil {
+			seq = rec.subagent.Seq
+		}
+		if seq == 0 {
+			w.subagentSeq++
+			seq = w.subagentSeq
+		}
 		entry = Subagent{
 			SessionID:  childID,
 			State:      SubagentUnknown,
 			StateSince: now,
-			Seq:        w.subagentSeq,
+			Seq:        seq,
 		}
 	}
 
@@ -160,21 +176,78 @@ func subagentStateFromACP(state *acpsdk.StateUpdate) SubagentState {
 }
 
 // Subagents returns the child sessions announced for a parent, in first-seen
-// order. It implements SubagentHost.
+// order, merging ACP subagent updates with sideband subagents.list/update
+// state. It implements SubagentHost.
 func (w *ACPWorkspace) Subagents(sessionID string) []Subagent {
 	if sessionID == "" {
 		return nil
 	}
 	w.mu.Lock()
-	track := w.subagents[sessionID]
-	out := make([]Subagent, 0, len(track))
-	for _, entry := range track {
+	merged := make(map[string]Subagent, len(w.subagents[sessionID]))
+	for id, entry := range w.subagents[sessionID] {
+		merged[id] = entry
+	}
+	for childID := range w.sidebandSubagentParents[sessionID] {
+		rec := w.sidebandSubagents[childID]
+		if rec == nil {
+			continue
+		}
+		sidebandEntry := rec.subagent
+		if sidebandEntry.SessionID == "" {
+			sidebandEntry.SessionID = childID
+		}
+		if existing, ok := merged[childID]; ok {
+			merged[childID] = mergeSubagent(existing, sidebandEntry, rec.capabilitiesKnown)
+		} else {
+			merged[childID] = sidebandEntry
+		}
+	}
+	out := make([]Subagent, 0, len(merged))
+	for _, entry := range merged {
 		out = append(out, entry)
 	}
 	w.mu.Unlock()
 
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].Seq < out[j].Seq
+		if out[i].Seq != out[j].Seq {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].SessionID < out[j].SessionID
 	})
+	return out
+}
+
+// mergeSubagent combines an ACP subagent record with sideband metadata.
+// Sideband fields win when reported; the ACP first-seen Seq is kept so rows do
+// not reorder when the two sources overlap.
+func mergeSubagent(acpEntry, sidebandEntry Subagent, capabilitiesKnown bool) Subagent {
+	out := acpEntry
+	if sidebandEntry.Title != "" {
+		out.Title = sidebandEntry.Title
+	}
+	if sidebandEntry.Description != "" {
+		out.Description = sidebandEntry.Description
+	}
+	if sidebandEntry.Cwd != "" {
+		out.Cwd = sidebandEntry.Cwd
+	}
+	if sidebandEntry.State != SubagentUnknown || acpEntry.State == SubagentUnknown {
+		if sidebandEntry.State != out.State {
+			out.StateSince = sidebandEntry.StateSince
+		}
+		out.State = sidebandEntry.State
+	}
+	if capabilitiesKnown {
+		out.CanCancel = sidebandEntry.CanCancel
+		out.CanPrompt = sidebandEntry.CanPrompt
+		out.CanInterrupt = sidebandEntry.CanInterrupt
+		out.CanReadTranscript = sidebandEntry.CanReadTranscript
+	}
+	if sidebandEntry.UpdatedAt.After(out.UpdatedAt) {
+		out.UpdatedAt = sidebandEntry.UpdatedAt
+	}
+	if out.Seq == 0 {
+		out.Seq = sidebandEntry.Seq
+	}
 	return out
 }

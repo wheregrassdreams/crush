@@ -51,6 +51,20 @@ type wsFakeSideband struct {
 	permissionCurrentCalls  []string
 	permissionSetCalls      []map[string]any
 	permissionSetErr        *wsFakeSidebandRPCError
+
+	subagentMu              sync.Mutex
+	subagentListFn          func(parentSessionID string) ([]any, *wsFakeSidebandRPCError)
+	subagentTranscriptFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	subagentPromptFn        func(childSessionID, text, delivery string) (any, *wsFakeSidebandRPCError)
+	subagentInterruptFn     func(childSessionID string) (any, *wsFakeSidebandRPCError)
+	subagentListCalls       []string
+	subagentTranscriptCalls []map[string]any
+	subagentPromptCalls     []map[string]any
+	subagentInterruptCalls  []string
+
+	compactionMu           sync.Mutex
+	compactionSummaryFn    func(sessionID string) (any, *wsFakeSidebandRPCError)
+	compactionSummaryCalls []string
 }
 
 type wsFakeCommandExecute struct {
@@ -271,6 +285,64 @@ func (s *wsFakeSideband) setJobsHandlers(
 	s.mu.Unlock()
 }
 
+func (s *wsFakeSideband) setSubagentHandlers(
+	list func(parentSessionID string) ([]any, *wsFakeSidebandRPCError),
+	transcript func(params map[string]any) (any, *wsFakeSidebandRPCError),
+	prompt func(childSessionID, text, delivery string) (any, *wsFakeSidebandRPCError),
+	interrupt func(childSessionID string) (any, *wsFakeSidebandRPCError),
+) {
+	s.subagentMu.Lock()
+	s.subagentListFn = list
+	s.subagentTranscriptFn = transcript
+	s.subagentPromptFn = prompt
+	s.subagentInterruptFn = interrupt
+	s.subagentMu.Unlock()
+}
+
+func (s *wsFakeSideband) subagentLists() []string {
+	s.subagentMu.Lock()
+	defer s.subagentMu.Unlock()
+	return append([]string(nil), s.subagentListCalls...)
+}
+
+func (s *wsFakeSideband) subagentTranscriptRequests() []map[string]any {
+	s.subagentMu.Lock()
+	defer s.subagentMu.Unlock()
+	out := make([]map[string]any, len(s.subagentTranscriptCalls))
+	for i, item := range s.subagentTranscriptCalls {
+		out[i] = cloneFakeMap(item)
+	}
+	return out
+}
+
+func (s *wsFakeSideband) subagentPromptRequests() []map[string]any {
+	s.subagentMu.Lock()
+	defer s.subagentMu.Unlock()
+	out := make([]map[string]any, len(s.subagentPromptCalls))
+	for i, item := range s.subagentPromptCalls {
+		out[i] = cloneFakeMap(item)
+	}
+	return out
+}
+
+func (s *wsFakeSideband) subagentInterruptRequests() []string {
+	s.subagentMu.Lock()
+	defer s.subagentMu.Unlock()
+	return append([]string(nil), s.subagentInterruptCalls...)
+}
+
+func (s *wsFakeSideband) setCompactionSummary(fn func(sessionID string) (any, *wsFakeSidebandRPCError)) {
+	s.compactionMu.Lock()
+	s.compactionSummaryFn = fn
+	s.compactionMu.Unlock()
+}
+
+func (s *wsFakeSideband) compactionSummaries() []string {
+	s.compactionMu.Lock()
+	defer s.compactionMu.Unlock()
+	return append([]string(nil), s.compactionSummaryCalls...)
+}
+
 func (s *wsFakeSideband) waitConn(t *testing.T) *wsFakeSidebandConn {
 	t.Helper()
 	select {
@@ -292,8 +364,10 @@ func (s *wsFakeSideband) supportedChannels() []string {
 		"user-questions": "user-questions",
 		"permissions":    "permissions",
 		"jobs":           "jobs",
+		"subagents":      "subagents",
+		"compaction":     "compaction",
 	}
-	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs"}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction"}
 	var supported []string
 	for _, channel := range order {
 		feature, ok := s.features[featuresForChannel[channel]]
@@ -866,6 +940,151 @@ func (c *wsFakeSidebandConn) serve() {
 				continue
 			}
 			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "subagents.list", "subagents/list":
+			var p struct {
+				ParentSessionID string `json:"parentSessionId"`
+				SessionID       string `json:"sessionId"`
+				Recursive       *bool  `json:"recursive"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			parentID := p.ParentSessionID
+			if parentID == "" {
+				parentID = p.SessionID
+			}
+			c.server.subagentMu.Lock()
+			c.server.subagentListCalls = append(c.server.subagentListCalls, parentID)
+			fn := c.server.subagentListFn
+			c.server.subagentMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result":  map[string]any{"sessionId": parentID, "parentSessionId": parentID, "entries": []any{}},
+				})
+				continue
+			}
+			entries, rpcErr := fn(parentID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			if entries == nil {
+				entries = []any{}
+			}
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{"sessionId": parentID, "parentSessionId": parentID, "entries": entries},
+			})
+		case "subagents.transcript", "subagents/transcript":
+			var params map[string]any
+			_ = json.Unmarshal(env.Params, &params)
+			c.server.subagentMu.Lock()
+			c.server.subagentTranscriptCalls = append(c.server.subagentTranscriptCalls, params)
+			fn := c.server.subagentTranscriptFn
+			c.server.subagentMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"sessionId": params["childSessionId"],
+						"cursor":    0,
+						"events":    []any{},
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(params)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "subagents.prompt", "subagents/prompt":
+			var p struct {
+				ChildSessionID string `json:"childSessionId"`
+				Delivery       string `json:"delivery"`
+				Content        []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			text := ""
+			if len(p.Content) > 0 {
+				text = p.Content[0].Text
+			}
+			call := map[string]any{
+				"childSessionId": p.ChildSessionID,
+				"delivery":       p.Delivery,
+				"text":           text,
+			}
+			c.server.subagentMu.Lock()
+			c.server.subagentPromptCalls = append(c.server.subagentPromptCalls, call)
+			fn := c.server.subagentPromptFn
+			c.server.subagentMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result":  map[string]any{"messageId": "msg-fake"},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.ChildSessionID, text, p.Delivery)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "subagents.interrupt", "subagents/interrupt":
+			var p struct {
+				ChildSessionID string `json:"childSessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.subagentMu.Lock()
+			c.server.subagentInterruptCalls = append(c.server.subagentInterruptCalls, p.ChildSessionID)
+			fn := c.server.subagentInterruptFn
+			c.server.subagentMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result":  map[string]any{"accepted": true},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.ChildSessionID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "compaction.summary", "compaction/summary":
+			var p struct {
+				SessionID    string `json:"sessionId"`
+				CompactionID string `json:"compactionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.compactionMu.Lock()
+			c.server.compactionSummaryCalls = append(c.server.compactionSummaryCalls, p.SessionID)
+			fn := c.server.compactionSummaryFn
+			c.server.compactionMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result":  map[string]any{"sessionId": p.SessionID, "active": false, "compactionId": nil},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {
 				if c.server.handlePermissionRequest(c, env.ID, env.Method, env.Params) {
@@ -929,6 +1148,24 @@ func (c *wsFakeSidebandConn) pushSessionEvent(sessionID, eventType string, seq i
 			"surfaceOp": "append",
 			"data":      map[string]any{"seq": seq},
 		},
+	})
+}
+
+func (c *wsFakeSidebandConn) pushSubagentUpdate(params map[string]any) error {
+	return c.notify("subagents/update", params)
+}
+
+func (c *wsFakeSidebandConn) pushCompactionUpdate(params map[string]any) error {
+	return c.notify("compaction/update", params)
+}
+
+func (c *wsFakeSidebandConn) pushCompactionSummaryChunk(sessionID, compactionID string, index int, text string) error {
+	return c.notify("compaction/summaryChunk", map[string]any{
+		"sessionId":    sessionID,
+		"compactionId": compactionID,
+		"index":        index,
+		"text":         text,
+		"time":         time.Now().UnixMilli(),
 	})
 }
 

@@ -267,3 +267,49 @@ func TestCompactLayoutDoesNotInvokeAgent(t *testing.T) {
 	require.Empty(t, ws.runPrompts, "the layout toggle never starts an agent turn")
 	require.Empty(t, u.textarea.Value(), "the layout toggle never inserts /compact")
 }
+
+// TestCompactionUpdateEventSyncsCardInPlace proves workspace CompactionUpdate
+// events (including sideband-driven ones) drive the same transcript card,
+// updating it in place without duplicating cards for the same compaction ID.
+func TestCompactionUpdateEventSyncsCardInPlace(t *testing.T) {
+	t.Parallel()
+
+	ws := &compactionHostWorkspace{
+		testWorkspace: testWorkspace{cfg: &config.Config{}},
+	}
+	u := newCompactionUI(ws)
+	require.Nil(t, u.chat.MessageItem(chat.CompactionItemID("cmp-1")))
+
+	ws.compactions = []workspace.Compaction{{
+		ID:     "cmp-1",
+		Status: workspace.CompactionInProgress,
+		Summary: []workspace.CompactionSummaryBlock{
+			{Text: "streamed "},
+		},
+	}}
+	_, _ = u.Update(workspace.CompactionUpdate{SessionID: "s1"})
+	item, ok := u.chat.MessageItem(chat.CompactionItemID("cmp-1")).(*chat.CompactionItem)
+	require.True(t, ok)
+	require.Equal(t, chat.CompactionInProgress, item.Data().Status)
+	require.Equal(t, "streamed ", item.Data().Summary)
+	require.Equal(t, 1, u.chat.Len())
+
+	// A sideband/ACP update for the same ID patches the existing card and
+	// does not create a duplicate.
+	ws.compactions[0] = workspace.Compaction{
+		ID:     "cmp-1",
+		Status: workspace.CompactionCompleted,
+		Summary: []workspace.CompactionSummaryBlock{
+			{Text: "streamed "},
+			{Text: "summary"},
+		},
+	}
+	_, _ = u.Update(workspace.CompactionUpdate{SessionID: "s1"})
+	_, _ = u.Update(workspace.CompactionUpdate{SessionID: "s1"})
+	updated, ok := u.chat.MessageItem(chat.CompactionItemID("cmp-1")).(*chat.CompactionItem)
+	require.True(t, ok)
+	require.Same(t, item, updated)
+	require.Equal(t, chat.CompactionCompleted, updated.Data().Status)
+	require.Equal(t, "streamed summary", updated.Data().Summary)
+	require.Equal(t, 1, u.chat.Len(), "same compaction ID must share one card")
+}
