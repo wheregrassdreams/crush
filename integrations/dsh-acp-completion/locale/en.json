@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP completion sideband",
+    "description": "Loopback sideband service that streams live assistant output and session events for the ACP frontend."
+  }
+}

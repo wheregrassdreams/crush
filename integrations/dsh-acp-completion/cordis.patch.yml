@@ -1,0 +1,11 @@
+# DSH ACP-completion sideband bundle patch.
+#
+# Inserts one Host row gated on the ACP app's startup service. It never
+# replaces the `acp` row, never disables anything, and never writes stdout.
+# The row activates only after an accepted `dsh --profile acp` invocation
+# publishes `acpAppStartup`; `--help` exits without binding a sideband.
+- insert:
+    - id: acp-completion-sideband
+      name: '@local/dsh-acp-completion'
+      inject: [acpAppStartup]
+      config: {}

@@ -1,0 +1,135 @@
+# `@local/dsh-acp-completion`
+
+Host-only DSH bundle scaffold for the ACP-completion sideband described in
+[`docs/DSH_ACP_SIDEBAND.md`](../../docs/DSH_ACP_SIDEBAND.md).
+
+The plugin listens on a loopback Unix domain socket (or `127.0.0.1` TCP
+fallback), authenticates clients with a bearer token, performs the protocol
+version/feature-manifest handshake, and forwards live assistant-stream frames
+and durable session events. It writes nothing to stdout: the `acp` profile
+reserves stdout for ACP frames. It uses only Node built-ins (no dependencies,
+no `@deepseek-ai/*` imports).
+
+## Status: scaffold, tested only against a mock ctx
+
+- **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
+  Unix socket and TCP fallback, bearer-token rejection, protocol-version
+  rejection, `initialize`/`ping`/`features`/`subscribe`/`unsubscribe`,
+  `agent/assistant-stream` mapping (`start`, `chunk` text/reasoning/tool-call/
+  usage/finish, `end` committed), `session/event` forwarding, subscription
+  filtering, cleanup through `ctx.effect`, and stdout silence.
+- **Not tested with a real DSH process:** loading the row through the Cordis
+  loader, `inject: [acpAppStartup]` gating, and the live event payloads. Those
+  payload shapes come from the installed DSH `0.2.2-rc.5` sources.
+- **Not implemented yet (advertised as `planned` in the handshake):**
+  commands, user-questions, permissions/approvals, subagents, compaction,
+  goals, session metadata/title/rename/fork/transcript, queue/steer, jobs, and
+  full resync snapshots.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `package.json` | Bundle manifest (`dsh.bundle.patch`, ESM entry, locale/icon exports, `engines.dsh`). |
+| `cordis.patch.yml` | Inserts `acp-completion-sideband` with `inject: [acpAppStartup]`; does not touch `acp`. |
+| `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
+| `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx. |
+| `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
+| `icon.svg` | Original icon. |
+
+## Configuration and discovery
+
+Explicit plugin config wins over environment variables, which win over
+defaults. The row's `config` can hold any of these fields:
+
+| Config field | Env var | Default | Meaning |
+|---|---|---|---|
+| `transport` | `DSH_SIDEBAND_TRANSPORT` | `unix` on POSIX, `tcp` on Windows | `unix` or `tcp`; anything else uses the platform default. |
+| `socketPath` | `DSH_SIDEBAND_SOCKET` | `$XDG_RUNTIME_DIR/dsh-acp-completion-<uid>-<pid>.sock` (else `os.tmpdir()`) | Unix socket path (mode `0600`). |
+| `tcpPort` | `DSH_SIDEBAND_TCP_PORT` | `0` (ephemeral) | Loopback TCP port; host is always `127.0.0.1`. |
+| `token` | `DSH_SIDEBAND_TOKEN` | random 256-bit base64url | Bearer token required by `initialize`. |
+| `discoveryFile` | `DSH_SIDEBAND_DISCOVERY` | `$XDG_RUNTIME_DIR/dsh-acp-completion-<uid>.json` (else `os.tmpdir()`) | Discovery file path (mode `0600`); `false`/`off` disables writing. |
+| `discovery` | — | `true` | Set `false` to disable the discovery file. |
+| `maxMessageBytes` | `DSH_SIDEBAND_MAX_MESSAGE_BYTES` | `16777216` (16 MiB) | Inbound NDJSON line limit. |
+
+If an automatically chosen Unix socket path cannot be bound, the plugin falls
+back to loopback TCP. An explicitly configured socket path never falls back.
+
+The discovery file is written atomically after the listener is bound and is
+removed on cleanup only if it still carries this process's PID and token:
+
+```json
+{
+  "schemaVersion": 1,
+  "protocolVersion": 1,
+  "server": { "name": "@local/dsh-acp-completion", "version": "0.1.0" },
+  "pid": 12345,
+  "startedAt": 1760000000000,
+  "transport": "unix",
+  "socketPath": "/run/user/1000/dsh-acp-completion-1000-12345.sock",
+  "token": "<bearer token>"
+}
+```
+
+For TCP, `transport` is `"tcp"` and `socketPath` becomes `"host": "127.0.0.1",
+"port": <number>`. Treat the discovery file and socket as credentials for the
+same user.
+
+## Manual installation (not performed in this slice)
+
+Nothing here modified `~/.dsh` or the `acp` profile. To install manually later,
+from the repository root:
+
+```sh
+# Record the absolute bundle directory.
+BUNDLE="$(pwd)/integrations/dsh-acp-completion"
+
+# Install into the acp profile (forwards to pnpm; use file:$BUNDLE if the
+# installed pnpm rejects a bare absolute path).
+dsh plugin --profile acp add "$BUNDLE"
+
+# Optional: inspect the composed layer without starting ACP.
+dsh --profile acp --dump-config | grep -A4 acp-completion-sideband
+
+# Restart any running `dsh --profile acp` process to load the new bundle.
+```
+
+The profile `package.json` should list `@local/dsh-acp-completion` in
+`dsh.profile.bundles` and link the checkout. Remove with:
+
+```sh
+dsh plugin --profile acp remove @local/dsh-acp-completion
+```
+
+The row is gated by `inject: [acpAppStartup]`, so `dsh --profile acp --help`
+does not bind a sideband. Install changes plugin code in the Host process;
+report actual DSH verification separately from the mock smoke test.
+
+## Local smoke test
+
+Run with Node 22+ (Node built-ins only; uses `mkdtemp` under `os.tmpdir()`,
+never reads or writes `~/.dsh`, and does not start DSH):
+
+```sh
+node integrations/dsh-acp-completion/test/smoke.mjs
+# or: cd integrations/dsh-acp-completion && npm test
+```
+
+The script applies the plugin to a mock ctx, reads the discovery file, and
+checks authentication, handshake features, ping/features, subscription
+filtering, every mapped streaming delta kind, committed end reconciliation,
+durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
+stdout silence, and socket/listener cleanup. A successful run prints:
+
+```text
+dsh-acp-completion smoke: PASS (unix + tcp, auth/handshake/subscribe/stream/events/cleanup, stdout silent)
+```
+
+The mock does not exercise Cordis loader row activation or real DSH event
+payloads; those remain manual verification steps.
+
+## Protocol
+
+See [`docs/DSH_ACP_SIDEBAND.md`](../../docs/DSH_ACP_SIDEBAND.md) for the
+transport, security model, JSON-RPC framing, event/feature contract, lifecycle,
+phasing, and frontend integration points.
