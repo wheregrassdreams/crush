@@ -20,6 +20,14 @@ type AgentCommand struct {
 	// Hint is the placeholder the agent supplied for the command's input.
 	// Empty when the command takes no input.
 	Hint string
+	// DefinitionID is the sideband command descriptor's stable definition
+	// identity (DSH CommandDescriptor.definitionId), when supplied. The
+	// palette uses it to map nativized capabilities rather than matching
+	// agent names or flavors.
+	DefinitionID string
+	// Source is the sideband command descriptor's source identity
+	// (usually definitionId), when supplied.
+	Source string
 }
 
 // CommandsUpdate announces that a session's advertised command list changed.
@@ -101,6 +109,12 @@ func mergeCommands(acp, sideband []AgentCommand) []AgentCommand {
 			}
 			if merged.Hint == "" {
 				merged.Hint = out[i].Hint
+			}
+			if merged.DefinitionID == "" {
+				merged.DefinitionID = out[i].DefinitionID
+			}
+			if merged.Source == "" {
+				merged.Source = out[i].Source
 			}
 			out[i] = merged
 			continue

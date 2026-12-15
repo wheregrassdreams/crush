@@ -332,6 +332,31 @@ type StreamOutcome struct {
 	Seq       int64  `json:"seq,omitempty"`
 }
 
+// PlanState is the result of plan.get and plan/set: the logged durable plan
+// mode plus whether a change is pending for the next accepted step.
+type PlanState struct {
+	SessionID string `json:"sessionId,omitempty"`
+	Active    bool   `json:"active"`
+	Pending   bool   `json:"pending,omitempty"`
+	Seq       int64  `json:"seq,omitempty"`
+}
+
+// PlanSetResult is the result of plan.set, including the native planMode.set
+// outcome (committed, queued, cancelled, or noop) when the server supplies it.
+type PlanSetResult struct {
+	PlanState
+	Outcome string `json:"outcome,omitempty"`
+}
+
+// PlanUpdateNotification is the params of the plan/update notification.
+type PlanUpdateNotification struct {
+	SessionID string `json:"sessionId"`
+	Active    bool   `json:"active"`
+	Pending   bool   `json:"pending,omitempty"`
+	Seq       int64  `json:"seq,omitempty"`
+	Source    string `json:"source,omitempty"`
+}
+
 // SessionEventNotification is one durable session/event notification.
 type SessionEventNotification struct {
 	SessionID string       `json:"sessionId"`

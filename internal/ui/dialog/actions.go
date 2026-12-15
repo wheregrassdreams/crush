@@ -64,11 +64,14 @@ type (
 	// conversation through a command it advertised. It is never sent when
 	// the agent advertises no "compact" command.
 	ActionCompactConversation struct{}
-	ActionTogglePills         struct{}
-	ActionExternalEditor      struct{}
-	ActionToggleYoloMode      struct{}
-	ActionToggleSysadminMode  struct{}
-	ActionSetPermissionMode   struct {
+	// ActionTogglePlanMode enters or leaves the connected workspace's native
+	// DSH plan mode (Shift+Tab's plan rung uses the same path).
+	ActionTogglePlanMode     struct{}
+	ActionTogglePills        struct{}
+	ActionExternalEditor     struct{}
+	ActionToggleYoloMode     struct{}
+	ActionToggleSysadminMode struct{}
+	ActionSetPermissionMode  struct {
 		Mode permission.PermissionMode
 	}
 	// ActionSetPermissionPreset selects a sideband permission preset rather

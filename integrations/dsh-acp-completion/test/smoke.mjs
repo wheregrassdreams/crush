@@ -374,6 +374,8 @@ async function runUnixScenario(root) {
     assert.equal(initialized.features.goals.servicesAvailable, false)
     assert.equal(initialized.features.queue.state, 'ready')
     assert.equal(initialized.features.queue.servicesAvailable, false)
+    assert.equal(initialized.features.plan.state, 'ready')
+    assert.equal(initialized.features.plan.servicesAvailable, false)
     assert.equal(initialized.limits.maxMessageBytes, 16 * 1024 * 1024)
 
     const ping = await peer.request('ping', { echo: 'smoke' })
@@ -822,7 +824,7 @@ async function runFeatureScenario(root) {
     assert.equal(initialized.features.sessions.servicesAvailable, false)
     assert.deepEqual(initialized.negotiatedFeatures, [
       'streaming', 'session-events', 'resync', 'commands', 'user-questions', 'permissions',
-      'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
+      'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
     ])
 
     const subscribed = await peer.request('subscribe', {
@@ -1328,7 +1330,7 @@ async function runNoServicesScenario(root) {
     const initialized = await initializePeer(peer, token)
     for (const feature of [
       'commands', 'user-questions', 'permissions', 'jobs',
-      'subagents', 'compaction', 'sessions', 'resync', 'goals', 'queue',
+      'subagents', 'compaction', 'sessions', 'resync', 'goals', 'plan', 'queue',
     ]) {
       assert.equal(initialized.features[feature].state, 'ready')
       assert.equal(initialized.features[feature].servicesAvailable, false, `${feature} servicesAvailable`)
@@ -1374,6 +1376,8 @@ async function runNoServicesScenario(root) {
       ['session/metadata', { sessionId: 'session-a' }, ['sessionQuery']],
       ['resync', {}, ['sessions', 'sessionQuery']],
       ['session/resync', { sessionId: 'session-a' }, ['sessionQuery']],
+      ['plan.get', { sessionId: 'session-a' }, ['planMode']],
+      ['plan.set', { sessionId: 'session-a', active: true }, ['planMode']],
     ]
     for (const [method, params, services] of absentCases) {
       const response = await peer.request(method, params)

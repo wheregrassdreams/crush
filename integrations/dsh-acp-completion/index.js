@@ -47,8 +47,9 @@ const KNOWN_CHANNELS = new Set([
   'session-meta',
   'goals',
   'queue',
+  'plan',
 ])
-const RESYNC_CHANNELS = new Set(['subagents', 'compaction', 'session-meta'])
+const RESYNC_CHANNELS = new Set(['subagents', 'compaction', 'session-meta', 'plan'])
 
 /**
  * Feature manifest advertised during initialize. `ready` features are
@@ -135,6 +136,13 @@ const FEATURES = [
     state: 'ready',
     methods: ['goals.get', 'goals.control', 'goals/update', 'goals/activation'],
     services: ['goals'],
+  },
+  {
+    name: 'plan',
+    version: 1,
+    state: 'ready',
+    methods: ['plan.get', 'plan.set', 'plan/update'],
+    services: ['planMode'],
   },
   {
     name: 'sessions',
@@ -1686,6 +1694,16 @@ class Connection {
         this.sendResult(id, this.sideband.handleGoalsControl(params))
         return
       }
+      case 'plan.get':
+      case 'plan/get': {
+        this.sendResult(id, this.sideband.handlePlanGet(params))
+        return
+      }
+      case 'plan.set':
+      case 'plan/set': {
+        this.sendResult(id, this.sideband.handlePlanSet(params))
+        return
+      }
       case 'queue.list':
       case 'queue/list': {
         this.sendResult(id, this.sideband.handleQueueList(params))
@@ -1912,6 +1930,7 @@ class Sideband {
     this.titleSeqs = new Map()
     this.resyncSeq = 0
     this.goalStates = new Map()
+    this.planStates = new Map()
     this.queueMeta = new Map()
     this.queueFingerprints = new Map()
     this.queueRequests = new Map()
@@ -1952,6 +1971,7 @@ class Sideband {
     this.subscribeEvent('commands/change', () => this.handleCommandsChange(), { global: true })
     this.subscribeEvent('goal/changed', payload => this.handleGoalChanged(payload), { global: true })
     this.subscribeEvent('goal/activation-changed', payload => this.handleGoalActivationChanged(payload), { global: true })
+    this.ensureProjectionSubscription()
     this.subscribeEvent(
       'agent/inbox/inserted',
       payload => this.handleInboxEvent('inserted', payload),
@@ -2011,6 +2031,41 @@ class Sideband {
     }
   }
 
+  /** Subscribe to session projection changes for plan state when available. */
+  ensureProjectionSubscription() {
+    if (this.closed) return
+    const projections = safeGet(this.ctx, 'sessionProjections')
+    if (projections === undefined || typeof projections.onEventChanged !== 'function') return
+    try {
+      const dispose = projections.onEventChanged((session, changes, seq) => {
+        this.handleProjectionEventChanged(session, changes, seq)
+      })
+      if (typeof dispose === 'function') this.disposers.push(dispose)
+    } catch {
+      // Optional projection change feed unavailable.
+    }
+  }
+
+  handleProjectionEventChanged(session, changes, seq) {
+    try {
+      if (!Array.isArray(changes)) return
+      const sessionId = sessionIdOf(session)
+      if (sessionId === undefined) return
+      const change = changes.find(entry => entry?.key === 'plan')
+      if (change === undefined) return
+      const value = change.val
+      if (!isRecord(value) || typeof value.active !== 'boolean') return
+      this.publishPlanUpdate(sessionId, {
+        active: value.active,
+        pending: value.pending === true,
+        ...(typeof seq === 'number' ? { seq } : {}),
+        source: 'projection',
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
   handleStream(payload) {
     try {
       const agent = payload?.agent
@@ -2063,6 +2118,16 @@ class Sideband {
         this.handleGoalChangeEvent(session, sessionId, event)
       } else if (event.type === 'agent/inbox/spliced') {
         this.handleInboxSplicedEvent(sessionId, event)
+      } else if (event.type === 'plan/mode') {
+        this.handlePlanModeEvent(sessionId, event)
+      } else if (
+        event.type === 'command/run'
+        || event.type === 'command/done'
+      ) {
+        this.syncPlanProjection(session, sessionId, {
+          ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+          source: 'session/event',
+        })
       }
       if (event.type === 'subagent/catalog') {
         this.handleSubagentCatalog(session, sessionId, event)
@@ -3888,6 +3953,7 @@ class Sideband {
       if (kind === 'disposed') {
         this.titleSeqs.delete(sessionId)
         this.goalStates.delete(sessionId)
+        this.planStates.delete(sessionId)
         this.queueMeta.delete(sessionId)
         this.queueFingerprints.delete(sessionId)
         this.queueRequests.delete(sessionId)
@@ -5177,6 +5243,288 @@ class Sideband {
     }
   }
 
+  // ── Plan mode ────────────────────────────────────────────────────────────
+
+  /** Normalize one plan state (active + optional pending flag). */
+  normalizePlanState(raw) {
+    if (!isRecord(raw) || typeof raw.active !== 'boolean') return undefined
+    return {
+      active: raw.active,
+      ...(raw.pending === true ? { pending: true } : {}),
+    }
+  }
+
+  /** Read the projection's plan view when available. */
+  planProjectionState(session) {
+    if (session === undefined || session === null) return undefined
+    const values = projectionValuesOf(this.ctx, session)
+    const projected = values?.plan
+    if (!isRecord(projected) || typeof projected.active !== 'boolean') return undefined
+    return {
+      active: projected.active,
+      ...(projected.pending === true ? { pending: true } : {}),
+    }
+  }
+
+  /** Resolve current plan state from planMode.get with a projection fallback. */
+  readPlanState(sessionId, agent) {
+    const service = safeGet(this.ctx, 'planMode')
+    if (service === undefined) return undefined
+    const session = agent?.session ?? getSession(this.ctx, sessionId)
+    const projected = this.planProjectionState(session)
+    let raw
+    if (typeof service.get === 'function') {
+      raw = service.get(agent)
+    }
+    if (raw === undefined && projected === undefined) return undefined
+    if (raw === undefined) return projected
+    if (!isRecord(raw) || typeof raw.active !== 'boolean') {
+      throw new RpcError(ERRORS.INTERNAL, 'planMode.get returned an invalid plan state')
+    }
+    // DSH planMode.get exposes `pending` as the selected target; the plan
+    // projection exposes `pending` as "a change is pending". Both normalize
+    // to the projection shape.
+    let pending = typeof raw.pending === 'boolean' ? raw.pending !== raw.active : false
+    if (projected?.pending === true) pending = true
+    return {
+      active: raw.active,
+      ...(pending ? { pending: true } : {}),
+    }
+  }
+
+  /** Remember a read plan state without emitting a notification. */
+  rememberPlanState(sessionId, { active, pending } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof active !== 'boolean') return
+    const pendingFlag = pending === true
+    const signature = `${active ? '1' : '0'}:${pendingFlag ? '1' : '0'}`
+    const previous = this.planStates.get(sessionId)
+    this.planStates.set(sessionId, {
+      active,
+      pending: pendingFlag,
+      ...(previous?.seq === undefined ? {} : { seq: previous.seq }),
+      signature,
+    })
+  }
+
+  /** Publish one deduplicated plan/update notification on the plan channel. */
+  publishPlanUpdate(sessionId, { active, pending, seq, source } = {}) {
+    if (this.closed) return
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof active !== 'boolean') return
+    const pendingFlag = pending === true
+    const signature = `${active ? '1' : '0'}:${pendingFlag ? '1' : '0'}`
+    const previous = this.planStates.get(sessionId)
+    if (previous?.signature === signature) {
+      if (previous.seq === undefined && typeof seq === 'number') previous.seq = seq
+      return
+    }
+    let stateSeq
+    if (typeof seq === 'number') {
+      stateSeq = seq
+    } else if (previous !== undefined) {
+      stateSeq = previous.seq
+    }
+    this.planStates.set(sessionId, {
+      active,
+      pending: pendingFlag,
+      ...(stateSeq === undefined ? {} : { seq: stateSeq }),
+      signature,
+    })
+    this.broadcast('plan', sessionId, 'plan/update', {
+      sessionId,
+      active,
+      ...(pendingFlag ? { pending: true } : {}),
+      ...(stateSeq === undefined ? {} : { seq: stateSeq }),
+      ...(typeof source === 'string' ? { source } : {}),
+    })
+  }
+
+  /** Fold one durable plan/mode event into a plan/update notification. */
+  handlePlanModeEvent(sessionId, event) {
+    try {
+      const data = event?.data
+      if (!isRecord(data) || typeof data.active !== 'boolean') return
+      this.publishPlanUpdate(sessionId, {
+        active: data.active,
+        pending: false,
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        source: 'session/event',
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Read the plan projection after a durability event and publish changes. */
+  syncPlanProjection(session, sessionId, { seq, source } = {}) {
+    try {
+      const projected = this.planProjectionState(session)
+      if (projected === undefined) return
+      this.publishPlanUpdate(sessionId, {
+        ...projected,
+        ...(typeof seq === 'number' ? { seq } : {}),
+        ...(typeof source === 'string' ? { source } : {}),
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Handle plan.get / plan/get. */
+  handlePlanGet(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'plan.get params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const service = safeGet(this.ctx, 'planMode')
+    if (service === undefined) throw featureUnavailable('plan', ['planMode'])
+    const agent = getAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    let raw
+    try {
+      raw = this.readPlanState(sessionId, agent)
+    } catch (error) {
+      if (error instanceof RpcError) throw error
+      throw mapCodedError(error, ERRORS.INTERNAL, 'plan.get failed')
+    }
+    if (raw === undefined) throw featureUnavailable('plan', ['planMode'])
+    const state = this.normalizePlanState(raw)
+    if (state === undefined) {
+      throw new RpcError(ERRORS.INTERNAL, 'plan.get returned an invalid plan state')
+    }
+    this.rememberPlanState(sessionId, state)
+    return {
+      sessionId,
+      active: state.active,
+      ...(state.pending === true ? { pending: true } : {}),
+    }
+  }
+
+  /** Handle plan.set / plan/set by calling native planMode.set. */
+  handlePlanSet(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'plan.set params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    if (typeof params.active !== 'boolean') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'active must be a boolean', {
+        code: 'INVALID_PARAMS',
+        field: 'active',
+      })
+    }
+    const service = this.requireService('planMode', ['set'], 'plan')
+    const agent = getAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    let before
+    try {
+      before = this.readPlanState(sessionId, agent)
+    } catch {
+      before = undefined
+    }
+    let outcome
+    try {
+      const raw = service.set(agent, params.active)
+      if (typeof raw === 'string') outcome = raw
+    } catch (error) {
+      throw mapCodedError(error, ERRORS.INTERNAL, 'plan.set failed')
+    }
+    let state
+    try {
+      state = this.readPlanState(sessionId, agent)
+    } catch {
+      state = undefined
+    }
+    if (state === undefined) {
+      const active = before?.active ?? false
+      if (outcome === 'committed') {
+        state = { active: params.active }
+      } else if (outcome === 'queued') {
+        state = {
+          active,
+          ...(params.active !== active ? { pending: true } : {}),
+        }
+      } else {
+        state = {
+          active,
+          ...(before?.pending === true ? { pending: true } : {}),
+        }
+      }
+    }
+    const normalized = this.normalizePlanState(state) ?? { active: params.active }
+    this.publishPlanUpdate(sessionId, {
+      ...normalized,
+      source: 'plan.set',
+    })
+    return {
+      sessionId,
+      active: normalized.active,
+      ...(normalized.pending === true ? { pending: true } : {}),
+      ...(outcome === undefined ? {} : { outcome }),
+    }
+  }
+
+  /** Fold durable plan/mode events as a fallback for cold resync snapshots. */
+  foldPlanStateFromEvents(events) {
+    let active = false
+    for (const event of Array.isArray(events) ? events : []) {
+      if (event?.type === 'plan/mode' && typeof event.data?.active === 'boolean') {
+        active = event.data.active
+      }
+    }
+    return { active }
+  }
+
+  /** Best-effort current plan state for resync snapshots without throwing. */
+  planStateForResync(sessionId, events) {
+    const agent = getAgent(this.ctx, sessionId)
+    const session = agent?.session ?? getSession(this.ctx, sessionId)
+    try {
+      if (agent !== undefined) {
+        const live = this.readPlanState(sessionId, agent)
+        if (live !== undefined) return live
+      }
+      const projected = this.planProjectionState(session)
+      if (projected !== undefined) return projected
+    } catch {
+      // Fall back to the durable fold.
+    }
+    return this.foldPlanStateFromEvents(events ?? sessionEvents(session))
+  }
+
+  /** Collect plan states for the resync snapshot and refresh the cache. */
+  collectPlanResyncStates(sessionsFilter) {
+    const ids = new Set()
+    if (sessionsFilter !== undefined) {
+      for (const id of sessionsFilter) ids.add(id)
+    } else {
+      for (const id of liveSessionIds(this.ctx)) ids.add(id)
+      for (const id of this.planStates.keys()) ids.add(id)
+    }
+    const states = []
+    for (const sessionId of ids) {
+      const live = getSession(this.ctx, sessionId)
+      const state = this.planStateForResync(sessionId, live === undefined ? undefined : sessionEvents(live))
+      if (state === undefined) continue
+      const normalized = this.normalizePlanState(state) ?? { active: false }
+      this.publishPlanUpdate(sessionId, { ...normalized, source: 'resync' })
+      states.push({
+        sessionId,
+        active: normalized.active,
+        ...(normalized.pending === true ? { pending: true } : {}),
+      })
+    }
+    return states
+  }
+
   // ── P2: queue and steer ─────────────────────────────────────────────────
 
   /** Resolve a live Agent through ctx.agents for queue operations. */
@@ -5818,7 +6166,7 @@ class Sideband {
       }
       if (!options.sessions.includes('*')) sessionsFilter = new Set(options.sessions)
     }
-    let channelNames = ['subagents', 'compaction', 'session-meta']
+    let channelNames = ['subagents', 'compaction', 'session-meta', 'plan']
     if (options.channels !== undefined) {
       if (!Array.isArray(options.channels)
         || options.channels.some(channel => typeof channel !== 'string')) {
@@ -5865,6 +6213,11 @@ class Sideband {
     if (channelNames.includes('compaction')) {
       channels.compaction = {
         snapshots: await this.collectCompactionResyncSnapshots(sessionsFilter),
+      }
+    }
+    if (channelNames.includes('plan')) {
+      channels.plan = {
+        states: this.collectPlanResyncStates(sessionsFilter),
       }
     }
     if (sessionsFilter !== undefined) {
@@ -5965,6 +6318,19 @@ class Sideband {
     }
     if (requestedChannels === undefined || requestedChannels.has('session-meta')) {
       result.channels['session-meta'] = { session: metadata }
+    }
+    if (requestedChannels === undefined || requestedChannels.has('plan')) {
+      const folded = this.foldPlanStateFromEvents(snapshot.events)
+      const planned = this.planStateForResync(sessionId, snapshot.events) ?? folded
+      const normalized = this.normalizePlanState(planned) ?? { active: false }
+      result.channels.plan = {
+        state: {
+          sessionId,
+          active: normalized.active,
+          ...(normalized.pending === true ? { pending: true } : {}),
+        },
+      }
+      this.publishPlanUpdate(sessionId, { ...normalized, source: 'resync' })
     }
     return result
   }

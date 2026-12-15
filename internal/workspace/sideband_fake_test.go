@@ -37,6 +37,14 @@ type wsFakeSideband struct {
 	commandLists      chan string
 	commandExecutes   chan wsFakeCommandExecute
 
+	planMu       sync.Mutex
+	planStates   map[string]map[string]any
+	planGetCalls []map[string]any
+	planSetCalls []map[string]any
+	planGetErr   *wsFakeSidebandRPCError
+	planSetErr   *wsFakeSidebandRPCError
+	planOnSet    func(sessionID string, active bool) *wsFakeSidebandRPCError
+
 	mu         sync.Mutex
 	closed     bool
 	jobsList   func(sessionID string) []any
@@ -171,6 +179,13 @@ func defaultWSFakeFeatures() map[string]any {
 			"services":          []string{"sessions", "sessionQuery", "sessionTitle"},
 			"servicesAvailable": true,
 		},
+		"plan": map[string]any{
+			"version":           1,
+			"state":             "ready",
+			"methods":           []string{"plan.get", "plan.set", "plan/update"},
+			"services":          []string{"planMode"},
+			"servicesAvailable": true,
+		},
 	}
 }
 
@@ -239,6 +254,7 @@ func startWSFakeSidebandWithFeatures(t *testing.T, features map[string]any) *wsF
 		permissionOptions:       defaultWSFakePermissionOptions(),
 		permissionDefaultPreset: "workspace-write",
 		permissionStates:        make(map[string]map[string]any),
+		planStates:              make(map[string]map[string]any),
 	}
 	ln, err := net.Listen("unix", s.socketPath)
 	require.NoError(t, err)
@@ -446,8 +462,9 @@ func (s *wsFakeSideband) supportedChannels() []string {
 		"compaction":     "compaction",
 		"session-meta":   "sessions",
 		"queue":          "queue",
+		"plan":           "plan",
 	}
-	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta", "queue"}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta", "queue", "plan"}
 	var supported []string
 	for _, channel := range order {
 		feature, ok := s.features[featuresForChannel[channel]]
@@ -509,6 +526,109 @@ func (s *wsFakeSideband) waitCommandExecute(t *testing.T) wsFakeCommandExecute {
 
 func (c *wsFakeSidebandConn) pushCommandsChanged() error {
 	return c.notify("commands/changed", map[string]any{})
+}
+
+func (s *wsFakeSideband) setPlanState(sessionID string, active, pending bool) {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	if s.planStates == nil {
+		s.planStates = make(map[string]map[string]any)
+	}
+	state := map[string]any{"sessionId": sessionID, "active": active}
+	if pending {
+		state["pending"] = true
+	}
+	s.planStates[sessionID] = state
+}
+
+func (s *wsFakeSideband) setPlanErrs(getErr, setErr *wsFakeSidebandRPCError) {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	s.planGetErr = getErr
+	s.planSetErr = setErr
+}
+
+func (s *wsFakeSideband) setPlanOnSet(fn func(sessionID string, active bool) *wsFakeSidebandRPCError) {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	s.planOnSet = fn
+}
+
+func (s *wsFakeSideband) planGetRequests() []map[string]any {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	return cloneFakeMaps(s.planGetCalls)
+}
+
+func (s *wsFakeSideband) planSetRequests() []map[string]any {
+	s.planMu.Lock()
+	defer s.planMu.Unlock()
+	return cloneFakeMaps(s.planSetCalls)
+}
+
+func (s *wsFakeSideband) handlePlanRequest(c *wsFakeSidebandConn, id json.RawMessage, method string, params json.RawMessage) bool {
+	requestParams := map[string]any{}
+	if len(params) > 0 && string(params) != "null" {
+		_ = json.Unmarshal(params, &requestParams)
+	}
+	sendRPCError := func(rpcErr *wsFakeSidebandRPCError) {
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"error": map[string]any{
+				"code":    rpcErr.Code,
+				"message": rpcErr.Message,
+				"data":    rpcErr.Data,
+			},
+		})
+	}
+	switch method {
+	case "plan.get", "plan/get":
+		sessionID, _ := requestParams["sessionId"].(string)
+		s.planMu.Lock()
+		s.planGetCalls = append(s.planGetCalls, cloneFakeMap(requestParams))
+		if s.planGetErr != nil {
+			rpcErr := *s.planGetErr
+			s.planMu.Unlock()
+			sendRPCError(&rpcErr)
+			return true
+		}
+		state, ok := s.planStates[sessionID]
+		if !ok {
+			state = map[string]any{"sessionId": sessionID, "active": false}
+		}
+		state = cloneFakeMap(state)
+		s.planMu.Unlock()
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": state})
+		return true
+	case "plan.set", "plan/set":
+		sessionID, _ := requestParams["sessionId"].(string)
+		active, _ := requestParams["active"].(bool)
+		s.planMu.Lock()
+		s.planSetCalls = append(s.planSetCalls, cloneFakeMap(requestParams))
+		fn := s.planOnSet
+		s.planMu.Unlock()
+		if fn != nil {
+			if rpcErr := fn(sessionID, active); rpcErr != nil {
+				sendRPCError(rpcErr)
+				return true
+			}
+		}
+		s.planMu.Lock()
+		if s.planSetErr != nil {
+			rpcErr := *s.planSetErr
+			s.planMu.Unlock()
+			sendRPCError(&rpcErr)
+			return true
+		}
+		state := map[string]any{"sessionId": sessionID, "active": active, "outcome": "committed"}
+		s.planStates[sessionID] = state
+		result := cloneFakeMap(state)
+		s.planMu.Unlock()
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+		return true
+	}
+	return false
 }
 
 func (c *wsFakeSidebandConn) close() {
@@ -1479,6 +1599,9 @@ func (c *wsFakeSidebandConn) serve() {
 				if c.server.handlePermissionRequest(c, env.ID, env.Method, env.Params) {
 					continue
 				}
+				if c.server.handlePlanRequest(c, env.ID, env.Method, env.Params) {
+					continue
+				}
 				_ = c.send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      env.ID,
@@ -1576,4 +1699,8 @@ func (c *wsFakeSidebandConn) pushSessionUpdated(params map[string]any) error {
 
 func (c *wsFakeSidebandConn) pushQueueUpdated(snapshot map[string]any) error {
 	return c.notify("queue/updated", snapshot)
+}
+
+func (c *wsFakeSidebandConn) pushPlanUpdate(params map[string]any) error {
+	return c.notify("plan/update", params)
 }

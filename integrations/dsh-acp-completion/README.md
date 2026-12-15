@@ -9,7 +9,8 @@ version/feature-manifest handshake, forwards live assistant-stream frames and
 durable session events, and implements the P0, P1, and P2 feature batches:
 commands, user questions/plan review, permission presets + observe-only
 approval metadata, jobs read/control foundation, subagents, compaction, session
-metadata/title/rename/list/transcript, basic snapshot resync, goals
+metadata/title/rename/list/transcript, basic snapshot resync, native plan
+mode (`plan.get`/`plan.set`/`plan/update` over `ctx.planMode`), goals
 (state/control/notifications), and queue/steer (list/submit/update/clear +
 notifications). Its bundle patch also mounts the shipped
 `@deepseek-ai/dsh-tool-ask-user` row (`acp-completion-tool-ask-user`, gated on
@@ -19,7 +20,7 @@ waterfall answerer supplies the answer path. It writes nothing to stdout: the
 `acp` profile reserves stdout for ACP frames. It uses only Node built-ins (no
 dependencies, no `@deepseek-ai/*` imports).
 
-## Status: P0 + P1 + P2 goals/queue implemented; mock tests + isolated real-DSH e2e
+## Status: P0 + P1 + P2 incl. plan mode implemented; mock tests + isolated real-DSH e2e
 
 - **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
   Unix socket and TCP fallback, bearer-token rejection, protocol-version
@@ -56,8 +57,12 @@ dependencies, no `@deepseek-ai/*` imports).
     `test/sessions-perf.mjs` covers bounded cold-read concurrency, single-flight
     list coalescing, revision-checked caching, event/title invalidation,
     deterministic order, and corrupt/missing errors;
-  - resync: `resync` snapshot (subagents/compaction/session-meta/cursors/limits)
-    and `session/resync` per-session snapshot with `afterSeq`;
+  - resync: `resync` snapshot (subagents/compaction/session-meta/plan/cursors/
+    limits) and `session/resync` per-session snapshot with `afterSeq`;
+  - plan mode: `plan.get`, `plan.set` (committed/queued/pending/cancelled/
+    noop), deduped `plan/update` notifications from durable `plan/mode` and
+    projection changes, projection fallback, `plan` resync snapshot, typed
+    errors and absent-service `FEATURE_UNAVAILABLE` (`services: ["planMode"]`);
 
   and P2 features (`test/p2.mjs`):
   - goals: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/
@@ -83,15 +88,16 @@ dependencies, no `@deepseek-ai/*` imports).
   nor `ask_user_question`; the live agent tool catalog includes
   `ask_user_question` (and `exit_plan_mode`), observed with a test-only probe
   bundle in the isolated profile without sending a model prompt;
-  discovery/socket permissions and bearer auth; the twelve-feature ready
+  discovery/socket permissions and bearer auth; the thirteen-feature ready
   manifest (`streaming`, `session-events`,
   `resync`, `commands`, `user-questions`, `permissions`, `subagents`,
-  `compaction`, `goals`, `sessions`, `queue`, `jobs`) with all ten
+  `compaction`, `goals`, `plan`, `sessions`, `queue`, `jobs`) with all eleven
   service-backed features reporting `servicesAvailable: true`; subscription to
-  all eleven implemented channels; ACP `session/new`/`session/close`; live
+  all twelve implemented channels; ACP `session/new`/`session/close`; live
   `session/event`, `permissions/changed`, and `sessions/updated`
   notifications; commands, permissions, jobs, read-only `goals.get` /
-  `queue.list`, and a typed missing queue item error; P1
+  `queue.list`, `plan.get`/`plan.set` with `plan/mode` events and
+  `plan/update`, and a typed missing queue item error; P1
   `sessions.list`/`metadata`/detail/transcript (log + surface)/rename and
   title notifications; no-compaction `compaction.summary`; empty
   `subagents.list`; and `resync`/`session/resync` snapshots with limits. See
@@ -113,8 +119,8 @@ dependencies, no `@deepseek-ai/*` imports).
   sources and the mock tests. Goal mutations are intentionally not e2e-mutated
   without a model/provider because arming a goal can wake the goal-round
   driver.
-- **Planned (advertised as `planned` in the handshake):** none currently; goals
-  and queue/steer are `ready`, while session fork/cancel/rewind remain
+- **Planned (advertised as `planned` in the handshake):** none currently; plan
+  mode, goals and queue/steer are `ready`, while session fork/cancel/rewind remain
   unimplemented and are not advertised. Full journal replay and active
   assistant-stream resync baseline are not included (basic snapshot only);
   `session/list` pagination and message-aligned transcript paging are not yet
@@ -129,7 +135,7 @@ dependencies, no `@deepseek-ai/*` imports).
 | `cordis.patch.yml` | Inserts `acp-completion-sideband` and `acp-completion-tool-ask-user` (`@deepseek-ai/dsh-tool-ask-user`), both with `inject: [acpAppStartup]`; does not touch `acp` or disable any row. |
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
 | `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx (P0/P1). |
-| `test/p2.mjs` | Dependency-free Node 22 P2 test for goals and queue/steer with a mock ctx. |
+| `test/p2.mjs` | Dependency-free Node 22 P2 test for goals, plan mode (get/set/events/projection/resync), and queue/steer with a mock ctx. |
 | `test/sessions-perf.mjs` | Dependency-free Node 22 test for `sessions.list` cold-read latency, bounded concurrency, single-flight, caching, and invalidation. |
 | `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access), including `--dump-config`, `--help` gating, and a temp probe bundle that snapshots the live agent tool catalog. |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
@@ -249,13 +255,14 @@ filtering, every mapped streaming delta kind, committed end reconciliation,
 durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
 stdout silence, socket/listener cleanup, and the P0/P1/P2 feature matrices
 (commands, user questions, permissions/approval metadata, jobs, subagents,
-compaction, sessions metadata/title/rename/transcript, resync, goals,
-queue/steer, and typed unavailable errors when services are absent). Successful
+compaction, sessions metadata/title/rename/transcript, resync, plan mode,
+goals, queue/steer, and typed unavailable errors when services are absent).
+Successful
 runs print:
 
 ```text
 dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)
-dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)
+dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)
 dsh-acp-completion sessions-perf: PASS (bounded concurrency, single-flight, cache/invalidation, order/errors, stdout silent)
 ```
 

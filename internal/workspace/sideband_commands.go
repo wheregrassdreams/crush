@@ -298,9 +298,11 @@ func sidebandCommandsFromDescriptors(descs []sidebandCommandDescriptor) []AgentC
 			hint = desc.Input.Hint
 		}
 		out = append(out, AgentCommand{
-			Name:        name,
-			Description: desc.Description,
-			Hint:        hint,
+			Name:         name,
+			Description:  desc.Description,
+			Hint:         hint,
+			DefinitionID: strings.TrimSpace(desc.DefinitionID),
+			Source:       strings.TrimSpace(desc.Source),
 		})
 	}
 	return out

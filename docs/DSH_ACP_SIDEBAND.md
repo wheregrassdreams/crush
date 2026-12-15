@@ -1,10 +1,11 @@
 # DSH ACP-completion sideband
 
-Status: **protocol contract + plugin P0/P1/P2 goals & queue feature batches +
+Status: **protocol contract + plugin P0/P1/P2 batches incl. plan mode +
 Crush client**. This branch delivers the DSH-side plugin with P0 (commands,
 user questions, permission presets + approval metadata, jobs read/control
 foundation), P1 (subagents, compaction, session metadata/title/rename/list/
-transcript, basic snapshot resync), P2 (goals state/control/notifications and
+transcript, basic snapshot resync), plan mode (native `ctx.planMode`
+get/set/projection/notifications), P2 (goals state/control/notifications and
 queue/steer list/submit/update/clear/notifications), the protocol contract,
 the Crush (Go) sideband client (`internal/sideband`) and its ACP workspace
 integration. ACP remains authoritative for sessions, tools, permissions,
@@ -33,7 +34,9 @@ What is verified vs pending:
 | Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation for both bundle rows, `--dump-config` showing `acp-completion-tool-ask-user`, `--help` gating (no sideband, no `ask_user_question`), `ask_user_question` in the live agent tool catalog, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, interactive questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
 | Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
 | Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
-| Goals, queue/steer, session fork/cancel/rewind | Goals and queue/steer are **implemented ready** (§7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
+| Plan mode (`plan.get`, `plan.set`, `plan/update`) | Implemented **ready** wrapping `ctx.planMode` (`get`/`set`) with the `plan` projection fallback, durable `plan/mode` folding, projection change-feed notifications, and a `plan` resync snapshot channel. Smoke-tested with a mock `planMode`/projection (get/set committed+queued+pending/noop, errors, events, projection changes, resync, absent service, cleanup). Live-Agent only; pending selections are process-local. |
+
+| Goals, queue/steer, plan, session fork/cancel/rewind | Plan mode, goals, and queue/steer are **implemented ready** (§7.10, §7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
 
 ---
 
@@ -120,7 +123,8 @@ dsh --profile acp process
 │     • ctx.on('session/created'|'disposed'|'flush')           │
 │     • ctx.on('llm/stream') compaction summary chunk observer │
 │     • ctx.on('goal/changed'|'goal/activation-changed')        │
-│     • durable session/event goal/change + agent/inbox/spliced │
+│     • sessionProjections.onEventChanged -> plan/update        │
+│     • durable session/event plan/mode, goal/change, inbox     │
 │     • ctx.on('agent/inbox/inserted'|'claimed'|'discarded')    │
 │     • ctx.jobs.events.subscribe(...) -> jobs/event           │
 │     • ctx.get(...) optional services for ready/planned features │
@@ -411,8 +415,9 @@ Other than `initialize`, all require an authenticated connection.
   `approval/request`), `"jobs"` (`jobs/event`), `"subagents"`
   (`subagents/update`), `"compaction"` (`compaction/update`,
   `compaction/summaryChunk`), `"session-meta"` (`sessions/updated`),
-  `"goals"` (`goals/update`, `goals/activation`), and `"queue"`
-  (`queue/updated`). Default is `["stream", "session"]`; clients must
+  `"goals"` (`goals/update`, `goals/activation`), `"queue"`
+  (`queue/updated`), and `"plan"` (`plan/update`). Default is
+  `["stream", "session"]`; clients must
   subscribe to the other channels to receive their notifications or to answer
   user questions. Unknown channel names are rejected with `-32602` and
   `data.supported`.
@@ -620,8 +625,8 @@ active assistant-stream attempt are **not implemented**; clients must discard
 live drafts on reconnect and re-read transcripts/surfaces as needed. The
 legacy §5.4 `assistantStream` baseline shape is deferred.
 
-**`resync`** — request `{ "sessions"?: ["session-a", ...] | ["*"], "channels"?: ["subagents", "compaction", "session-meta"] }`.
-`channels` defaults to all three snapshot channels; unsupported channel names
+**`resync`** — request `{ "sessions"?: ["session-a", ...] | ["*"], "channels"?: ["subagents", "compaction", "session-meta", "plan"] }`.
+`channels` defaults to all four snapshot channels; unsupported channel names
 return `-32602` with `data.supported`. `sessions` filters snapshot sections;
 `"*"` or omission means all live/known sessions. Requires `ctx.sessions`
 (live) or `ctx.sessionQuery`; absent storage returns `-32003`
@@ -637,7 +642,8 @@ Result:
   "channels": {
     "subagents": { "entries": [ /* normalized SubagentRecord entries (§7.4) */ ] },
     "compaction": { "snapshots": [ /* latest CompactionSnapshot per session (§7.5) */ ] },
-    "session-meta": { "sessions": [ /* SessionSummary entries (§7.6) */ ] }
+    "session-meta": { "sessions": [ /* SessionSummary entries (§7.6) */ ] },
+    "plan": { "states": [ /* { sessionId, active, pending? } per session (§7.10) */ ] }
   },
   "cursors": { "session-a": 42, "session-cold": 1 },
   "limits": { "snapshotOnly": true, "fullJournalReplay": false, "assistantStreamBaseline": false }
@@ -672,7 +678,8 @@ Result:
   "channels": {
     "subagents": { "entries": [] },
     "compaction": { "snapshot": { /* CompactionSnapshot */ } },
-    "session-meta": { "session": { /* SessionSummary */ } }
+    "session-meta": { "session": { /* SessionSummary */ } },
+    "plan": { "state": { "sessionId": "session-a", "active": false } }
   },
   "limits": { "snapshotOnly": true, "fullJournalReplay": false, "assistantStreamBaseline": false }
 }
@@ -685,11 +692,13 @@ Result:
   client renders. Deduplicate any racing durable `session/event` by `seq`
   against `cursor`; discard live `assistant/stream` drafts and wait for the
   next `start` frame. Do not assume undelivered notifications were replayed.
-  Goals and queue are also snapshot-reconciled on reconnect through
-  `goals.get {sessionId}` and `queue.list {sessionId}` (neither is part of the
-  `resync` channel set); clients should treat those reads as read-only
-  snapshots and keep folding `goal/change` / `agent/inbox/spliced` durable
-  events afterward.
+  Plan state is included in the `plan` resync channel (and `plan.get` remains
+  available); `plan/mode` durable events and `plan/update` notifications keep
+  it current afterward. Goals and queue are also snapshot-reconciled on
+  reconnect through `goals.get {sessionId}` and `queue.list {sessionId}`
+  (neither is part of the `resync` channel set); clients should treat those
+  reads as read-only snapshots and keep folding `goal/change` /
+  `agent/inbox/spliced` durable events afterward.
 
 ---
 
@@ -748,6 +757,7 @@ Events observed on the live feed (from installed DSH packages) include:
 - Permissions/approval: `permission/preset`, `sandbox/mode`,
   `approval/policy`, `approval/asked`, `approval/decided`.
 - Title: `session/title` (`title`, `messageSeqs`, `source`).
+- Plan mode: `plan/mode` (`{ active }`, log-only whole-value replace).
 - Goals: `goal/change` (full snapshot mutation or clear tombstone).
 - Compaction: `compaction/start`, `compaction/summary`, `compaction/end`,
   `compaction/prune`.
@@ -784,9 +794,10 @@ with the earlier scaffold contract, the slash RPC aliases `commands/list`,
 `subagents/transcript`, `subagents/prompt`, `subagents/interrupt`,
 `compaction/summary`, `sessions/list`, `sessions/metadata`,
 `sessions/rename`, `sessions/transcript`, `goals/get`, `goals/state`,
-`goals/control`, `queue/list`, `queue/submit`, `queue/update`, `queue/clear`,
-`queue/cancel`, and the singular `session/list`, `session/metadata`,
-`session/rename`, `session/transcript` aliases are also accepted.
+`goals/control`, `plan/get`, `plan/set`, `queue/list`, `queue/submit`,
+`queue/update`, `queue/clear`, `queue/cancel`, and the singular
+`session/list`, `session/metadata`, `session/rename`,
+`session/transcript` aliases are also accepted.
 `sessions.resync` and `sessions/resync` alias `session/resync`. New clients
 should use the canonical names advertised in the manifest; aliases may be
 removed in a future protocol bump.
@@ -2416,6 +2427,107 @@ driver.
 
 ---
 
+### 7.10 Plan mode (`plan`, ready)
+
+DSH pieces used (0.2.2-rc.5): optional `ctx.planMode`
+(`PlanModeController` from `@deepseek-ai/dsh-plan-mode`): `get(agent)` returns
+`{ active, pending? }` where `pending` is the selected target while a change
+awaits the next accepted step; `set(agent, active)` returns `committed`,
+`queued`, `cancelled`, or `noop`; the `plan` session projection exposes
+`{ active, pending }` (`pending` is true while a selection differs from the
+logged state); durable `plan/mode { active }` events; the `/plan` command; and
+the `exit_plan_mode` review tool. Manifest: `state: "ready"`,
+`services: ["planMode"]`, methods `plan.get`, `plan.set`, `plan/update`.
+Channel `"plan"` carries `plan/update`.
+
+Plan state wire shape (both read and notification results use the projection
+convention):
+
+```json
+{ "sessionId": "session-a", "active": true, "pending": true }
+```
+
+`active` is the logged durable mode; `pending` is omitted unless true, and
+means a sideband mode change is waiting for the next accepted step (the
+effective target is `pending ? !active : active`). The plugin normalizes
+`ctx.planMode.get`'s selected-target `pending` field into this shape and also
+consults the `plan` projection when available.
+
+**`plan.get`** (`plan/get` alias) — request `{ "sessionId": "session-a" }`.
+Requires a live Agent (`ctx.agents.get`) and `ctx.planMode` (or a readable
+`plan` projection). Result: `{ "sessionId", "active", "pending"? }`. Reads
+update the plugin's dedupe cache without emitting a notification. Errors:
+`-32602` missing `sessionId`, `-32005` `SESSION_NOT_LIVE` when the Agent is
+not live, `-32003` `FEATURE_UNAVAILABLE` (`services: ["planMode"]`) when the
+service is absent.
+
+**`plan.set`** (`plan/set` alias) — request
+`{ "sessionId": "session-a", "active": true }`. Requires `ctx.planMode.set`
+and a live Agent. Calls native `planMode.set(agent, active)` and returns the
+resulting state plus the native outcome when supplied:
+
+```json
+{ "sessionId": "session-a", "active": true, "outcome": "committed" }
+```
+
+While a turn is open, a change returns `active` unchanged with
+`"pending": true` and `"outcome": "queued"`. Validation errors return `-32602`
+(`active` must be a boolean), non-live sessions return `-32005`
+`SESSION_NOT_LIVE`, and handler failures return `-32603` with any native
+`data.code` preserved. Missing service/method returns `-32003`
+`FEATURE_UNAVAILABLE` with `services: ["planMode"]`.
+
+**Notification `plan/update`** (channel `"plan"`):
+
+```json
+{ "sessionId": "session-a", "active": true, "pending": true, "seq": 12, "source": "session/event" }
+```
+
+- Emitted from durable `plan/mode` session events (`source: "session/event"`,
+  carrying `seq`), from `sessionProjections.onEventChanged` for the `plan`
+  projection (`source: "projection"`, `seq` of the causing event), from
+  `command/run` / `command/done` projection sync, from `plan.set` when no
+  durable event already published the state (`source: "plan.set"`), and from
+  resync snapshots (`source: "resync"`).
+- States are deduplicated per session by `(active, pending)`; the durable
+  `plan/mode` event still arrives verbatim through `session/event`.
+- `/plan`, `/plan off`, and `/plan <message>` executed through
+  `commands.execute` drive the same native controller and therefore produce
+  the same events and notifications. `exit_plan_mode` presents its review
+  through `userQuestions/request` with `intent.kind = "plan-review"` (§7.2),
+  so the TUI uses its native question/approval flow rather than any local
+  plan handoff.
+
+**Resync:** the `plan` snapshot channel reports
+`channels.plan.states = [{ sessionId, active, pending? }, ...]` for `resync`
+and `channels.plan.state` for `session/resync` (best-effort live state, with a
+durable `plan/mode` fold fallback), and refreshes the plugin's dedupe cache.
+**TUI integration (Crush):** `ACPWorkspace` implements `PlanModeHost`
+(`PlanModeAvailable`, cached `PlanModeState`, `SetPlanMode`) over this
+feature; it refreshes `plan.get` on connect/reconnect and session switches,
+folds `plan/update` notifications, and clears cached state on disconnect or
+session deletion. When available, Shift+Tab's plan rung calls `plan.set` (the
+next rung leaves with `plan.set false` and lands on YOLO/code) and the mode
+badge/editor prompt follow the effective `active`/`pending` target; failures
+warn and leave the prior badge/permission unchanged. The palette shows one
+"Plan Mode" entry and hides the agent `/plan` row using the preserved
+descriptor `definitionId`/`source` (`@deepseek-ai/dsh-plan-mode`), not the
+agent name or plain command name; typed `/plan`, `/plan off`, and
+`/plan <message>` still execute through `commands.execute`. DSH's native
+`exit_plan_mode` review flows through `userQuestions/request`
+(`intent.kind = "plan-review"`), so the TUI does not run its local
+`CRUSH_PLAN_READY` handoff/sentinel while native plan mode owns the session.
+When the sideband plan feature is absent (ACP agents or older servers), the
+local Shift+Tab plan mode, agent switch, sentinel handoff, and slash palette
+row remain unchanged.
+
+**Caveats:** plan operations require a live Agent; cold Sessions are not
+resumed. Pending selections are process-local in DSH and can be lost on
+process exit before the next accepted pre-step; clients should reapply them.
+Plan mode is guidance, not an execution sandbox.
+
+---
+
 ## 8. Lifecycle
 
 ### 8.1 Startup
@@ -2441,8 +2553,10 @@ driver.
      `session/disposed`, `session/flush` (sync observer),
      `llm/stream` (observer waterfall wrapper for compaction summary chunks),
      `commands/change`, `permission-presets/catalog-changed`, the
-     `user-questions/request` prepended waterfall answerer, and the prepended
-     `approval/request` metadata observer that always calls `next()`;
+     `user-questions/request` prepended waterfall answerer, the prepended
+     `approval/request` metadata observer that always calls `next()`, and
+     `sessionProjections.onEventChanged` (when mounted) for plan projection
+     changes;
    - lazily subscribes to `ctx.jobs.events` when `ctx.jobs` is mounted;
    - creates the loopback server (Unix socket or TCP), binds it, sets
      `0600` on the socket, writes the discovery file atomically with `0600`;
@@ -2466,7 +2580,8 @@ idempotently:
    `agent/disposed`, `agent/status`, `agent/error`, `session/created`,
    `session/disposed`, `session/flush`, `llm/stream`, `commands/change`,
    `permission-presets/catalog-changed`, `user-questions/request`,
-   `approval/request`) and the `ctx.jobs.events` subscription.
+   `approval/request`), the `sessionProjections.onEventChanged` subscription,
+   and the `ctx.jobs.events` subscription.
 2. Destroy all client sockets (aborting each connection's in-flight abortable
    requests, including `commands.execute` and `subagents.prompt`, and clearing
    subscriptions).
@@ -2497,8 +2612,9 @@ idempotently:
    `resync` with optional `sessions`/`channels` for current subagent,
    compaction, and session metadata snapshots, and/or `session/resync` with
    `sessionId` and optional `afterSeq` for a per-session metadata/event
-   snapshot. Reconcile goals and queue separately with `goals.get` and
-   `queue.list` for rendered sessions; neither is part of `resync` channels.
+   snapshot. Plan state is included in the `plan` resync channel; reconcile
+   goals and queue separately with `goals.get` and `queue.list` for rendered
+   sessions (neither is part of `resync` channels).
    Set the cursor to `result.cursor` (or `cursors[sessionId]`), and process
    subsequent notifications with `event.seq > cursor`. Deduplicate durable
    events by `(sessionId, seq)`. Results declare
@@ -2554,18 +2670,22 @@ idempotently:
 
 | Feature | DSH side / state | Integration point |
 |---|---|---|
-| Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; reconcile goals/queue separately with `goals.get`/`queue.list`; gap detection/full stream baseline pending. |
+| Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, plan state, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction/plan state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; reconcile goals/queue separately with `goals.get`/`queue.list`; gap detection/full stream baseline pending. |
 | Subagents | Ready: `ctx.subagents` (`listDescendants`, `prompt`, `interruptByUser`/`interrupt`), `subagent/start|end`, durable `subagent/catalog|descriptor`, projections `subagentCatalog|subagentTiming|subagent`, child agent status events. | Sidebar/agent tree: `subagents/update` for lifecycle/state/capabilities, `subagents.list` for tree/catalog (including `origin: subagent` children excluded from ACP), `subagents.transcript` for child conversation view, `subagents.prompt`/`interrupt` for continuable children. |
 | Compaction | Ready: durable `compaction/start|summary|end|prune`, `llm/stream` summary chunk observer, `compaction.summary` log fold. | Status/spinner and summary card: `compaction/update` (start/summary/end/prune + ACP-style status), `compaction/summaryChunk` live deltas, `compaction.summary` for latest/exact transaction; correlate with replacement `user/message` surface event. |
 | Sessions metadata/title/list/rename/transcript | Ready for `sessions.list`, `sessions.metadata`, `session/metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated` (session/title/agent/session lifecycle); `session/fork`, `session/cancel`, rewind **planned**. | Session picker/list (including archived/agentAvailable/blank/origin/parent), title editing (`sessions.rename` + `sessions/updated` `kind: "title"`), transcript viewer/history paging (`sessions.transcript` log/surface), and sideband browsing of subagent-origin sessions; keep ACP session lifecycle intact. |
 | Goals | Ready (P2): `ctx.goals` plus `goal/changed`, `goal/activation-changed`, durable `goal/change`, optional `goal` projection (§7.9). | Goal panel: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`/`disarm`) with compare-and-set `GoalRef`, `goals/update` full GoalView and `goals/activation`; display stale-revision (`-32004`) and other typed `GOAL_*` conflicts and re-fetch. |
+| Plan mode | Ready: `ctx.planMode` (`get`/`set`), `plan` projection, durable `plan/mode`, `/plan` command, `exit_plan_mode` over `userQuestions` (§7.10). | Native single plan entry: `plan.get`/`plan.set`, `plan/update` notifications, `plan` resync snapshot; TUI Shift+Tab/palette triggers DSH plan mode when the feature is available, hides the `/plan` palette row while keeping typed `/plan`, and keeps local plan fallback otherwise. |
+
 | Queue/steer | Ready (P2): live Agent `inbox` + `followup`/`steer`, attachment admission, durable `agent/inbox/spliced`, live inbox events (§7.7). | Composer queue UI: `queue.list`, `queue.submit` (queue vs steer), `queue.update` (edit/remove/steer), `queue.clear`/`queue.cancel`, `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort remains planned. |
 
 ### P2 — goals, queue/steer, and jobs (delivered)
 
-`goals.get`, `goals.control`, `goals/update`, `goals/activation`, and
+`goals.get`, `goals.control`, `goals/update`, `goals/activation`,
 `queue.list`, `queue.submit`, `queue.update`, `queue.clear`/`queue.cancel`,
-`queue/updated` are implemented and advertised `ready` (§7.9, §7.7).
+`queue/updated`, and the plan batch (`plan.get`/`plan.set`/`plan/update`,
+`plan` resync channel) are implemented and advertised `ready` (§7.9, §7.7,
+§7.10).
 `jobs.list`, `jobs.get` (`jobs/status` alias), `jobs.output`, `jobs.kill`, and
 `jobs/event` are implemented and advertised `ready`; background work owned by
 sessions is read/controlled through `ctx.jobs`. Absence of an optional service
@@ -2657,6 +2777,13 @@ P1 feature behaviors with the mock ctx:
 
 P2 feature behaviors with the mock ctx (`test/p2.mjs`):
 
+- plan: manifest negotiation and methods, `plan.get` empty/active/pending,
+  `plan.set` committed/queued/pending/noop with native calls, `plan/update`
+  deduped across durable `plan/mode` events and `plan.set`, projection change
+  feed updates, projection fallback for `plan.get`, resync `plan` channel
+  states, errors (invalid params, non-live, thrown set) keeping state, absent
+  `planMode` `FEATURE_UNAVAILABLE`, projection listener cleanup, and zero
+  stdout bytes;
 - goals: manifest negotiation and methods, `goals.get` empty/populated/non-live
   and `GOAL_AGENT_NOT_LIVE`, `goals.control` `create`/`edit`/`pause`/`resume`/
   `block`/`complete`/`clear`/`disarm` with CAS `ref`s and exact native argument
@@ -2709,8 +2836,10 @@ bundle without a model request.
    verified in the isolated e2e; the interactive model→question→answer loop
    still needs a model-driven run or direct waterfall exercise.
 5. Verify jobs against the real `dsh-jobs-local` registry (owner fencing,
-   streaming output cursor, kill/settlement events) and permission
-   catalog/session-event folds.
+   streaming output cursor, kill/settlement events), permission
+   catalog/session-event folds, and native plan mode (`plan.get`, `plan.set`,
+   `plan/mode` events, `plan/update`, and the plan resync snapshot; verified
+   read/write without a model prompt in the isolated e2e).
 6. Verify P1 against real DSH services/events: `subagent/start|end` payloads
    and scoped carrier delivery for local one-shot/continuable and external
    children; `subagent/catalog`/`descriptor` and permission-scoped
@@ -2745,6 +2874,17 @@ bundle without a model request.
   change across DSH versions. `engines.dsh` is pinned to
   `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. Session fork/cancel/rewind
   remain planned; full journal/assistant-stream resync is not implemented.
+- **Plan live-only and pending semantics:** `plan.get`/`plan.set` require a
+  live Agent resolved through `ctx.agents.get` and call the exact live Agent
+  through `ctx.planMode`; cold Sessions are not resumed (resync falls back to
+  folding durable `plan/mode` for snapshots). DSH `planMode.get` reports
+  `pending` as the selected target while the projection reports a pending
+  flag; the sideband normalizes both to the projection's optional boolean.
+  Pending selections are process-local and can be lost if DSH exits before the
+  next accepted pre-step. `exit_plan_mode` review still flows through
+  `userQuestions/request`; without a subscribed sideband client DSH fails the
+  review closed, and `/plan off` remains the manual escape. Plan mode is
+  guidance only, not an execution sandbox.
 - **Goals live-only/CAS semantics:** `goals.get`/`goals.control` require a live
   Agent resolved via `ctx.agents.get` and pass the exact live Agent to
   `ctx.goals`; cold Sessions are not resumed. DSH `edit`/`pause`/`resume`/
@@ -2880,6 +3020,7 @@ bundle without a model request.
   presence at handshake/query time, not full method readiness of a partially
   implemented service face; ready handlers still return `-32003` when a
   required method is absent.
-- **No Go changes in this slice:** Crush's sideband client, reconnect UX, and
-  rendering integration are pending and must treat ACP as the existing
-  baseline until tested end to end.
+- **Crush client integration:** the Go sideband client and ACP workspace now
+  implement the `plan` host and TUI plan-mode integration; ACP remains the
+  baseline session/prompt protocol and the TUI keeps local plan mode as the
+  fallback when the sideband plan feature is absent.

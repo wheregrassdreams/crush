@@ -293,6 +293,13 @@ type UI struct {
 	// when this client switches.
 	modeAdopted bool
 
+	// nativePlan tracks the sideband DSH plan state for the current session.
+	// When the plan feature is available, uiInputModePlan is driven by it
+	// instead of the local plan agent/sentinel handoff.
+	nativePlanSessionID string
+	nativePlanState     workspace.PlanModeState
+	nativePlanKnown     bool
+
 	keyMap KeyMap
 	keyenh tea.KeyboardEnhancementsMsg
 
@@ -1081,6 +1088,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		m.syncNativePlanStateForSession(msg.session.ID)
 		// The load already read the agent/model the workspace resolves for
 		// this session; take it now so the header and sidebar stop showing
 		// the previous session's label (a session without model options
@@ -1177,6 +1185,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modeSwitchedMsg:
 		m.modeSwitching = false
 		cmds = append(cmds, m.applyModeSwitch(msg)...)
+
+	case nativePlanSwitchedMsg:
+		m.modeSwitching = false
+		cmds = append(cmds, m.handleNativePlanSwitched(msg)...)
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
@@ -1325,6 +1337,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleJobsUpdate(msg)
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
+	case workspace.PlanModeUpdate:
+		cmds = append(cmds, m.handlePlanModeUpdate(msg)...)
 	case workspace.CompactionUpdate:
 		m.syncCompactions(msg.SessionID)
 	case workspace.QueueUpdate:
@@ -2950,6 +2964,9 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		// the frontend cannot produce.
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.insertAgentCommand(msg.Text))
+	case dialog.ActionTogglePlanMode:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.togglePlanModeAction())
 	case dialog.ActionCompactConversation:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.compactConversation())
@@ -5814,6 +5831,9 @@ func (m *UI) toggleInputMode() tea.Cmd {
 	if m.isAgentBusy() || m.modeSwitching {
 		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
 	}
+	if host, ok := m.planModeHost(); ok {
+		return m.toggleNativePlanMode(host)
+	}
 	if m.mode == uiInputModePlan {
 		// Second step: plan -> YOLO coding. A permissive mode carried into
 		// plan keeps its rung rather than being knocked down to plain YOLO.
@@ -5838,6 +5858,13 @@ func (m *UI) toggleInputMode() tea.Cmd {
 func (m *UI) switchPlanToYolo() tea.Cmd {
 	if m.isAgentBusy() || m.modeSwitching {
 		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
+	}
+	if host, ok := m.planModeHost(); ok {
+		sessionID := m.currentSessionID()
+		if sessionID == "" {
+			return util.ReportWarn("Open a session before switching input mode.")
+		}
+		return m.leaveNativePlanMode(host, sessionID)
 	}
 	// Idempotent by design: a sysadmin session carried into plan mode keeps
 	// its mode rather than being knocked down to plain YOLO.
@@ -7072,6 +7099,12 @@ func (m *UI) handlePlanHandoff(rc workspace.RunComplete) tea.Cmd {
 	if m.mode != uiInputModePlan {
 		return nil
 	}
+	if m.nativePlanModeOwnsPlan() {
+		// DSH native plan mode presents plans through exit_plan_mode and the
+		// user-questions review flow; never double-handle the local sentinel.
+		slog.Debug("Skipping local plan handoff in native DSH plan mode", "session_id", rc.SessionID)
+		return nil
+	}
 	if rc.Error != "" || rc.Cancelled {
 		return nil
 	}
@@ -7102,6 +7135,17 @@ func (m *UI) resetPlanModeState() tea.Cmd {
 		m.textarea.Focus()
 	}
 	if m.mode != uiInputModePlan || m.modeAdopted {
+		return nil
+	}
+	if _, ok := m.planModeHost(); ok || m.nativePlanKnown {
+		// DSH native plan mode is session-scoped durable state. Switching
+		// sessions only drops this client's UI badge; it must not call
+		// plan.set false for the session being left.
+		m.mode = uiInputModeCode
+		m.modeAdopted = false
+		m.clearNativePlanState(false)
+		m.setEditorPrompt(m.permModeCached())
+		m.invalidateFrames()
 		return nil
 	}
 	// The backend rejects agent switches while a run is active (409). When

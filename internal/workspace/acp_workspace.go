@@ -430,6 +430,12 @@ type ACPWorkspace struct {
 	sidebandCommandsObserved map[string]bool
 	sidebandCommandsGen      map[string]uint64
 
+	// planMu guards the cached sideband DSH plan state per session and its
+	// refresh generations.
+	planMu     sync.Mutex
+	planStates map[string]PlanModeState
+	planGen    map[string]uint64
+
 	// sidebandSessionMu guards per-session sideband transcript bookkeeping
 	// used to decide whether a reconnect should attempt a snapshot refresh.
 	sidebandSessionMu   sync.Mutex
@@ -1193,6 +1199,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.forgetSidebandQueue(sessionID)
 	w.forgetSidebandSubagents(sessionID)
 	w.forgetSidebandCompaction(sessionID)
+	w.forgetSidebandPlan(sessionID)
 	w.forgetSidebandSession(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
@@ -1230,6 +1237,7 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
 	w.requestSidebandQueueRefresh(sessionID)
+	w.requestSidebandPlanRefresh(sessionID)
 	w.requestPermissionStateRefresh(sessionID)
 	return nil
 }
@@ -3856,6 +3864,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
+		w.requestSidebandPlanRefresh(sessionID)
 		return nil
 	}
 	if io == nil {
@@ -3865,6 +3874,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
+		w.requestSidebandPlanRefresh(sessionID)
 		return nil
 	}
 	w.replay[sessionID] = false
@@ -3949,6 +3959,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
+		w.requestSidebandPlanRefresh(sessionID)
 		return nil
 	}
 
@@ -4001,6 +4012,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
 	w.requestSidebandQueueRefresh(sessionID)
+	w.requestSidebandPlanRefresh(sessionID)
 	return nil
 }
 

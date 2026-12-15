@@ -30,16 +30,16 @@ const bundleName = '@local/dsh-acp-completion'
 const dshBin = process.env.DSH_BIN || 'dsh'
 const READY_FEATURES = [
   'streaming', 'session-events', 'resync', 'commands', 'user-questions',
-  'permissions', 'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
+  'permissions', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
 ]
 const SERVICE_BACKED_READY = [
   'resync', 'commands', 'user-questions', 'permissions',
-  'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
+  'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
 ]
 const PLANNED_FEATURES = []
 const CHANNELS = [
   'stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs',
-  'subagents', 'compaction', 'session-meta', 'goals', 'queue',
+  'subagents', 'compaction', 'session-meta', 'goals', 'queue', 'plan',
 ]
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -450,6 +450,8 @@ async function main() {
       'goals.get', 'goals.control', 'goals/update', 'goals/activation',
     ])
     assert.deepEqual(hello.features.goals.services, ['goals'])
+    assert.deepEqual(hello.features.plan.methods, ['plan.get', 'plan.set', 'plan/update'])
+    assert.deepEqual(hello.features.plan.services, ['planMode'])
     assert.deepEqual(hello.features.sessions.methods, [
       'sessions.list', 'sessions.metadata', 'sessions.rename',
       'sessions.transcript', 'sessions/updated',
@@ -460,7 +462,7 @@ async function main() {
     ])
     assert.deepEqual(hello.features.queue.services, ['agents', 'attachments'])
     assert.deepEqual(hello.features.jobs.methods, ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'])
-    console.log('PASS sideband initialize + feature manifest (12 ready, 10 ready servicesAvailable=true)')
+    console.log('PASS sideband initialize + feature manifest (13 ready, 11 ready servicesAvailable=true)')
 
     const pong = await sbResult('ping', { echo: 'e2e-ping' })
     assert.equal(pong.pong, true)
@@ -473,7 +475,7 @@ async function main() {
     for (const name of READY_FEATURES) {
       assert.equal(live.features[name].state, 'ready', `live ${name} state`)
     }
-    for (const name of ['resync', 'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs']) {
+    for (const name of ['resync', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs']) {
       assert.equal(live.features[name].servicesAvailable, true, `live ${name} servicesAvailable`)
     }
     for (const name of PLANNED_FEATURES) {
@@ -678,16 +680,65 @@ async function main() {
     assert.deepEqual(subagentsShallow.entries, [])
     console.log('PASS sideband subagents.list + subagents/list alias (0 children)')
 
+    // Plan mode: read state, enter and leave through native planMode, and
+    // observe durable plan/mode events and plan/update notifications.
+    const planInitial = await sbResult('plan.get', { sessionId })
+    assert.deepEqual(planInitial, { sessionId, active: false })
+    const planEntered = await sbResult('plan.set', { sessionId, active: true })
+    assert.equal(planEntered.sessionId, sessionId)
+    assert.equal(planEntered.active, true)
+    assert.equal(planEntered.outcome, 'committed')
+    await waitFor(
+      () => sbMessages.find(message => (
+        message.method === 'plan/update'
+        && message.params?.sessionId === sessionId
+        && message.params?.active === true
+      )),
+      5000,
+      'sideband plan/update enter',
+    )
+    await waitFor(
+      () => sbMessages.find(message => (
+        message.method === 'session/event'
+        && message.params?.sessionId === sessionId
+        && message.params?.event?.type === 'plan/mode'
+        && message.params?.event?.data?.active === true
+      )),
+      5000,
+      'sideband session/event plan/mode enter',
+    )
+    const planActive = await sbResult('plan.get', { sessionId })
+    assert.deepEqual(planActive, { sessionId, active: true })
+    const planOff = await sbResult('plan.set', { sessionId, active: false })
+    assert.equal(planOff.active, false)
+    assert.equal(planOff.outcome, 'committed')
+    await waitFor(
+      () => sbMessages.find(message => (
+        message.method === 'plan/update'
+        && message.params?.sessionId === sessionId
+        && message.params?.active === false
+      )),
+      5000,
+      'sideband plan/update exit',
+    )
+    const planInactive = await sbResult('plan.get', { sessionId })
+    assert.deepEqual(planInactive, { sessionId, active: false })
+    console.log('PASS sideband plan.get/plan.set + plan/mode events + plan/update')
+
     // P1 resync: all-channel and filtered snapshots plus per-session resync.
     const resync = await sbResult('resync', { sessions: [sessionId] })
     assert.match(resync.resyncId, /^rs-\d+$/u)
     assert.equal(typeof resync.generatedAt, 'number')
     assert.deepEqual(resync.sessions, [sessionId])
-    assert.deepEqual(Object.keys(resync.channels).sort(), ['compaction', 'session-meta', 'subagents'])
+    assert.deepEqual(Object.keys(resync.channels).sort(), ['compaction', 'plan', 'session-meta', 'subagents'])
     assert.deepEqual(resync.channels.subagents.entries, [])
     assert.deepEqual(resync.channels.compaction.snapshots, [])
     const metaSnapshot = resync.channels['session-meta'].sessions.find(summary => summary.sessionId === sessionId)
     assert.equal(metaSnapshot?.title, 'E2E Sideband Title')
+    assert.deepEqual(
+      resync.channels.plan.states.find(state => state.sessionId === sessionId),
+      { sessionId, active: false },
+    )
     assert.equal(typeof resync.cursors[sessionId], 'number')
     assert.deepEqual(resync.limits, {
       snapshotOnly: true,
@@ -700,7 +751,7 @@ async function main() {
     assert.ok(filteredResync.channels['session-meta'].sessions.some(summary => summary.sessionId === sessionId))
     const badResync = await sbRequest('resync', { channels: ['stream'] })
     assert.equal(badResync.error?.code, -32602)
-    assert.deepEqual(badResync.error?.data?.supported, ['subagents', 'compaction', 'session-meta'])
+    assert.deepEqual(badResync.error?.data?.supported, ['subagents', 'compaction', 'session-meta', 'plan'])
     const sessionResync = await sbResult('session/resync', { sessionId, afterSeq: 0 })
     assert.equal(sessionResync.sessionId, sessionId)
     assert.equal(sessionResync.header.id, sessionId)
@@ -714,8 +765,9 @@ async function main() {
     assert.deepEqual(sessionResync.channels.subagents.entries, [])
     assert.deepEqual(sessionResync.channels.compaction.snapshot, { sessionId, active: false, compactionId: null })
     assert.equal(sessionResync.channels['session-meta'].session?.sessionId, sessionId)
+    assert.deepEqual(sessionResync.channels.plan.state, { sessionId, active: false })
     assert.deepEqual(sessionResync.limits, resync.limits)
-    console.log(`PASS sideband resync (${resync.channels['session-meta'].sessions.length} session-meta, snapshot-only) + session/resync afterSeq`)
+    console.log(`PASS sideband resync (${resync.channels['session-meta'].sessions.length} session-meta, plan snapshot, snapshot-only) + session/resync afterSeq`)
 
     // Streaming handshake was part of subscribe; no assistant/stream frame is
     // expected without a model request.
@@ -758,7 +810,7 @@ async function main() {
       console.log('PASS dsh stderr empty')
     }
 
-    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
+    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/plan/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
   } catch (error) {
     if (acpPeer?.messages) {
       console.error(`ACP frames observed: ${acpPeer.messages.length}`)

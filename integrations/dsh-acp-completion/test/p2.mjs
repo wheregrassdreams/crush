@@ -2,7 +2,8 @@
  * Local P2 smoke test for the DSH ACP-completion sideband plugin.
  *
  * Runs against a dependency-free mock Cordis ctx (no DSH process, no profile)
- * and covers goals (state/control/events/errors/projection/absent) and
+ * and covers goals (state/control/events/errors/projection/absent), plan mode
+ * (get/set/pending/notifications/projection/resync/errors/absent), and
  * queue/steer (list/submit queue+steer/update edit/remove/steer/clear/events/
  * errors/absent), stdout silence, and ctx.effect listener cleanup.
  *
@@ -1771,6 +1772,360 @@ async function runQueueAttachmentsAbsentScenario(root) {
   assert.equal(capturedStdout, '', 'plugin must not write stdout')
 }
 
+
+function createPlanMock() {
+  const calls = {
+    get: [],
+    set: [],
+    snapshot: 0,
+    busy: false,
+    hideGet: false,
+    setError: undefined,
+  }
+  let mock
+  let active = false
+  let pendingTarget = null
+  const projectionViews = new Map()
+  const projectionListeners = new Set()
+  const appendEvent = (session, type, data) => {
+    const seq = session.events.reduce((max, event) => Math.max(max, (event.seq ?? -1) + 1), 0)
+    const event = { type, seq, time: 10000 + seq, data }
+    session.events.push(event)
+    session.seq = Math.max(session.seq ?? 0, seq + 1)
+    if (session.id === 'session-a' && type === 'plan/mode' && typeof data?.active === 'boolean') {
+      active = data.active
+      pendingTarget = null
+    }
+    if (mock !== undefined) mock.emit('session/event', session, event)
+    return event
+  }
+  const sessionA = makeSession('session-a')
+  const sessionB = makeSession('session-b')
+  const agentsMap = new Map([
+    ['session-a', { id: 'session-a', session: sessionA, status: 'idle' }],
+    ['session-b', { id: 'session-b', session: sessionB, status: 'idle' }],
+  ])
+  const sessionsMap = new Map([
+    ['session-a', sessionA],
+    ['session-b', sessionB],
+  ])
+  const planMode = {
+    get(agent) {
+      calls.get.push(agent.id)
+      if (agent.id !== 'session-a') return { active: false }
+      return pendingTarget === null ? { active } : { active, pending: pendingTarget }
+    },
+    set(agent, wanted) {
+      calls.set.push([agent.id, wanted])
+      if (calls.setError !== undefined) throw calls.setError
+      if (agent.id !== 'session-a') throw codedError('session is not live', 'SESSION_NOT_LIVE')
+      const target = pendingTarget ?? active
+      if (wanted === target) return 'noop'
+      if (calls.busy) {
+        if (wanted === active) {
+          pendingTarget = null
+          return 'cancelled'
+        }
+        pendingTarget = wanted
+        return 'queued'
+      }
+      if (wanted === active) {
+        pendingTarget = null
+        return 'cancelled'
+      }
+      active = wanted
+      pendingTarget = null
+      appendEvent(sessionA, 'plan/mode', { active })
+      return 'committed'
+    },
+  }
+  const services = {
+    acpAppStartup: { accepted: true },
+    agents: {
+      get: id => agentsMap.get(id),
+      list: () => [...agentsMap.values()],
+    },
+    sessions: {
+      get: id => sessionsMap.get(id),
+      list: () => [...sessionsMap.values()],
+    },
+    sessionProjections: {
+      snapshot(session) {
+        calls.snapshot += 1
+        const projected = projectionViews.get(session.id)
+        return {
+          asOfSeq: Math.max(0, (session.seq ?? 0) - 1),
+          values: projected === undefined ? {} : { plan: { ...projected } },
+        }
+      },
+      onEventChanged(listener) {
+        projectionListeners.add(listener)
+        return () => projectionListeners.delete(listener)
+      },
+    },
+    planMode,
+  }
+  mock = createMockCtx(services)
+  return {
+    mock,
+    calls,
+    sessionA,
+    sessionB,
+    planMode,
+    projectionListenerCount: () => projectionListeners.size,
+    setBusy(value) { calls.busy = value },
+    commitPending() {
+      if (pendingTarget === null) return
+      active = pendingTarget
+      pendingTarget = null
+      appendEvent(sessionA, 'plan/mode', { active })
+    },
+    setProjection(sessionId, view) {
+      if (view === undefined) projectionViews.delete(sessionId)
+      else projectionViews.set(sessionId, { ...view })
+    },
+    emitProjection(sessionId, view, seq = 0) {
+      const session = sessionsMap.get(sessionId)
+      if (session === undefined) throw new Error(`unknown session ${sessionId}`)
+      projectionViews.set(sessionId, { ...view })
+      for (const listener of [...projectionListeners]) {
+        listener(session, [{ key: 'plan', val: { ...view } }], seq)
+      }
+    },
+    appendEvent,
+  }
+}
+
+async function runPlanScenario(root) {
+  const socketPath = path.join(root, 'plan.sock')
+  const discoveryFile = path.join(root, 'plan-discovery.json')
+  const token = 'plan-p2-token'
+  let capturedStdout = ''
+  const originalWrite = process.stdout.write
+  process.stdout.write = function (chunk) {
+    capturedStdout += String(chunk)
+    return true
+  }
+  const feature = createPlanMock()
+  const mock = feature.mock
+  const peers = []
+  try {
+    apply(mock.ctx, { socketPath, discoveryFile, token })
+    const discovery = await waitForDiscovery(discoveryFile)
+    const peer = await connectPeer(discovery)
+    peers.push(peer)
+    const initialized = await initializePeer(peer, token, ['plan'])
+    assert.deepEqual(initialized.negotiatedFeatures, ['plan'])
+    assert.equal(initialized.features.plan.state, 'ready')
+    assert.equal(initialized.features.plan.servicesAvailable, true)
+    assert.deepEqual(initialized.features.plan.methods, ['plan.get', 'plan.set', 'plan/update'])
+    assert.deepEqual(initialized.features.plan.services, ['planMode'])
+
+    const subscribed = await peer.request('subscribe', {
+      sessions: ['*'],
+      channels: ['plan'],
+    })
+    assert.deepEqual(subscribed.result.channels, ['plan'])
+    assert.equal(feature.projectionListenerCount(), 1, 'projection change feed must be subscribed')
+
+    // ── plan.get / plan.set committed ───────────────────────────────────────
+    const initial = await peer.request('plan.get', { sessionId: 'session-a' })
+    assert.deepEqual(initial.result, { sessionId: 'session-a', active: false })
+    assertRpcError(await peer.request('plan.get', {}), -32602, 'plan.get missing sessionId')
+    assert.equal(
+      assertRpcError(await peer.request('plan.get', { sessionId: 'missing' }), -32005, 'plan.get non-live').data?.code,
+      'SESSION_NOT_LIVE',
+    )
+    assertRpcError(await peer.request('plan.set', { sessionId: 'session-a' }), -32602, 'plan.set missing active')
+    assert.equal(
+      assertRpcError(
+        await peer.request('plan.set', { sessionId: 'session-a', active: 'yes' }),
+        -32602,
+        'plan.set non-boolean active',
+      ).data?.code,
+      'INVALID_PARAMS',
+    )
+    assert.equal(
+      assertRpcError(
+        await peer.request('plan.set', { sessionId: 'missing', active: true }),
+        -32005,
+        'plan.set non-live',
+      ).data?.code,
+      'SESSION_NOT_LIVE',
+    )
+
+    const entered = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.deepEqual(entered.result, {
+      sessionId: 'session-a',
+      active: true,
+      outcome: 'committed',
+    })
+    const enteredUpdate = await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === true,
+      'plan/update committed',
+    )
+    assert.equal(enteredUpdate.params.pending, undefined)
+    assert.equal(enteredUpdate.params.source, 'session/event')
+    assert.equal(typeof enteredUpdate.params.seq, 'number')
+    await sleep(30)
+    assert.equal(
+      peer.countNotifications('plan/update', params => params.sessionId === 'session-a' && params.active === true),
+      1,
+      'plan/mode event + plan.set fallback must dedupe to one plan/update',
+    )
+    const activeGet = await peer.request('plan.get', { sessionId: 'session-a' })
+    assert.deepEqual(activeGet.result, { sessionId: 'session-a', active: true })
+
+    // ── pending queued enter/exit during an open turn ───────────────────────
+    feature.setBusy(true)
+    const queuedExit = await peer.request('plan.set', { sessionId: 'session-a', active: false })
+    assert.deepEqual(queuedExit.result, {
+      sessionId: 'session-a',
+      active: true,
+      pending: true,
+      outcome: 'queued',
+    })
+    const queuedUpdate = await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.pending === true && params.active === true,
+      'plan/update queued exit',
+    )
+    assert.equal(queuedUpdate.params.source, 'plan.set')
+    const queuedGet = await peer.request('plan.get', { sessionId: 'session-a' })
+    assert.deepEqual(queuedGet.result, { sessionId: 'session-a', active: true, pending: true })
+
+    feature.commitPending()
+    const exitedUpdate = await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === false,
+      'plan/update committed exit',
+    )
+    assert.equal(exitedUpdate.params.pending, undefined)
+    assert.equal(exitedUpdate.params.source, 'session/event')
+
+    const queuedEnter = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.deepEqual(queuedEnter.result, {
+      sessionId: 'session-a',
+      active: false,
+      pending: true,
+      outcome: 'queued',
+    })
+    await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === false && params.pending === true,
+      'plan/update queued enter',
+    )
+    feature.commitPending()
+    await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === true,
+      'plan/update committed enter',
+    )
+    feature.setBusy(false)
+    const committedExit = await peer.request('plan.set', { sessionId: 'session-a', active: false })
+    assert.deepEqual(committedExit.result, {
+      sessionId: 'session-a',
+      active: false,
+      outcome: 'committed',
+    })
+    await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === false,
+      'plan/update committed exit 2',
+    )
+    const noop = await peer.request('plan.set', { sessionId: 'session-a', active: false })
+    assert.equal(noop.result.outcome, 'noop')
+
+    // ── errors keep cached state intact ────────────────────────────────────
+    feature.calls.setError = new Error('planMode exploded')
+    const failedSet = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    const failedError = assertRpcError(failedSet, -32603, 'plan.set failure')
+    assert.equal(failedError.data?.code, undefined)
+    const afterFailure = await peer.request('plan.get', { sessionId: 'session-a' })
+    assert.deepEqual(afterFailure.result, { sessionId: 'session-a', active: false })
+    feature.calls.setError = undefined
+
+    // ── durable plan/mode fallback and projection changes ───────────────────
+    const externalEvent = feature.appendEvent(feature.sessionA, 'plan/mode', { active: true })
+    const eventUpdate = await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-a' && params.active === true && params.seq === externalEvent.seq,
+      'plan/update durable plan/mode',
+    )
+    assert.equal(eventUpdate.params.source, 'session/event')
+
+    feature.emitProjection('session-b', { active: false, pending: true }, 7)
+    const projectedPending = await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-b' && params.pending === true && params.active === false,
+      'plan/update projection pending',
+    )
+    assert.equal(projectedPending.params.seq, 7)
+    assert.equal(projectedPending.params.source, 'projection')
+    feature.calls.hideGet = true
+    const fallbackPlan = feature.planMode
+    const originalGet = fallbackPlan.get
+    fallbackPlan.get = undefined
+    try {
+      const projectedGet = await peer.request('plan.get', { sessionId: 'session-b' })
+      assert.deepEqual(projectedGet.result, { sessionId: 'session-b', active: false, pending: true })
+    } finally {
+      fallbackPlan.get = originalGet
+      feature.calls.hideGet = false
+    }
+    feature.emitProjection('session-b', { active: true, pending: false }, 8)
+    await peer.waitNotification(
+      'plan/update',
+      params => params.sessionId === 'session-b' && params.active === true && params.seq === 8,
+      'plan/update projection active',
+    )
+    // A projection without a plan key stays silent.
+    feature.setProjection('session-b', undefined)
+    await sleep(30)
+    assert.equal(peer.countNotifications('plan/update', params => params.sessionId === 'session-b'), 2)
+
+    // ── resync refresh ──────────────────────────────────────────────────────
+    const resync = await peer.request('resync', {
+      sessions: ['session-a', 'session-b'],
+      channels: ['plan'],
+    })
+    assert.equal(Array.isArray(resync.result.channels.plan.states), true)
+    assert.deepEqual(
+      resync.result.channels.plan.states.find(state => state.sessionId === 'session-a'),
+      { sessionId: 'session-a', active: true },
+    )
+    const sessionResync = await peer.request('session/resync', {
+      sessionId: 'session-b',
+      channels: ['plan'],
+    })
+    assert.deepEqual(sessionResync.result.channels.plan.state, {
+      sessionId: 'session-b',
+      active: false,
+    })
+
+    await mock.dispose()
+    assert.equal(feature.projectionListenerCount(), 0, 'projection listener must be disposed')
+    for (const event of PLUGIN_EVENTS) {
+      assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
+    }
+    await peer.waitClose()
+    await assert.rejects(access(socketPath), error => error.code === 'ENOENT')
+    await assert.rejects(access(discoveryFile), error => error.code === 'ENOENT')
+  } finally {
+    process.stdout.write = originalWrite
+    for (const peer of peers) {
+      try {
+        peer.close()
+      } catch {
+        // Already closed.
+      }
+    }
+    await mock.dispose().catch(() => {})
+  }
+  assert.equal(capturedStdout, '', 'plugin must not write stdout')
+}
+
 async function runAbsentScenario(root) {
   const socketPath = path.join(root, 'p2-absent.sock')
   const discoveryFile = path.join(root, 'p2-absent-discovery.json')
@@ -1795,12 +2150,14 @@ async function runAbsentScenario(root) {
     assert.equal(initialized.features.goals.servicesAvailable, false)
     assert.equal(initialized.features.queue.state, 'ready')
     assert.equal(initialized.features.queue.servicesAvailable, false)
+    assert.equal(initialized.features.plan.state, 'ready')
+    assert.equal(initialized.features.plan.servicesAvailable, false)
 
     const subscribed = await peer.request('subscribe', {
       sessions: ['session-a'],
-      channels: ['goals', 'queue'],
+      channels: ['goals', 'queue', 'plan'],
     })
-    assert.deepEqual(subscribed.result.channels, ['goals', 'queue'])
+    assert.deepEqual(subscribed.result.channels, ['goals', 'queue', 'plan'])
 
     const goalsGet = await peer.request('goals.get', { sessionId: 'session-a' })
     const goalsGetError = assertRpcError(goalsGet, -32003, 'goals.get unavailable')
@@ -1839,6 +2196,15 @@ async function runAbsentScenario(root) {
     assert.equal(queueClearError.data?.code, 'FEATURE_UNAVAILABLE')
     assert.deepEqual(queueClearError.data?.services, ['agents'])
 
+    const planGet = await peer.request('plan.get', { sessionId: 'session-a' })
+    const planGetError = assertRpcError(planGet, -32003, 'plan.get unavailable')
+    assert.equal(planGetError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.deepEqual(planGetError.data?.services, ['planMode'])
+    const planSet = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    const planSetError = assertRpcError(planSet, -32003, 'plan.set unavailable')
+    assert.equal(planSetError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.deepEqual(planSetError.data?.services, ['planMode'])
+
     await mock.dispose()
     for (const event of PLUGIN_EVENTS) {
       assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
@@ -1863,10 +2229,11 @@ async function runAbsentScenario(root) {
 const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-acp-completion-p2-'))
 try {
   await runGoalsScenario(root)
+  await runPlanScenario(root)
   await runQueueScenario(root)
   await runQueueAttachmentsAbsentScenario(root)
   await runAbsentScenario(root)
-  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)')
+  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)')
 } finally {
   await rm(root, { recursive: true, force: true })
 }

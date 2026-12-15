@@ -29,6 +29,11 @@ func (c CommandType) String() string { return []string{"System", "User"}[c] }
 
 const (
 	sidebarCompactModeBreakpoint = 120
+
+	// dshPlanModeDefinitionID is the stable DSH command descriptor identity
+	// for @deepseek-ai/dsh-plan-mode. Palette dedupe keys off descriptor
+	// identity, never the agent name or command text alone.
+	dshPlanModeDefinitionID = "@deepseek-ai/dsh-plan-mode"
 )
 
 const (
@@ -458,12 +463,23 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_client", "Client Commands"))
 	}
 
+	// Plan mode is one canonical entry: when the sideband DSH plan feature is
+	// available, the native entry covers it and the /plan Agent Commands row is
+	// hidden (typed /plan still executes through commands.execute). Without the
+	// native capability the palette keeps the agent's /plan slash row unchanged.
+	if c.hasSession && c.nativePlanModeAvailable() {
+		commands = append(commands, NewCommandItem(c.com.Styles, "plan_mode", "Plan Mode", "shift+tab", ActionTogglePlanMode{}).
+			WithAliases("plan", "planning").
+			WithDescription("Enter or leave plan mode"))
+	}
+
 	commands = append(commands,
 		NewCommandItem(c.com.Styles, "new_session", "New Session", "ctrl+shift+n", ActionNewSession{}).WithAliases("clear", "new", "reset"),
 		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
 		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
 		NewCommandItem(c.com.Styles, "reasoning_effort", "Reasoning Effort", "", ActionOpenReasoningEffort{}).WithAliases("effort", "thinking", "reasoning"),
 		NewCommandItem(c.com.Styles, "permission", "Permission", "", ActionOpenDialog{DialogID: PermissionModeID}).WithAliases("permission", "permissions", "mode", "yolo", "sysadmin"),
+
 		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
 		// Client-side commands over the ACP session the agent owns.
 		NewCommandItem(c.com.Styles, "copy_last_response", "Copy Last Response", "", ActionCopyLastResponse{}).WithAliases("copy"),
@@ -595,6 +611,51 @@ func (c *Commands) defaultCommands() []ListItem {
 	return commands
 }
 
+// nativePlanModeAvailable reports whether the connected workspace has the
+// sideband DSH plan feature available.
+func (c *Commands) nativePlanModeAvailable() bool {
+	if c.com == nil || c.com.Workspace == nil {
+		return false
+	}
+	host, ok := c.com.Workspace.(workspace.PlanModeHost)
+	return ok && host.PlanModeAvailable()
+}
+
+// nativeCapabilityForAgentCommand maps stable sideband command descriptor
+// identities to the native capability that replaces their palette row. Extend
+// this table (never agent-name or plain command-name checks) when compact or
+// permission rows are nativized in later slices.
+func nativeCapabilityForAgentCommand(cmd workspace.AgentCommand) string {
+	identity := strings.TrimSpace(cmd.DefinitionID)
+	if identity == "" {
+		identity = strings.TrimSpace(cmd.Source)
+	}
+	switch identity {
+	case dshPlanModeDefinitionID:
+		return "plan"
+	default:
+		return ""
+	}
+}
+
+// hiddenByNativeCapability reports whether an agent-advertised slash row is
+// covered by a native palette entry. Hiding is presentation-only: typed slash
+// lines still execute through the sideband command host.
+func (c *Commands) hiddenByNativeCapability(cmd workspace.AgentCommand) bool {
+	switch nativeCapabilityForAgentCommand(cmd) {
+	case "plan":
+		return c.nativePlanModeAvailable()
+	default:
+		return false
+	}
+}
+
+// Refresh rebuilds the visible palette items from the current workspace
+// capabilities and cached metadata.
+func (c *Commands) Refresh() {
+	c.setCommandItems(c.selected)
+}
+
 // agentCommandItems builds the palette rows for the agent-advertised
 // commands. Plain agent commands share the unified row style with the rest of
 // the palette, so they carry no inner heading; skills (a flavor-declared
@@ -606,6 +667,9 @@ func (c *Commands) agentCommandItems() []*CommandItem {
 	group := ""
 	for _, cmd := range c.agentCommands {
 		if cmd.Name == "" {
+			continue
+		}
+		if c.hiddenByNativeCapability(cmd) {
 			continue
 		}
 		display := cmd.Name

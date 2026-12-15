@@ -896,6 +896,28 @@ func (c *Client) PermissionsSet(ctx context.Context, sessionID, preset string) (
 	return res, nil
 }
 
+// PlanGet reads the durable plan mode state and pending selection for a
+// session through plan.get.
+func (c *Client) PlanGet(ctx context.Context, sessionID string) (PlanState, error) {
+	var res PlanState
+	params := map[string]any{"sessionId": sessionID}
+	if err := c.Call(ctx, "plan.get", params, &res); err != nil {
+		return PlanState{}, err
+	}
+	return res, nil
+}
+
+// PlanSet selects whether plan mode should be active through plan.set and
+// returns the server's resulting state and native outcome.
+func (c *Client) PlanSet(ctx context.Context, sessionID string, active bool) (PlanSetResult, error) {
+	var res PlanSetResult
+	params := map[string]any{"sessionId": sessionID, "active": active}
+	if err := c.Call(ctx, "plan.set", params, &res); err != nil {
+		return PlanSetResult{}, err
+	}
+	return res, nil
+}
+
 // PermissionCatalog is a convenience alias for [Client.PermissionsCatalog].
 func (c *Client) PermissionCatalog(ctx context.Context, sessionID string) (PermissionCatalog, error) {
 	return c.PermissionsCatalog(ctx, sessionID)
