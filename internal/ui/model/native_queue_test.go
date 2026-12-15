@@ -542,6 +542,25 @@ func TestNativeQueueMouseHoverAndActions(t *testing.T) {
 	require.Empty(t, u.nativeQueue)
 }
 
+func TestNativeQueueMouseEditOpensDialog(t *testing.T) {
+	u, ws := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "edit me"))
+	_ = u.View()
+	var editHit *queueActionHit
+	for i := range u.queueActionHits {
+		if u.queueActionHits[i].row == 0 && u.queueActionHits[i].action == workspace.QueueActionEdit {
+			editHit = &u.queueActionHits[i]
+			break
+		}
+	}
+	require.NotNil(t, editHit, "row 0 must publish an edit action")
+	pt := image.Pt(editHit.rect.Min.X, editHit.rect.Min.Y)
+	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{X: pt.X, Y: pt.Y, Button: tea.MouseLeft}))
+	require.NotNil(t, u.dialog.Dialog(dialog.QueueEditID), "clicking edit opens the edit dialog")
+	ws.mu.Lock()
+	require.Empty(t, ws.updateCalls, "clicking edit must not send an empty queue.update")
+	ws.mu.Unlock()
+}
+
 func TestNativeQueueEscClearsOnlyNativeQueue(t *testing.T) {
 	u, ws := newNativeQueueUI(t,
 		queueTestItem("q1", workspace.QueuePlacementQueued, "native one"),

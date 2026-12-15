@@ -625,6 +625,12 @@ func (m *UI) queueItemActionCmd(index int, action string) tea.Cmd {
 	if action == workspace.QueueActionSteer && item.Placement != workspace.QueuePlacementQueued && item.Placement != "" {
 		return util.ReportInfo("Only queued prompts can be steered while a turn is running.")
 	}
+	if action == workspace.QueueActionEdit {
+		// Editing needs the prefilled text, so it opens the edit dialog
+		// instead of issuing queue.update with empty content.
+		m.openQueueEditDialog(index)
+		return nil
+	}
 	return m.queueItemUpdateCmd(item.ID, action, "")
 }
 
