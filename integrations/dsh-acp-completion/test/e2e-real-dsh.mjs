@@ -2,11 +2,13 @@
 /**
  * Real-DSH end-to-end test for the ACP-completion sideband bundle.
  *
- * Creates an isolated DSH_HOME/profile (base + acp-app + this bundle), an
- * isolated XDG_RUNTIME_DIR, and a private HOME under the system temp
- * directory, launches `dsh --profile acp` over stdio, and drives both the ACP
- * stdio channel and the sideband Unix socket. It never reads or writes the
- * user's real ~/.dsh profile, runtime directory, or store.
+ * Creates an isolated DSH_HOME/profile (base + acp-app + this bundle + a
+ * test-only probe bundle that snapshots the live tool catalog), an isolated
+ * XDG_RUNTIME_DIR, and a private HOME under the system temp directory,
+ * checks `--dump-config` and `--help` gating, launches `dsh --profile acp`
+ * over stdio, and drives both the ACP stdio channel and the sideband Unix
+ * socket. It never reads or writes the user's real ~/.dsh profile, runtime
+ * directory, or store.
  *
  * Requirements: Node 22+ and a local DSH 0.2.2-rc.5+ installation.
  * Usage:
@@ -15,7 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
@@ -58,6 +60,15 @@ async function waitFor(predicate, ms, label) {
     if (value) return value
     if (Date.now() >= deadline) throw new Error(`timed out after ${ms}ms: ${label}`)
     await delay(50)
+  }
+}
+
+async function readProbeNames(file) {
+  try {
+    const parsed = JSON.parse(await readFile(file, 'utf8'))
+    return Array.isArray(parsed.names) ? parsed.names : []
+  } catch {
+    return []
   }
 }
 
@@ -142,6 +153,10 @@ async function main() {
   const workspace = path.join(runDir, 'workspace')
   const envHome = path.join(runDir, 'home')
   const agentsHome = path.join(runDir, 'agents')
+  const probeDir = path.join(runDir, 'ask-user-probe')
+  const probeName = '@local/dsh-ask-user-probe'
+  const probeHelpFile = path.join(runDir, 'help-tool-catalog.json')
+  const probeFile = path.join(runDir, 'tool-catalog.json')
   const socketPath = path.join(runtimeDir, 'sideband.sock')
   const discoveryPath = path.join(runtimeDir, 'sideband.json')
   let child
@@ -159,26 +174,104 @@ async function main() {
     await chmod(runtimeDir, 0o700)
     const localScope = path.join(profileDir, 'node_modules', '@local')
     await mkdir(localScope, { recursive: true })
+    await mkdir(probeDir, { recursive: true })
+    await writeFile(path.join(probeDir, 'package.json'), JSON.stringify({
+      name: probeName,
+      version: '0.0.0',
+      private: true,
+      type: 'module',
+      main: './index.js',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    }, null, 2) + '\n')
+    await writeFile(path.join(probeDir, 'cordis.patch.yml'), [
+      '- insert:',
+      '    - id: acp-completion-ask-user-probe',
+      `      name: '${probeName}'`,
+      '      inject: [tools]',
+      '      config: {}',
+      '',
+    ].join('\n'))
+    // Test-only bundle that snapshots the global tool catalog when tools change.
+    await writeFile(path.join(probeDir, 'index.js'), [
+      "import { renameSync, writeFileSync } from 'node:fs'",
+      "export const name = 'acp-completion-ask-user-probe'",
+      "export const inject = ['tools']",
+      'export function apply(ctx) {',
+      '  const target = process.env.DSH_ASK_USER_PROBE_FILE',
+      '  if (!target) return',
+      '  const write = () => {',
+      '    try {',
+      '      const names = ctx.tools.schemas().map(schema => schema.name).sort()',
+      '      const temp = `${target}.${process.pid}.tmp`',
+      '      writeFileSync(temp, JSON.stringify({ names }, null, 2) + "\\n")',
+      '      renameSync(temp, target)',
+      '    } catch {}',
+      '  }',
+      "  ctx.on('tools/change', write)",
+      '  write()',
+      '}',
+      '',
+    ].join('\n'))
     await symlink(bundleDir, path.join(localScope, 'dsh-acp-completion'))
+    await symlink(probeDir, path.join(localScope, 'dsh-ask-user-probe'))
     await writeFile(path.join(profileDir, 'package.json'), JSON.stringify({
       name: 'dsh-profile-acp',
       private: true,
-      dependencies: { [bundleName]: `file:${bundleDir}` },
-      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app', bundleName] } },
+      dependencies: {
+        [bundleName]: `file:${bundleDir}`,
+        [probeName]: `file:${probeDir}`,
+      },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app', bundleName, probeName] } },
     }, null, 2) + '\n')
     await writeFile(path.join(profileDir, 'cordis.yml'), '[]\n')
     await writeFile(path.join(profileDir, 'cordis.patch.yml'), '[]\n')
     await writeFile(path.join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
 
+    // Config dump exposes the ask-user row before any process starts.
+    const baseEnv = {
+      DSH_HOME: dshHome,
+      XDG_RUNTIME_DIR: runtimeDir,
+      DSH_AGENTS_HOME: agentsHome,
+      DSH_SIDEBAND_SOCKET: socketPath,
+      DSH_SIDEBAND_DISCOVERY: discoveryPath,
+      HOME: envHome,
+    }
+    const dump = spawnSync(dshBin, ['--profile', 'acp', '--dump-config'], {
+      cwd: workspace,
+      env: { ...childEnv(baseEnv), DSH_ASK_USER_PROBE_FILE: probeHelpFile },
+      encoding: 'utf8',
+    })
+    assert.equal(dump.error, undefined, `dump-config spawn failed: ${dump.error?.message}`)
+    assert.equal(dump.status, 0, `dump-config exited ${dump.status}: ${dump.stderr}`)
+    assert.equal(dump.stderr, '', `dump-config wrote stderr: ${dump.stderr}`)
+    assert.match(
+      dump.stdout,
+      /- id: acp-completion-tool-ask-user\n {2}name: '@deepseek-ai\/dsh-tool-ask-user'\n {2}inject:\n {4}- acpAppStartup/u,
+      'dump-config includes acp-completion-tool-ask-user row gated on acpAppStartup',
+    )
+    assert.equal(await access(probeHelpFile).then(() => true, () => false), false, 'dump-config activates no plugins')
+    console.log('PASS --dump-config shows acp-completion-tool-ask-user row')
+
+    // --help exits before acpAppStartup: no sideband and no ask_user_question.
+    const help = spawnSync(dshBin, ['--profile', 'acp', '--help'], {
+      cwd: workspace,
+      env: { ...childEnv(baseEnv), DSH_ASK_USER_PROBE_FILE: probeHelpFile },
+      encoding: 'utf8',
+    })
+    assert.equal(help.error, undefined, `--help spawn failed: ${help.error?.message}`)
+    assert.equal(help.status, 0, `--help exited ${help.status}: ${help.stderr}`)
+    assert.equal(help.stderr, '', `--help wrote stderr: ${help.stderr}`)
+    assert.equal(await access(discoveryPath).then(() => true, () => false), false, '--help binds no sideband')
+    const helpNames = await readProbeNames(probeHelpFile)
+    assert.equal(helpNames.includes('ask_user_question'), false, '--help does not register ask_user_question')
+    await rm(probeHelpFile, { force: true })
+    console.log('PASS --help skips sideband and ask_user_question (acpAppStartup gate)')
+
     child = spawn(dshBin, ['--profile', 'acp'], {
       cwd: workspace,
       env: childEnv({
-        DSH_HOME: dshHome,
-        XDG_RUNTIME_DIR: runtimeDir,
-        DSH_AGENTS_HOME: agentsHome,
-        DSH_SIDEBAND_SOCKET: socketPath,
-        DSH_SIDEBAND_DISCOVERY: discoveryPath,
-        HOME: envHome,
+        ...baseEnv,
+        DSH_ASK_USER_PROBE_FILE: probeFile,
       }),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -228,6 +321,20 @@ async function main() {
     assert.equal((await stat(discoveryPath)).mode & 0o777, 0o600, 'discovery file mode')
     assert.equal((await stat(socketPath)).mode & 0o777, 0o600, 'sideband socket mode')
     console.log(`PASS sideband discovery pid=${discovery.pid} transport=unix mode=0600`)
+
+    // The mounted ask-user row registers the model-facing tool in the global
+    // catalog once acpAppStartup activates it (no model request needed).
+    const toolNames = await waitFor(
+      async () => {
+        const names = await readProbeNames(probeFile)
+        return names.includes('ask_user_question') ? names : undefined
+      },
+      20000,
+      'ask_user_question tool catalog',
+    )
+    assert.ok(toolNames.includes('ask_user_question'))
+    assert.ok(toolNames.includes('exit_plan_mode'))
+    console.log(`PASS ask_user_question registered in agent tool catalog (${toolNames.length} tools)`)
 
     // A wrong token is rejected and the connection closes.
     const wrongSocket = await connectUnix(socketPath)
@@ -651,7 +758,7 @@ async function main() {
       console.log('PASS dsh stderr empty')
     }
 
-    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/goals/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
+    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
   } catch (error) {
     if (acpPeer?.messages) {
       console.error(`ACP frames observed: ${acpPeer.messages.length}`)

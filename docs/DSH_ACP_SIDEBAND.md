@@ -23,14 +23,14 @@ What is verified vs pending:
 | Live streaming (`assistant/stream`) and durable events (`session/event`) forwarding | Implemented; mapped shapes smoke-tested with synthetic payloads matching DSH 0.2.2-rc.5 types. |
 | Unix socket + TCP fallback, discovery file, token, `ctx.effect` cleanup, stdout silence | Implemented; smoke-tested. |
 | Commands (`commands.list`, `commands.execute`, `commands/changed`) | Implemented ready; smoke-tested with a mock `ctx.commands`. |
-| User questions / plan review (`userQuestions/request`, `answer`, `cancel`, `resolved`, `cancelled`) | Implemented ready as a waterfall answerer; smoke-tested with a mock ctx. |
+| User questions / plan review (`userQuestions/request`, `answer`, `cancel`, `resolved`, `cancelled`) | Implemented ready as a waterfall answerer; smoke-tested with a mock ctx. The bundle patch also mounts `acp-completion-tool-ask-user` (`@deepseek-ai/dsh-tool-ask-user`) gated on `acpAppStartup`, so the ACP tool catalog includes `ask_user_question`; verified in isolated real DSH without a model prompt. |
 | Permission presets + approval metadata (`permissions.catalog`/`current`/`set`, catalog/session notifications, `approval/request` observer) | Implemented ready; approvals are observed only and never answered by the sideband. |
 | Jobs read/control foundation (`jobs.list`, `jobs.get`, `jobs.output`, `jobs.kill`, `jobs/event`) | Implemented ready when `ctx.jobs` is mounted; typed `FEATURE_UNAVAILABLE` when absent. |
 | Subagents (`subagents/update`, `subagents.list`, `subagents.transcript`, `subagents.prompt`, `subagents.interrupt`) | Implemented ready; smoke-tested with mock `ctx.subagents`/`sessionQuery`/child Sessions. Start/end events, catalog/descriptor events, agent status/created/disposed/error and child projections are folded. Slash RPC aliases accepted. |
 | Compaction (`compaction/update`, `compaction/summaryChunk`, `compaction.summary`) | Implemented ready; durable compaction events are always folded from `session/event` (silent when no compaction exists). Live `compaction/summaryChunk` requires `llm/stream` purpose `compaction` with an active transaction. `compaction.summary` is cold-safe through `sessions`/`sessionQuery`; `ctx.compaction` itself is optional for observation. |
 | Sessions metadata/title/rename/list/transcript (`sessions.list`, `sessions.metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated`, plus `session/*` aliases) | Implemented ready for metadata/title/rename/list/transcript replay; `session/fork`, `session/cancel` and rewind remain **planned**. |
 | Resync (`resync`, `session/resync`) | Implemented **basic snapshot** resync (current session metadata, subagent state, compaction snapshots, cursors). Full journal resume and active assistant-stream baseline are **not** included; result `limits` states this. |
-| Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
+| Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation for both bundle rows, `--dump-config` showing `acp-completion-tool-ask-user`, `--help` gating (no sideband, no `ask_user_question`), `ask_user_question` in the live agent tool catalog, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, interactive questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
 | Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
 | Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
 | Goals, queue/steer, session fork/cancel/rewind | Goals and queue/steer are **implemented ready** (§7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
@@ -101,6 +101,9 @@ dsh --profile acp process
 │                         │                                     │
 │ acp (row acp, private stdio ACP connection)                   │
 │                         │ stdout = ACP NDJSON only            │
+│ acp-completion-tool-ask-user (row ask-user; ask_user_question) │
+│   inject: [acpAppStartup] (plus plugin tools/userQuestions)   │
+│   registers ask_user_question over ctx.userQuestions          │
 │ acp-completion-sideband (row acp-completion-sideband)        │
 │   inject: [acpAppStartup]  (loader row gate)                  │
 │   apply(ctx, config) -> ctx.effect:                           │
@@ -129,9 +132,17 @@ Crush (Go) sideband client (later slice)
 
 The plugin bundle is `integrations/dsh-acp-completion/`:
 `package.json` declares `"dsh": { "bundle": { "patch": "./cordis.patch.yml" } }`;
-the patch inserts one row with `inject: [acpAppStartup]` and no `acp` row
-override. The plugin exports `name`, `inject = []`, and
-`apply(ctx, config)`.
+the patch inserts two rows, both with `inject: [acpAppStartup]`, and no `acp`
+row override or disabling:
+
+- `acp-completion-sideband` (`@local/dsh-acp-completion`);
+- `acp-completion-tool-ask-user` (`@deepseek-ai/dsh-tool-ask-user`), which
+  ships as a dependency of `@deepseek-ai/dsh` and therefore resolves from the
+  DSH installation without a bundle dependency. Its plugin injects `tools`
+  and `userQuestions` from `dsh-base`, so the ACP agent catalog gains
+  `ask_user_question` only for an accepted ACP invocation.
+
+The sideband plugin exports `name`, `inject = []`, and `apply(ctx, config)`.
 
 ---
 
@@ -886,6 +897,12 @@ Promise<AskUserQuestionAnswer>`, where `request` carries
 questions, `askTimed`, `attachWait`, projection `userQuestions`); and the
 `ask_user_question` / `exit_plan_mode` tools. Answers are
 `{ "answers": [{ "id", "selected": string[], "custom"?: string }] }`.
+The bundle patch mounts `@deepseek-ai/dsh-tool-ask-user` as
+`acp-completion-tool-ask-user` in the ACP profile (the `dsh-base` and
+`dsh-acp-app` bundles do not include it; only `dsh-sdk-app` did), so
+`ask_user_question` is in the ACP agent tool catalog while `exit_plan_mode`
+already came from `dsh-plan-mode`. The row uses default blocking mode and
+turns requests into the `user-questions/request` waterfall below.
 
 The sideband registers a Cordis waterfall answerer:
 
@@ -2404,15 +2421,19 @@ driver.
 ### 8.1 Startup
 
 1. Loader applies `cordis.patch.yml`: inserts row
-   `acp-completion-sideband` (`name: '@local/dsh-acp-completion'`) with
-   `inject: [acpAppStartup]`, leaving `acp`, `acp-app-startup`, `hmr`, and all
-   other base/acp-app rows untouched.
+   `acp-completion-sideband` (`name: '@local/dsh-acp-completion'`) and row
+   `acp-completion-tool-ask-user` (`name: '@deepseek-ai/dsh-tool-ask-user'`),
+   both with `inject: [acpAppStartup]`, leaving `acp`, `acp-app-startup`,
+   `hmr`, and all other base/acp-app rows untouched.
 2. `dsh --profile acp` parses arguments; `acp-app` calls
    `ctx.provide('acpAppStartup', { accepted: true })` only for an accepted
    invocation. A rejected/`--help` invocation never satisfies the row
-   dependency, so no sideband listener or discovery file is created.
-3. Cordis resolves the row's `inject`, imports `index.js`, and calls
-   `apply(ctx, config)`.
+   dependencies, so no sideband listener or discovery file is created and
+   `ask_user_question` is not registered.
+3. Cordis resolves the sideband row's `inject`, imports `index.js`, and calls
+   `apply(ctx, config)`. The ask-user row activates its plugin (which injects
+   `tools` and `userQuestions`) and registers `ask_user_question` in the
+   global tool catalog.
 4. `apply` registers one `ctx.effect`:
    - subscribes with `{ global: true }`: `agent/assistant-stream`,
      `session/event`, `subagent/start`, `subagent/end`, `agent/created`,
@@ -2663,14 +2684,19 @@ P2 feature behaviors with the mock ctx (`test/p2.mjs`):
 The tests use synthetic payload shapes and mock services matching DSH
 0.2.2-rc.5 APIs; `test/e2e-real-dsh.mjs` additionally exercises the isolated
 real-DSH loader/read paths (including `goals.get`/`queue.list` and typed
-missing queue item error) without a model request.
+missing queue item error), `--dump-config` for the ask-user row, `--help`
+gating, and the live tool catalog (`ask_user_question`) via a test-only probe
+bundle without a model request.
 
 **Manual verification still required:**
 
 1. Install the bundle into a disposable/real `acp` profile per README and
    restart `dsh --profile acp` (not performed in this slice).
-2. Confirm the Cordis loader accepts the row, resolves `acpAppStartup`, and
-   reports the plugin active; confirm `--help` does not bind the sideband.
+2. Confirm the Cordis loader accepts both rows, resolves `acpAppStartup`, and
+   reports the plugin active; confirm `--help` does not bind the sideband or
+   register `ask_user_question`, and confirm `ask_user_question` appears in
+   the live ACP agent tool catalog (verified in the isolated e2e; repeat on
+   the installed profile).
 3. Connect a client using the discovered socket/token and verify real
    `agent/assistant-stream` frames and `session/event` payloads match the
    contract, including assistant-stream attempt lifecycle across retries and
@@ -2679,7 +2705,9 @@ missing queue item error) without a model request.
    `/goal`, `/permission`, `/feedback`), approval ordering/metadata with
    `dsh-acp`'s ACP `session/request_permission` on the same session, and real
    user-question/plan-review flows (`ask_user_question`, `exit_plan_mode`) with
-   timed/continued questions.
+   timed/continued questions. Tool registration for `ask_user_question` is
+   verified in the isolated e2e; the interactive model→question→answer loop
+   still needs a model-driven run or direct waterfall exercise.
 5. Verify jobs against the real `dsh-jobs-local` registry (owner fencing,
    streaming output cursor, kill/settlement events) and permission
    catalog/session-event folds.
@@ -2797,7 +2825,13 @@ missing queue item error) without a model request.
   `restoreUserQuestionError` reconstructs it by name/message/code; verify on
   real DSH. `userQuestions/cancel` does not fall through to another answerer
   (it cancels the active sideband claim); clients that dismiss must not also
-  send an answer.
+  send an answer. Mounting `dsh-tool-ask-user` adds `ask_user_question` to the
+  ACP tool catalog, but without a subscribed, authenticated sideband client
+  the answerer delegates and DSH fails the tool call closed (`NO_PROVIDER`);
+  a live model-driven question/answer turn has not been exercised in real DSH
+  (registration is verified, interaction remains mock-tested). The ask-user
+  row is gated on `acpAppStartup` like the sideband, so `--help` and non-ACP
+  profiles do not expose the tool.
 - **Approval observer ordering:** the sideband's `approval/request` observer
   uses `{ prepend: true }` and always delegates with `next()`. If another
   prepended answerer claims the waterfall without calling `next()`, or if

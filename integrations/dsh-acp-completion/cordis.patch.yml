@@ -1,11 +1,23 @@
 # DSH ACP-completion sideband bundle patch.
 #
-# Inserts one Host row gated on the ACP app's startup service. It never
+# Inserts two Host rows gated on the ACP app's startup service. It never
 # replaces the `acp` row, never disables anything, and never writes stdout.
-# The row activates only after an accepted `dsh --profile acp` invocation
-# publishes `acpAppStartup`; `--help` exits without binding a sideband.
+# The rows activate only after an accepted `dsh --profile acp` invocation
+# publishes `acpAppStartup`; `--help` exits without binding a sideband or
+# registering `ask_user_question`.
+#
+# `@deepseek-ai/dsh-tool-ask-user` ships with DSH 0.2.2-rc.5 (it is a
+# dependency of the `@deepseek-ai/dsh` package), so the loader resolves it
+# from the DSH installation without a bundle dependency. The row provides the
+# model-facing `ask_user_question` tool over `ctx.userQuestions`; its own
+# plugin injects `tools` and `userQuestions` from dsh-base, and the sideband
+# registers the `user-questions/request` waterfall answerer.
 - insert:
     - id: acp-completion-sideband
       name: '@local/dsh-acp-completion'
       inject: [acpAppStartup]
       config: {}
+
+    - id: acp-completion-tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      inject: [acpAppStartup]

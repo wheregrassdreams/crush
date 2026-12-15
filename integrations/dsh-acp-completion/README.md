@@ -11,9 +11,13 @@ commands, user questions/plan review, permission presets + observe-only
 approval metadata, jobs read/control foundation, subagents, compaction, session
 metadata/title/rename/list/transcript, basic snapshot resync, goals
 (state/control/notifications), and queue/steer (list/submit/update/clear +
-notifications). It writes nothing to stdout: the `acp` profile reserves stdout
-for ACP frames. It uses only Node built-ins (no dependencies, no
-`@deepseek-ai/*` imports).
+notifications). Its bundle patch also mounts the shipped
+`@deepseek-ai/dsh-tool-ask-user` row (`acp-completion-tool-ask-user`, gated on
+`inject: [acpAppStartup]`), so the ACP profile's agent catalog includes the
+model-facing `ask_user_question` tool over `ctx.userQuestions`; the sideband's
+waterfall answerer supplies the answer path. It writes nothing to stdout: the
+`acp` profile reserves stdout for ACP frames. It uses only Node built-ins (no
+dependencies, no `@deepseek-ai/*` imports).
 
 ## Status: P0 + P1 + P2 goals/queue implemented; mock tests + isolated real-DSH e2e
 
@@ -74,8 +78,13 @@ for ACP frames. It uses only Node built-ins (no dependencies, no
 - **Verified against a real DSH process (isolated e2e, no model request):**
   `test/e2e-real-dsh.mjs` runs against DSH `0.2.2-rc.5` with temp
   `HOME`/`DSH_HOME`/XDG dirs and verifies Cordis loader mounting plus
-  `inject: [acpAppStartup]` gating; discovery/socket permissions and bearer
-  auth; the twelve-feature ready manifest (`streaming`, `session-events`,
+  `inject: [acpAppStartup]` gating for both rows; `--dump-config` shows the
+  `acp-completion-tool-ask-user` row; `--help` activates neither the sideband
+  nor `ask_user_question`; the live agent tool catalog includes
+  `ask_user_question` (and `exit_plan_mode`), observed with a test-only probe
+  bundle in the isolated profile without sending a model prompt;
+  discovery/socket permissions and bearer auth; the twelve-feature ready
+  manifest (`streaming`, `session-events`,
   `resync`, `commands`, `user-questions`, `permissions`, `subagents`,
   `compaction`, `goals`, `sessions`, `queue`, `jobs`) with all ten
   service-backed features reporting `servicesAvailable: true`; subscription to
@@ -93,7 +102,9 @@ for ACP frames. It uses only Node built-ins (no dependencies, no
   events, subagent lifecycle/prompt/interrupt/transcript with a real child,
   compaction start/summary/end/prune and live `llm/stream` summary chunks,
   approval waterfall ordering with `dsh-acp`, interactive
-  `userQuestions/request`/answer flow, active background `jobs` lifecycle,
+  `userQuestions/request`/answer flow (tool registration and the mock answerer
+  are verified, but no model-driven question has been sent), active background
+  `jobs` lifecycle,
   successful `permissions.set`, matched/abortable `commands.execute`, goal
   mutations/arming (`goals.control`/`/goal`), queue submit/update/clear and
   image admission (`queue.*`), cold/persisted `sessionQuery` reads, and TCP
@@ -115,12 +126,12 @@ for ACP frames. It uses only Node built-ins (no dependencies, no
 | File | Purpose |
 |---|---|
 | `package.json` | Bundle manifest (`dsh.bundle.patch`, ESM entry, locale/icon exports, `engines.dsh`). |
-| `cordis.patch.yml` | Inserts `acp-completion-sideband` with `inject: [acpAppStartup]`; does not touch `acp`. |
+| `cordis.patch.yml` | Inserts `acp-completion-sideband` and `acp-completion-tool-ask-user` (`@deepseek-ai/dsh-tool-ask-user`), both with `inject: [acpAppStartup]`; does not touch `acp` or disable any row. |
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
 | `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx (P0/P1). |
 | `test/p2.mjs` | Dependency-free Node 22 P2 test for goals and queue/steer with a mock ctx. |
 | `test/sessions-perf.mjs` | Dependency-free Node 22 test for `sessions.list` cold-read latency, bounded concurrency, single-flight, caching, and invalidation. |
-| `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access). |
+| `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access), including `--dump-config`, `--help` gating, and a temp probe bundle that snapshots the live agent tool catalog. |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
 | `icon.svg` | Original icon. |
 
@@ -163,6 +174,32 @@ For TCP, `transport` is `"tcp"` and `socketPath` becomes `"host": "127.0.0.1",
 "port": <number>`. Treat the discovery file and socket as credentials for the
 same user.
 
+## Mounted ask-user tool
+
+`cordis.patch.yml` inserts a second Host row in addition to the sideband:
+
+```yaml
+- id: acp-completion-tool-ask-user
+  name: '@deepseek-ai/dsh-tool-ask-user'
+  inject: [acpAppStartup]
+```
+
+- `@deepseek-ai/dsh-tool-ask-user` ships with DSH `0.2.2-rc.5` as a
+  dependency of `@deepseek-ai/dsh`, so the loader resolves it from the DSH
+  installation; the bundle declares no extra dependency.
+- The row's `inject: [acpAppStartup]` gates activation to an accepted ACP
+  profile invocation. Its plugin also injects `tools` and `userQuestions`
+  from `dsh-base`. `dsh --profile acp --help` and non-ACP profiles do not
+  register the tool.
+- Default blocking mode is used (no row `config`); `ctx.userQuestions` is the
+  DSH waterfall answered by this bundle's `user-questions/request` handler
+  when a subscribed sideband client is connected. Without an answerer DSH's
+  own fail-closed `NO_PROVIDER` path applies.
+- The real-DSH e2e verifies the composed config row, the `--help` gate, and
+  `ask_user_question` in the live agent tool catalog. A model-driven
+  question/answer turn is still not sent (interactive flow remains covered by
+  the mock tests).
+
 ## Manual installation (not performed in this slice)
 
 Nothing here modified `~/.dsh` or the `acp` profile. To install manually later,
@@ -177,7 +214,7 @@ BUNDLE="$(pwd)/integrations/dsh-acp-completion"
 dsh plugin --profile acp add "$BUNDLE"
 
 # Optional: inspect the composed layer without starting ACP.
-dsh --profile acp --dump-config | grep -A4 acp-completion-sideband
+dsh --profile acp --dump-config | grep -A4 'acp-completion-sideband\|acp-completion-tool-ask-user'
 
 # Restart any running `dsh --profile acp` process to load the new bundle.
 ```
@@ -189,9 +226,10 @@ The profile `package.json` should list `@local/dsh-acp-completion` in
 dsh plugin --profile acp remove @local/dsh-acp-completion
 ```
 
-The row is gated by `inject: [acpAppStartup]`, so `dsh --profile acp --help`
-does not bind a sideband. Install changes plugin code in the Host process;
-report actual DSH verification separately from the mock smoke test.
+Both rows are gated by `inject: [acpAppStartup]`, so `dsh --profile acp --help`
+neither binds a sideband nor registers `ask_user_question`. Install changes
+plugin code in the Host process; report actual DSH verification separately from
+the mock smoke test.
 
 ## Local smoke test
 
@@ -252,7 +290,9 @@ DSH_BIN=/path/to/dsh node integrations/dsh-acp-completion/test/e2e-real-dsh.mjs
 ```
 
 It uses temp `HOME`/`DSH_HOME`/XDG dirs and never reads or writes `~/.dsh`;
-model-driven paths listed under Status remain unexercised.
+the test also adds a temporary probe bundle to that isolated profile to check
+that `ask_user_question` is registered in the agent tool catalog. Model-driven
+paths listed under Status remain unexercised.
 
 ## Protocol
 

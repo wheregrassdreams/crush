@@ -244,3 +244,87 @@ discovery/socket removal, ACP stdout purity, and empty stderr still passed.
 Goal/queue mutations and model-driven paths remain covered only by the mock
 tests (`test/p2.mjs`) so this run does not wake a model turn or mutate the
 isolated profile sessions; no `~/.dsh` files were touched.
+
+## Ask-user tool update (2026-12-15)
+
+Added `acp-completion-tool-ask-user` (`@deepseek-ai/dsh-tool-ask-user`) to
+`integrations/dsh-acp-completion/cordis.patch.yml`, gated on
+`inject: [acpAppStartup]`, so the ACP profile's agent catalog exposes
+`ask_user_question`. Re-ran the isolated real-DSH e2e in
+`/tmp/crush-ask-user-tool` (branch `fix/ask-user-tool`, base `d69228b5b`) with
+DSH `0.2.2-rc.5` (`/etc/profiles/per-user/zane/bin/dsh`) and Node `v24.22.3`
+(`/nix/store/c3whhi07xzraxd4xz0q9ac8f0krcnda1-nodejs-slim-24.22.3/bin/node`).
+The same temp `HOME`/`DSH_HOME`/XDG/runtime isolation was used; the profile
+also includes a test-only probe bundle created inside the temp run directory
+that writes the global tool catalog to a temp file whenever `tools/change`
+fires. No `~/.dsh` file or running DSH profile was touched, and no model
+prompt was sent.
+
+```sh
+cd /tmp/crush-ask-user-tool
+DSH_BIN=/etc/profiles/per-user/zane/bin/dsh \
+  /nix/store/c3whhi07xzraxd4xz0q9ac8f0krcnda1-nodejs-slim-24.22.3/bin/node \
+  integrations/dsh-acp-completion/test/e2e-real-dsh.mjs
+```
+
+Output (`PASS`):
+
+```text
+PASS --dump-config shows acp-completion-tool-ask-user row
+PASS --help skips sideband and ask_user_question (acpAppStartup gate)
+PASS ACP stdio initialize (deepseek-harness-acp protocol 1)
+PASS sideband discovery pid=2876942 transport=unix mode=0600
+PASS ask_user_question registered in agent tool catalog (30 tools)
+PASS sideband rejects wrong bearer token (-32001 UNAUTHENTICATED)
+PASS sideband initialize + feature manifest (12 ready, 10 ready servicesAvailable=true)
+PASS sideband ping + live features
+PASS sideband subscribe (sub-1, channels=stream,session,commands,user-questions,permissions,jobs,subagents,compaction,session-meta,goals,queue)
+PASS sideband rejects unknown subscribe channel (bogus)
+PASS ACP session/new sessionId=1a50a685-dd2d-4f7e-9cde-6f002f3e3c78
+PASS live sideband forwarding (3 session/event, 3 permissions/changed, sessions/updated kind=created)
+PASS sideband commands.list (5 commands) + unmatched commands.execute
+PASS sideband permissions.catalog + permissions.current + UNKNOWN_PRESET rejection
+PASS sideband goals.get + queue.list + missing queue item error
+PASS sideband jobs.list (session=0, global=0)
+PASS sideband sessions.list/metadata/transcript + rename/title notifications
+PASS sideband compaction.summary (no compaction: active=false, compactionId=null)
+PASS sideband subagents.list + subagents/list alias (0 children)
+PASS sideband resync (1 session-meta, snapshot-only) + session/resync afterSeq
+PASS ACP session/close + sideband unsubscribe
+PASS clean shutdown (exit 0, discovery/socket removed)
+PASS ACP stdout pure NDJSON (3 frames, no plugin bytes)
+PASS dsh stderr empty
+dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)
+```
+
+Details:
+
+- **Row/config**: `--dump-config` (no stderr, empty probe file) includes:
+
+  ```yaml
+  - id: acp-completion-tool-ask-user
+    name: '@deepseek-ai/dsh-tool-ask-user'
+    inject:
+      - acpAppStartup
+  ```
+
+  The package resolves from the DSH installation (it is a dependency of
+  `@deepseek-ai/dsh`), so the bundle declares no extra dependency. The row
+  uses the tool's default blocking mode and leaves all `acp`/`dsh-base` rows
+  untouched.
+- **`--help` gate**: `dsh --profile acp --help` exited 0 with no discovery
+  file and no `ask_user_question` in the probe catalog snapshot, confirming
+  the `acpAppStartup` gate (the probe bundle itself activates on `tools` and
+  wrote the available pre-startup tools without the ask-user row).
+- **Catalog**: On the accepted `dsh --profile acp` run, the probe file showed
+  30 global tool schemas including `ask_user_question` and `exit_plan_mode`
+  (previously only `exit_plan_mode` was present). Sideband handshake,
+  features, channels, session and cleanup checks all still passed; ACP
+  stdout remained pure NDJSON (3 frames) and stderr was empty.
+- **Residual risk**: no model prompt was sent, so a live model tool call and
+  interactive `userQuestions/request`/answer turn remain covered by the mock
+  tests (tool registration and the sideband answerer path are verified
+  separately). If a future DSH release stops shipping
+  `@deepseek-ai/dsh-tool-ask-user` in the `@deepseek-ai/dsh` installation,
+  the bundle would need an explicit dependency or profile-level install; the
+  e2e would catch the loader failure.
