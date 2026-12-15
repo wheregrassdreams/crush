@@ -1,30 +1,46 @@
 # `@local/dsh-acp-completion`
 
-Host-only DSH bundle scaffold for the ACP-completion sideband described in
+Host-only DSH bundle for the ACP-completion sideband described in
 [`docs/DSH_ACP_SIDEBAND.md`](../../docs/DSH_ACP_SIDEBAND.md).
 
 The plugin listens on a loopback Unix domain socket (or `127.0.0.1` TCP
 fallback), authenticates clients with a bearer token, performs the protocol
-version/feature-manifest handshake, and forwards live assistant-stream frames
-and durable session events. It writes nothing to stdout: the `acp` profile
-reserves stdout for ACP frames. It uses only Node built-ins (no dependencies,
-no `@deepseek-ai/*` imports).
+version/feature-manifest handshake, forwards live assistant-stream frames and
+durable session events, and implements the P0 feature batch: commands, user
+questions/plan review, permission presets + observe-only approval metadata,
+and the jobs read/control foundation. It writes nothing to stdout: the `acp`
+profile reserves stdout for ACP frames. It uses only Node built-ins (no
+dependencies, no `@deepseek-ai/*` imports).
 
-## Status: scaffold, tested only against a mock ctx
+## Status: P0 features implemented, tested only against a mock ctx
 
 - **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
   Unix socket and TCP fallback, bearer-token rejection, protocol-version
   rejection, `initialize`/`ping`/`features`/`subscribe`/`unsubscribe`,
   `agent/assistant-stream` mapping (`start`, `chunk` text/reasoning/tool-call/
   usage/finish, `end` committed), `session/event` forwarding, subscription
-  filtering, cleanup through `ctx.effect`, and stdout silence.
+  filtering, cleanup through `ctx.effect`, stdout silence, and P0 features:
+  - commands list/execute (success, error, unmatched, thrown, `$/cancel_request`
+    abort), `commands/changed`, `/compact` `/plan` `/goal` `/permission`
+    `/feedback` descriptors;
+  - `userQuestions/request` server→client request, blocking waterfall answerer,
+    answer via JSON-RPC response or `userQuestions/answer`, validation, cancel,
+    timeout, abort, disconnect/close cleanup, continued `callId` answers, and
+    `userQuestions/resolved` / `userQuestions/cancelled`;
+  - `permissions.catalog`/`current`/`set`, unknown/reserved preset rejection,
+    `permissions/catalog-changed`, `permissions/changed`, and observe-only
+    `approval/request` metadata that delegates to the existing approval chain
+    (no sideband approval decision);
+  - `jobs.list`/`get`/`output` (non-consuming `readAt` only)/`kill`,
+    registry and durable `jobs/event`, and typed `FEATURE_UNAVAILABLE` when
+    `ctx.jobs` is absent.
 - **Not tested with a real DSH process:** loading the row through the Cordis
-  loader, `inject: [acpAppStartup]` gating, and the live event payloads. Those
-  payload shapes come from the installed DSH `0.2.2-rc.5` sources.
-- **Not implemented yet (advertised as `planned` in the handshake):**
-  commands, user-questions, permissions/approvals, subagents, compaction,
-  goals, session metadata/title/rename/fork/transcript, queue/steer, jobs, and
-  full resync snapshots.
+  loader, `inject: [acpAppStartup]` gating, live event payloads, approval
+  ordering with `dsh-acp`, and real `ctx.jobs`/`permissionPresets` behavior.
+  Those payload shapes come from the installed DSH `0.2.2-rc.5` sources.
+- **Planned (advertised as `planned` in the handshake):** subagents,
+  compaction, goals, session metadata/title/rename/fork/transcript,
+  queue/steer, and full resync snapshots.
 
 ## Files
 
@@ -51,6 +67,7 @@ defaults. The row's `config` can hold any of these fields:
 | `discoveryFile` | `DSH_SIDEBAND_DISCOVERY` | `$XDG_RUNTIME_DIR/dsh-acp-completion-<uid>.json` (else `os.tmpdir()`) | Discovery file path (mode `0600`); `false`/`off` disables writing. |
 | `discovery` | — | `true` | Set `false` to disable the discovery file. |
 | `maxMessageBytes` | `DSH_SIDEBAND_MAX_MESSAGE_BYTES` | `16777216` (16 MiB) | Inbound NDJSON line limit. |
+| `questionTimeoutMs` | `DSH_SIDEBAND_QUESTION_TIMEOUT_MS` | `0` (disabled) | Sideband fallback wait for pending `userQuestions/request`; DSH's own `signal` still applies. |
 
 If an automatically chosen Unix socket path cannot be bound, the plugin falls
 back to loopback TCP. An explicitly configured socket path never falls back.
@@ -119,10 +136,12 @@ The script applies the plugin to a mock ctx, reads the discovery file, and
 checks authentication, handshake features, ping/features, subscription
 filtering, every mapped streaming delta kind, committed end reconciliation,
 durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
-stdout silence, and socket/listener cleanup. A successful run prints:
+stdout silence, socket/listener cleanup, and the P0 feature matrix (commands,
+user questions, permissions/approval metadata, jobs, and typed unavailable
+errors when services are absent). A successful run prints:
 
 ```text
-dsh-acp-completion smoke: PASS (unix + tcp, auth/handshake/subscribe/stream/events/cleanup, stdout silent)
+dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, stdout silent)
 ```
 
 The mock does not exercise Cordis loader row activation or real DSH event

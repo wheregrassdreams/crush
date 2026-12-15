@@ -1,10 +1,12 @@
 # DSH ACP-completion sideband
 
-Status: **protocol contract + plugin scaffold + Crush client**. This branch
-delivers the DSH-side plugin scaffold and protocol contract plus the Crush
-(Go) sideband client (`internal/sideband`) and its ACP workspace integration.
-ACP remains authoritative for sessions, tools, permissions, config and
-committed assistant content.
+Status: **protocol contract + plugin P0 feature batch + Crush client**. This
+branch delivers the DSH-side plugin with the first P0 feature groups (commands,
+user questions, permission presets + approval metadata, jobs read/control
+foundation) and the protocol contract, plus the Crush (Go) sideband client
+(`internal/sideband`) and its ACP workspace integration. ACP remains
+authoritative for sessions, tools, permissions, config and committed assistant
+content.
 
 Installed DSH basis: **0.2.2-rc.5** (`@deepseek-ai/dsh`), profile `acp`
 bundles `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-acp-app`. Facts below were
@@ -18,9 +20,12 @@ What is verified vs pending:
 | Handshake/auth, `ping`, `features`, `subscribe`, `unsubscribe` | Implemented; smoke-tested with a mock ctx on Node 22. |
 | Live streaming (`assistant/stream`) and durable events (`session/event`) forwarding | Implemented; mapped shapes smoke-tested with synthetic payloads matching DSH 0.2.2-rc.5 types. |
 | Unix socket + TCP fallback, discovery file, token, `ctx.effect` cleanup, stdout silence | Implemented; smoke-tested. |
+| Commands (`commands.list`, `commands.execute`, `commands/changed`) | Implemented ready; smoke-tested with a mock `ctx.commands`. |
+| User questions / plan review (`userQuestions/request`, `answer`, `cancel`, `resolved`, `cancelled`) | Implemented ready as a waterfall answerer; smoke-tested with a mock ctx. |
+| Permission presets + approval metadata (`permissions.catalog`/`current`/`set`, catalog/session notifications, `approval/request` observer) | Implemented ready; approvals are observed only and never answered by the sideband. |
+| Jobs read/control foundation (`jobs.list`, `jobs.get`, `jobs.output`, `jobs.kill`, `jobs/event`) | Implemented ready when `ctx.jobs` is mounted; typed `FEATURE_UNAVAILABLE` when absent. |
 | Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | **Not tested with a real DSH process.** Manual verification required. |
-| Commands, user-questions, permissions/approvals, subagents, compaction, goals, session metadata/title/rename/fork/transcript, queue/steer, resync | Contract defined below; **not implemented** in the scaffold and advertised as `"state": "planned"`. |
-| Jobs | P2 forward-compatible contract; not implemented. |
+| Subagents, compaction, goals, session metadata/title/rename/fork/transcript, queue/steer, resync | Contract defined below; **not implemented** and advertised as `"state": "planned"`. |
 
 ---
 
@@ -91,7 +96,12 @@ dsh --profile acp process
 │     • discovery file (0600) + bearer token                    │
 │     • ctx.on('agent/assistant-stream') -> assistant/stream    │
 │     • ctx.on('session/event')        -> session/event        │
-│     • ctx.get(...) optional services for planned features     │
+│     • ctx.on('commands/change')      -> commands/changed     │
+│     • ctx.on('user-questions/request') waterfall answerer    │
+│     • ctx.on('permission-presets/catalog-changed')           │
+│     • ctx.on('approval/request') observer -> next()          │
+│     • ctx.jobs.events.subscribe(...) -> jobs/event           │
+│     • ctx.get(...) optional services for ready/planned features │
 └───────────────────────────────────────────────────────────────┘
           ▲ loopback UDS / 127.0.0.1 TCP, NDJSON JSON-RPC
           │
@@ -143,6 +153,11 @@ defaults. All fields are optional; no row config is required.
 | `discoveryFile` (or `false`) | `DSH_SIDEBAND_DISCOVERY` (`off`/`false` disables) | `$XDG_RUNTIME_DIR/dsh-acp-completion-<uid>.json` (else temp dir) |
 | `discovery`: boolean | — | `true` |
 | `maxMessageBytes` | `DSH_SIDEBAND_MAX_MESSAGE_BYTES` | `16777216` (16 MiB) |
+| `questionTimeoutMs` | `DSH_SIDEBAND_QUESTION_TIMEOUT_MS` | `0` (no sideband timer; DSH's own `signal`/timed wait still applies) |
+
+`questionTimeoutMs` is the sideband's own fallback wait for a pending
+`userQuestions/request`; `0` disables it. DSH's `signal` (including timed
+`ask_user_question` waits) is always honored independently.
 
 TCP host is always `127.0.0.1`; there is no option to bind another interface.
 
@@ -230,7 +245,10 @@ Server result:
   "protocolVersion": 1,
   "server": { "name": "@local/dsh-acp-completion", "version": "0.1.0" },
   "authenticated": true,
-  "negotiatedFeatures": ["streaming", "session-events"],
+  "negotiatedFeatures": [
+    "streaming", "session-events", "commands", "user-questions",
+    "permissions", "jobs"
+  ],
   "features": {
     "streaming": {
       "version": 1,
@@ -244,9 +262,16 @@ Server result:
     },
     "commands": {
       "version": 1,
-      "state": "planned",
-      "methods": ["commands/list", "commands/execute", "commands/changed"],
+      "state": "ready",
+      "methods": ["commands.list", "commands.execute", "commands/changed"],
       "services": ["commands"],
+      "servicesAvailable": true
+    },
+    "jobs": {
+      "version": 1,
+      "state": "ready",
+      "methods": ["jobs.list", "jobs.get", "jobs.output", "jobs.kill", "jobs/event"],
+      "services": ["jobs"],
       "servicesAvailable": true
     }
   },
@@ -255,10 +280,13 @@ Server result:
 ```
 
 Each manifest entry has `version`, `state` (`"ready"` or `"planned"`),
-`methods`, and for planned features `services` plus a live
-`servicesAvailable` boolean computed with `ctx.get(...)` (never used to fail
-startup; it tells a client whether the deployment currently mounts the
-needed optional services). Re-sending `initialize` returns `-32600`.
+`methods`, and for features with optional DSH dependencies `services` plus a
+live `servicesAvailable` boolean computed with `ctx.get(...)` (never used to
+fail startup; it tells a client whether the deployment currently mounts the
+needed optional services). Ready features remain callable even when
+`servicesAvailable` is false; their handlers return `-32003`
+(`FEATURE_UNAVAILABLE`) with the missing service names. Re-sending
+`initialize` returns `-32600`.
 
 ### 3.4 JSON-RPC framing and error model
 
@@ -285,15 +313,23 @@ stable DSH-domain `code` and details object for programmatic handling.
 | `-32006` | Cancelled | Request cancelled via `$/cancel_request` or aborted signal. |
 | `-32007` | Conflict / busy | Busy state, invalid transition, steer unavailable, existing goal. |
 
+Stable `error.data.code` values used by the implemented P0 handlers include
+`FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `INVALID_PARAMS`, `UNKNOWN_PRESET`,
+`BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`, `COMMAND_FAILED`,
+`CANCELLED`, and DSH job codes (`JOB_NOT_FOUND`, `JOB_FOREIGN_SESSION`,
+`JOB_LIMIT_REACHED`, …). Error `message` values are safe DSH messages; stack
+traces and tokens are never included.
+
 `$/cancel_request` notification:
 
 ```json
 { "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "id": 17 } }
 ```
 
-cancels the in-flight client request whose `id` is `17` (AbortSignal-backed
-operations only; the scaffold accepts it as a no-op because none of its
-implemented requests are long-running).
+cancels the in-flight client request whose `id` is `17` for AbortSignal-backed
+operations. Currently `commands.execute` is abortable: its DSH `signal` aborts
+and the request settles with `-32006` (`data.code = "CANCELLED"`). The
+connection also aborts its in-flight abortable requests when it closes.
 
 ### 3.5 Core RPC methods (implemented)
 
@@ -325,16 +361,24 @@ Other than `initialize`, all require an authenticated connection.
 - `sessions`: omitted or containing `"*"` means wildcard; otherwise an array
   of non-empty session ids. One subscription per connection; a new `subscribe`
   replaces the previous one.
-- `channels`: implemented values are `"stream"` (live assistant frames) and
-  `"session"` (durable `session/event`). Default is both. Planned channels are
-  named after their feature (`"commands"`, `"user-questions"`,
-  `"permissions"`, `"subagents"`, `"compaction"`, `"goals"`, `"queue"`,
-  `"jobs"`, `"session-meta"`); the scaffold rejects channels it does not
-  implement with `-32602` and `data.supported`.
+- `channels`: implemented values are `"stream"` (live assistant frames),
+  `"session"` (durable `session/event`), `"commands"` (`commands/changed`),
+  `"user-questions"` (`userQuestions/request`, `resolved`, `cancelled`),
+  `"permissions"` (`permissions/catalog-changed`, `permissions/changed`,
+  `approval/request`), and `"jobs"` (`jobs/event`). Default is
+  `["stream", "session"]`; clients must subscribe to the other channels to
+  receive their notifications or to answer user questions. Remaining planned
+  channels (`"subagents"`, `"compaction"`, `"goals"`, `"queue"`,
+  `"session-meta"`) are rejected with `-32602` and `data.supported` until
+  implemented.
 - `cursors`: best-effort live `session.seq` watermark for subscribed live
   sessions read through optional `ctx.get('sessions')`; it is advisory, not a
-  history snapshot. Full resync is a planned `resync` feature (§6.1.4).
+  history snapshot. Full resync is a planned `resync` feature (§5.4).
 - No notifications are sent before `subscribe`. `unsubscribe` stops delivery.
+- A notification with no `sessionId` (for example `commands/changed` or
+  `permissions/catalog-changed`) is a global feature event delivered to every
+  subscriber of its channel; session-scoped notifications match the
+  subscription's `sessions` filter as before.
 
 ---
 
@@ -343,9 +387,11 @@ Other than `initialize`, all require an authenticated connection.
 Notifications are named by domain and carry a `sessionId` (and more fields
 where relevant). A connection receives a notification only if it is
 initialized, subscribed to the notification's channel, and its session filter
-matches (`"*"` or the exact `sessionId`). Interactive requests
-(`user-questions/request`, `approval/request`) require their feature channel
-once implemented.
+matches (`"*"` or the exact `sessionId`). Server-to-client interactive requests
+(`userQuestions/request`) and notifications require their feature channel
+(`"user-questions"` or `"permissions"`); `userQuestions/request` is sent as a
+JSON-RPC request with an `id` and awaits a JSON-RPC response or
+`userQuestions/answer`.
 
 Durable state is authoritative: the Session log (`session/event`) is the
 source of truth. Live streaming frames (`assistant/stream`) are transient and
@@ -637,43 +683,68 @@ they prefer folding `session/event` themselves.
 ## 7. Feature contracts
 
 Each subsection states the feature name used in the manifest, its phase, and
-concrete JSON-RPC methods/notifications. Unless noted, these are **planned**
-and not implemented in the scaffold. All requests that mutate state require
-the corresponding DSH service; if it is not mounted, return `-32003` with
-`data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }`.
+concrete JSON-RPC methods/notifications. The P0 groups (§7.1 commands, §7.2
+user questions, §7.3 permissions/approval metadata) and the jobs foundation
+(§7.8) are **ready** and implemented; §7.4–§7.7 remain **planned**. All
+requests that require a DSH service return `-32003` with
+`data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }` when that
+service is not mounted.
 
-### 7.1 Commands (`commands`, P0)
+**Method naming and aliases.** Canonical request methods use dotted names
+(`commands.list`, `permissions.catalog`, `jobs.list`, …) and notification
+names use the slash/camel forms shown below. For compatibility with the
+earlier scaffold contract, the slash RPC aliases `commands/list`,
+`commands/execute`, `permissions/catalog`, `permissions/current`,
+`permissions/set`, `jobs/list`, `jobs/status`, `jobs/output`, `jobs/kill`,
+`user-questions/answer`, and `user-questions/cancel` are also accepted. New
+clients should use the canonical names advertised in the manifest.
+
+### 7.1 Commands (`commands`, P0, ready)
 
 DSH services/events: `ctx.commands` (`list(agent)`, `find(agent, name)`,
 `execute(agent, line, submittedAttachments, signal)`), `commands/change`,
-session events `command/run` / `command/done`.
+session events `command/run` / `command/done`. Manifest:
+`state: "ready"`, `services: ["commands"]`, methods
+`commands.list`, `commands.execute`, `commands/changed`.
 
-Command descriptor (matches DSH `CommandDescriptor`):
+The live Agent is resolved through `ctx.agents.get(sessionId)` (with a
+`ctx.sessions.get(sessionId)` fallback for agent-shaped command calls); a
+missing live Agent returns `-32005` with `data.code = "SESSION_NOT_LIVE"`.
+Descriptors are passed through from `ctx.commands.list(agent)`, sorted by DSH.
+The DSH base registry already contains `/compact`, `/plan`, `/goal`,
+`/permission`, and `/feedback` when their rows are mounted; the sideband
+returns whatever the registry exposes for that Agent (including scoped
+shadows) without filtering.
+
+Command descriptor (DSH `CommandDescriptor` plus convenience fields):
 
 ```json
 {
   "definitionId": "@deepseek-ai/dsh-permission-presets",
   "name": "permission",
   "description": "Switch the permission preset (sandbox mode + approval policy)",
-  "input": { "hint": "<preset>", "attachments": false }
+  "input": { "hint": "<preset>", "attachments": false },
+  "inputHint": "<preset>",
+  "source": "@deepseek-ai/dsh-permission-presets"
 }
 ```
 
-`definitionId` and `input` are optional (`input.attachments` defaults false).
-Descriptors are sorted by `name` and already include scoped shadowing for the
-receiving live Agent.
+- `definitionId` and `input` are optional (`input.attachments` defaults false).
+- `inputHint` is `input.hint` when `input` is present.
+- `source` is `definitionId` when present, otherwise `"global"`.
 
-**`commands/list`** — request:
+**`commands.list`** (`commands/list` alias) — request:
 
 ```json
 { "sessionId": "session-a" }
 ```
 
 Result: `{ "sessionId": "session-a", "commands": [CommandDescriptor, ...] }`.
-Requires the live Agent for `sessionId` (commands are scoped per Agent);
-if absent, `-32005` with `data.code = "SESSION_NOT_LIVE"`.
+Errors: `-32602` missing/invalid `sessionId`, `-32005`
+`SESSION_NOT_LIVE`, `-32003` `FEATURE_UNAVAILABLE` when `ctx.commands` is not
+mounted.
 
-**`commands/execute`** — request:
+**`commands.execute`** (`commands/execute` alias) — request:
 
 ```json
 {
@@ -681,19 +752,18 @@ if absent, `-32005` with `data.code = "SESSION_NOT_LIVE"`.
   "line": "/permission workspace-write",
   "attachments": [
     { "type": "image", "mediaType": "image/png", "data": "<base64>", "name": "shot.png" }
-  ],
-  "requestId": "req-1"
+  ]
 }
 ```
 
-- `line` is the complete slash line; DSH's `parseCommand` requires leading `/`
-  and a known command name (lowercase, `[a-z][a-z0-9_-]*`).
-- `attachments` optional `CommandSubmitAttachment[]`: image
+- `line` is the complete slash line; DSH's `parseCommand` requires a leading
+  `/` and a known command name (lowercase, `[a-z][a-z0-9_-]*`).
+- `attachments` is an optional `CommandSubmitAttachment[]`: image
   `{type:"image", mediaType, data, name?}` or staged file receipt
-  `{type:"file", receiptId}`. A command without `input.attachments` rejects
-  them with a `kind:"error"` result.
-- `requestId` optional correlation id passed through to message/source
-  metadata where applicable.
+  `{type:"file", receiptId}`. DSH enforces `input.attachments` and returns a
+  `kind:"error"` command result for rejected attachments.
+- The handler calls `ctx.commands.execute(agent, line, attachments ?? [], signal)`
+  and supports `$/cancel_request` (or connection close) by aborting `signal`.
 
 Result:
 
@@ -706,32 +776,55 @@ Result:
 ```
 
 - `result.kind` is `"success"` (`text?`, `sourceEventSeq?`) or `"error"`
-  (`text` non-empty). Unknown/unparsed command lines return
-  `{ "matched": false }` (DSH `execute` returns `undefined` and logs nothing).
+  (`text` non-empty). Unknown/unparsed lines return `{ "matched": false }`
+  (DSH `execute` returns `undefined` and logs nothing).
 - The durable `command/run` and `command/done` events are forwarded by
   `session/event`; clients may correlate with `commandId`.
-- `$/cancel_request` with the request `id` aborts the execution signal.
+- Errors: `-32602` invalid params/attachments, `-32005` non-live session,
+  `-32006` `CANCELLED` on abort, `-32603` with `data.code = "COMMAND_FAILED"`
+  when the command handler throws, `-32003` when `ctx.commands` is absent.
 
 **Notification `commands/changed`** (channel `"commands"`), mapped from
-`commands/change`:
+payload-free `commands/change`:
 
 ```json
-{ "sessionId": "session-a" }
+{}
 ```
 
-`sessionId` may be absent when the global registry changed; clients refetch
-`commands/list` for affected live sessions.
+`commands/change` is an unfiltered registry notification; the sideband sends
+one global notification (no `sessionId`) to every connection subscribed to
+`"commands"`. Clients refetch `commands.list` for affected live Agents.
 
-### 7.2 User questions (`user-questions`, P0)
+### 7.2 User questions / elicitation (`user-questions`, P0, ready)
 
-DSH pieces: Cordis waterfall `user-questions/request` (request carries
-`questions`, `agent?`, `signal?`, `wait?: { callId, timed? }`), service
+DSH pieces: Cordis waterfall `user-questions/request` with signature
+`(this: Scoped<Agent>, request: AskUserQuestionRequestEvent, next) =>
+Promise<AskUserQuestionAnswer>`, where `request` carries
+`{ questions, agent?, signal?, wait?: { callId, timed? } }`; service
 `ctx.userQuestions` (`answer(agent, callId, answer)` for continued timed
-questions; projection `userQuestions` with `active`/`settled`), and the
-`ask_user_question` tool. Answers are `{ "answers": [{ "id", "selected":
-string[], "custom"?: string }] }`.
+questions, `askTimed`, `attachWait`, projection `userQuestions`); and the
+`ask_user_question` / `exit_plan_mode` tools. Answers are
+`{ "answers": [{ "id", "selected": string[], "custom"?: string }] }`.
 
-Question item:
+The sideband registers a Cordis waterfall answerer:
+
+```js
+ctx.on('user-questions/request', (request, next) => answerer(request, next),
+  { global: true, prepend: true })
+```
+
+The answerer resolves `sessionId` from `request.agent` (`agent.id` /
+`agent.session.id`). It computes eligible connections as authenticated
+connections subscribed to channel `"user-questions"` whose session filter
+matches. If none are eligible, it delegates immediately with `next()` so other
+answerers (or DSH's fail-closed `NO_PROVIDER` path) handle the request. When a
+client is eligible, the answerer blocks in the waterfall until an answer,
+`userQuestions/cancel`, a client error/cancel response, timeout, signal abort,
+connection loss, or sideband close.
+
+Question item (forwarded verbatim from DSH `AskUserQuestionItem`; fields are
+preserved, including `header`, `detail`, `options`, `multiSelect`, and
+`intent`):
 
 ```json
 {
@@ -756,103 +849,157 @@ to a generic option list.
   option whose label equals `approve`. A UI may render `detail` as a plan
   document and treat the `approve` option label as approve; every other
   offered option declines. `multiSelect` is not meaningful for plan review.
-- **Approval intent:** `{ "kind": "approval", "approve": "<label>",
-  "reject": "<label>", "always"?: "<label>", "subject"?: { "name": string,
-  "icon"?: string }, "display"?: { "question": { "en": string, ... },
+- **Approval intent (user-question card):** `{ "kind": "approval", "approve":
+  "<label>", "reject": "<label>", "always"?: "<label>", "subject"?: { "name":
+  string, "icon"?: string }, "display"?: { "question": { "en": string, ... },
   "detail"?: { "en": string, ... }, "approve"?: { "en": string, ... } } }`.
   Exactly one question, non-multi-select, no `wait`, distinct labels, options
   exactly matching action labels; option labels are answer values. Fixed
   action wording comes from the UI; `subject.icon` is presentation metadata,
-  never an authorization identity.
+  never an authorization identity. This is distinct from the tool approval
+  waterfall in §7.3.
 
-**Server notification `user-questions/request`** (channel
+**Server→client JSON-RPC request `userQuestions/request`** (channel
 `"user-questions"`):
 
-```json
-{
-  "requestId": "uq-1",
-  "sessionId": "session-a",
-  "callId": "call_1",
-  "timed": false,
-  "questions": [ /* AskUserQuestionItem[] */ ],
-  "wait": { "callId": "call_1", "timed": false },
-  "expiresAt": 1760000060000
-}
-```
-
-`callId`/`wait`/`expiresAt`/`timed` are present only when known (for timed
-`ask_user_question`, `wait.timed === true` and `wait.callId` is the tool-call
-card key). The server-side waterfall listener waits for a response until the
-DSH `signal` aborts or the client answers/cancels. First valid answer among
-authenticated subscribed clients wins; subsequent answers receive `-32005`.
-If no sideband client is subscribed, the listener delegates with `next()`.
-
-**`user-questions/answer`** — request:
+The sideband sends a real JSON-RPC request (`id` equals `requestId`) to each
+eligible connection:
 
 ```json
 {
-  "requestId": "uq-1",
-  "sessionId": "session-a",
-  "callId": "call_1",
-  "answers": [
-    { "id": "q1", "selected": ["Approve"], "custom": "optional free text" }
-  ]
+  "jsonrpc": "2.0",
+  "id": "uq-1",
+  "method": "userQuestions/request",
+  "params": {
+    "requestId": "uq-1",
+    "sessionId": "session-a",
+    "callId": "call_1",
+    "wait": { "callId": "call_1", "timed": false },
+    "timed": false,
+    "questions": [ /* AskUserQuestionItem[] verbatim */ ],
+    "expiresAt": 1760000060000,
+    "timeoutMs": 60000
+  }
 }
 ```
 
-Result: `{ "accepted": true, "mode": "request" }` or, for a continued timed
-question, `{ "accepted": true, "mode": "continued", "stillContinued":
-<boolean> }`.
+- `sessionId` is omitted for agentless requests (e.g. an auth wizard);
+  `callId` is derived from `wait.callId` or a question's
+  `intent.callId` when known.
+- `wait` and `timed` are present only when DSH supplied `request.wait`
+  (`timed: true` for a foreground timed `ask_user_question` wait).
+- `expiresAt` and `timeoutMs` are present only when the plugin's
+  `questionTimeoutMs` is greater than `0`; otherwise the sideband relies on
+  DSH's `signal` (which still aborts timed waits and cancellations).
+- Pending requests are indexed by `requestId` (primary), `callId`, and each
+  question `id`, so answers/cancels may address any of those.
 
-- With a pending `requestId`, the answer batch must name each question of that
-  request exactly once (`id` set matches; `selected` is an array of option
-  labels, `custom` optional). It resolves the DSH waterfall with
-  `{ "answers": [...] }`. Bad batch -> `-32602` with
-  `data.code = "BAD_ANSWER"`. Unknown/expired/cancelled `requestId` ->
-  `-32005` with `data.code = "REQUEST_NOT_PENDING"`.
-- Without `requestId`, `callId` addresses a `continued` pending question from
-  the `userQuestions` projection; the host calls
-  `ctx.userQuestions.answer(agent, callId, { answers })`. The reply is steered
-  into the agent as a durable `user-question-reply` user message. If not
-  found/not continued -> `-32005`.
+**Answering — two equivalent paths:**
+
+1. **JSON-RPC response** to the `userQuestions/request` `id`:
+
+   ```json
+   { "jsonrpc": "2.0", "id": "uq-1",
+     "result": { "answers": [{ "id": "q1", "selected": ["Approve"], "custom": "optional free text" }] } }
+   ```
+
+   A response with `error` or `result: { "cancelled": true }` cancels the
+   pending request. An invalid `result` is ignored and the request stays
+   pending until another client answers, timeout/cancel, or abort. The
+   sideband sends no response to this JSON-RPC response; the outcome is
+   broadcast through `userQuestions/resolved` or `userQuestions/cancelled`.
+
+2. **Client request `userQuestions/answer`** (`user-questions/answer` alias):
+
+   ```json
+   {
+     "requestId": "uq-1",
+     "sessionId": "session-a",
+     "callId": "call_1",
+     "answers": [
+       { "id": "q1", "selected": ["Approve"], "custom": "optional free text" }
+     ]
+   }
+   ```
+
+   With a pending request (matched by `requestId`, or by `callId` /
+   `questionId` when `requestId` is omitted): the batch must name each
+   question of that request exactly once (`id` set matches; `selected` is an
+   array of option labels; `custom` optional). It resolves the DSH waterfall
+   with `{ "answers": [...] }` and returns
+   `{ "accepted": true, "mode": "request" }`. Bad batch -> `-32602` with
+   `data.code = "BAD_ANSWER"` (the request remains pending); unknown/expired/
+   cancelled request -> `-32005` with `data.code = "REQUEST_NOT_PENDING"`. The
+   first valid answer among eligible subscribed clients wins; subsequent
+   answers get `-32005`.
+
+   Without `requestId` (or with no matching pending request), `callId` plus
+   `sessionId` addresses a `continued` pending timed question through
+   `ctx.userQuestions.answer(agent, callId, { "answers": [...] })`. The reply
+   is steered into the Agent as a durable `user-question-reply` message.
+   Result: `{ "accepted": true, "mode": "continued", "stillContinued":
+   <boolean> }`. Not found -> `-32005` `REQUEST_NOT_PENDING`; DSH
+   `BAD_ANSWER` -> `-32602`; `REPLY_QUEUED` -> `-32007` with
+   `data.code = "REPLY_QUEUED"`; missing `ctx.userQuestions` -> `-32003`.
+
 - For `plan-review`, the UI should normally answer with the `approve` label to
   approve or another offered label to decline; it is still a valid answer
   batch under the same schema.
 
-**`user-questions/cancel`** — request:
+**`userQuestions/cancel`** (`user-questions/cancel` alias) — request:
 
 ```json
 { "requestId": "uq-1", "sessionId": "session-a", "callId": "call_1", "reason": "dismissed" }
 ```
 
-Result: `{ "accepted": true, "mode": "request" }` (or `"continued"` when
-addressing a continued call). Cancelling a pending request withdraws this
-sideband client's participation and delegates the waterfall to `next()`; it
-does **not** synthesize an answer. If no other answerer exists, DSH fails the
-tool request closed (`NO_PROVIDER`), and if the original signal aborted the
-caller observes `ASK_ABORTED`. Cancelling a continued call cannot retract an
-already queued reply; it is a client-side dismissal acknowledged for symmetry.
+- With a pending request (matched by `requestId`, `callId`, or
+  `questionId`): the waterfall answerer rejects with a DSH-compatible
+  `UserQuestionError` (`name: "UserQuestionError"`, `code: "ASK_CANCELLED"`).
+  This does not synthesize an answer: `ask_user_question` fails closed, and
+  `dsh-plan-mode` maps `ASK_CANCELLED` from `exit_plan_mode` to a dismissed
+  review (`{ "approved": false }`). Result:
+  `{ "accepted": true, "mode": "request" }`; the server broadcasts
+  `userQuestions/cancelled` with `reason` (the client-supplied string, or
+  `"cancelled"` when omitted).
+- With no pending request and a `callId`, cancelling is acknowledged for
+  symmetry with `{ "accepted": true, "mode": "continued" }`; a continued
+  question cannot retract an already queued reply.
+- Otherwise `-32005` with `data.code = "REQUEST_NOT_PENDING"`.
 
-**Server notification `user-questions/cancelled`** (channel
-`"user-questions"`), sent when the DSH request aborts/expires or another
-client answered:
+**Server notifications** (channel `"user-questions"`):
 
-```json
-{ "requestId": "uq-1", "sessionId": "session-a", "callId": "call_1", "reason": "aborted" }
-```
+- `userQuestions/resolved` — sent when a pending request was answered:
+  `{ "requestId": "uq-1", "sessionId": "session-a", "callId": "call_1", "reason": "answered" }`
+- `userQuestions/cancelled` — sent when a pending request is cancelled,
+  aborted, timed out, disconnected, or closed:
+  `{ "requestId": "uq-1", "sessionId": "session-a", "callId": "call_1", "reason": "cancelled" }`
 
-`reason` is one of `"aborted"`, `"answered"`, `"expired"`. Clients dismiss the
-matching request UI; late answers return `REQUEST_NOT_PENDING`.
+  `reason` is one of the client-supplied cancel reason or `"cancelled"`,
+  `"aborted"` (DSH `signal` aborted; answerer rejects with `ASK_ABORTED`, which
+  DSH maps to `ASK_ABORTED`/`ASK_TIMED_OUT` as appropriate), `"timeout"`
+  (plugin `questionTimeoutMs` expired), `"disconnected"` (all eligible
+  connections dropped), or `"closed"` (sideband disposal). Late answers after
+  resolution/cancellation return `REQUEST_NOT_PENDING`.
 
-### 7.3 Permission presets and approval metadata (`permissions`, P0)
+**Cleanup:** each pending entry owns its timeout timer and `signal` abort
+listener, removes itself from all indexes, and is cleared when answered,
+cancelled, aborted, timed out, when its eligible connections all close, or
+when the sideband closes (`ctx.effect` disposer). Closing a connection also
+aborts that connection's other in-flight abortable requests.
+
+### 7.3 Permission presets and approval metadata (`permissions`, P0, ready)
 
 DSH pieces: `ctx.permissionPresets` (`catalog()`, `current(session)`,
-`set(session, name)`, `resolve`, `optionOf`; events
-`permission-presets/catalog-changed`), `ctx.shell.sandboxMode` /
-`ctx.approval` (`setPolicy`, `config.policy`), durable events
-`permission/preset`, `sandbox/mode`, `approval/policy`, `approval/asked`,
-`approval/decided`; Cordis waterfall `approval/request` returning
-`'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'`.
+`set(session, name)`, `resolve`, `optionOf`, `names`; event
+`permission-presets/catalog-changed` is payload-free), `ctx.sandboxPolicy`
+(`defaultMode`, `overrideOf(session)`), `ctx.approval` (`setPolicy`,
+`config.policy`, `overrideOf(session)`), durable events `permission/preset`,
+`sandbox/mode`, `approval/policy`, `approval/asked`, `approval/decided`, and
+Cordis waterfall `approval/request` returning
+`'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'`. Manifest:
+`state: "ready"`, `services: ["permissionPresets", "approval"]`, methods
+`permissions.catalog`, `permissions.current`, `permissions.set`,
+`permissions/catalog-changed`, `permissions/changed`, `approval/request`.
 
 `PresetOption`:
 
@@ -861,10 +1008,14 @@ DSH pieces: `ctx.permissionPresets` (`catalog()`, `current(session)`,
 ```
 
 Derived values: `"custom"` (knobs match no preset; never a switch target) and
-`"auto"` (only while the Auto review integration is live).
+`"auto"` (only while the Auto review integration is live). The session id is
+resolved through the live Agent/Session (`ctx.agents.get` / `ctx.sessions.get`);
+an unknown/non-live session returns `-32005` with
+`data.code = "SESSION_NOT_LIVE"`. Missing `ctx.permissionPresets` returns
+`-32003` `FEATURE_UNAVAILABLE` with `services: ["permissionPresets"]`.
 
-**`permissions/catalog`** — request `{ "sessionId"?: "session-a" }`. Result
-(DSH `PermissionCatalog`, plus `current` when `sessionId` is supplied):
+**`permissions.catalog`** (`permissions/catalog` alias) — request
+`{ "sessionId"?: "session-a" }`. Result (DSH `PermissionCatalog`):
 
 ```json
 {
@@ -875,7 +1026,11 @@ Derived values: `"custom"` (knobs match no preset; never a switch target) and
 }
 ```
 
-**`permissions/current`** — request `{ "sessionId": "session-a" }`. Result:
+`current` is included only when `sessionId` is supplied and live (missing
+session -> `-32005` `SESSION_NOT_LIVE`).
+
+**`permissions.current`** (`permissions/current` alias) — request
+`{ "sessionId": "session-a" }`. Result:
 
 ```json
 {
@@ -887,13 +1042,18 @@ Derived values: `"custom"` (knobs match no preset; never a switch target) and
 }
 ```
 
-`current` is `ctx.permissionPresets.current(session)`. `sandbox` is one of
-`read-only`, `workspace-write`, `danger-full-access`; `approval` is `ask` or
-`never`, both effective for the Session (folded from session events with
-composition defaults). `option` is `optionOf(current)` when resolvable.
+`current` is `ctx.permissionPresets.current(session)` (or folded
+`permission/preset` when only session events are available for notifications);
+`option` is `optionOf(current)` when resolvable. `sandbox` is folded from the
+last durable `sandbox/mode` event, else the `resolve(current).sandbox` bundle,
+else `ctx.sandboxPolicy.defaultMode` / `ctx.shell.sandboxMode`; `approval` is
+folded from the last durable `approval/policy` event, else
+`resolve(current).approval`, else `ctx.approval.overrideOf(session)` /
+`ctx.approval.config.policy` (falling back to `"ask"`). Values are
+`read-only | workspace-write | danger-full-access` and `ask | never`.
 
-**`permissions/set`** — request `{ "sessionId": "session-a", "preset": "read-only" }`.
-Result:
+**`permissions.set`** (`permissions/set` alias) — request
+`{ "sessionId": "session-a", "preset": "read-only" }`. Result:
 
 ```json
 {
@@ -905,22 +1065,34 @@ Result:
 }
 ```
 
-Maps to `ctx.permissionPresets.set(agent.session, preset)`, which appends
-`permission/preset` only if changed and then writes changed knobs via
-`sandbox/mode` and `approval/policy` setters. Unknown preset, reserved
-`"custom"`, unregistered `"auto"`, or non-live session -> error (`-32602` for
-invalid preset with `data.code = "UNKNOWN_PRESET"`; `-32005` for non-live
-session; `-32003` if the service is absent). Permissions are session-scoped;
-setting changes the current Session only.
+The handler validates `preset` against `permissionPresets.catalog().options`
+before mutating, rejecting unknown names, reserved `"custom"`, and
+unregistered `"auto"` with `-32602` and
+`data: { "code": "UNKNOWN_PRESET", "preset": "...", "available": [...] }`
+without changing state. It then calls
+`ctx.permissionPresets.set(agentSession, preset)` (which appends
+`permission/preset` only if changed and writes changed knobs through the
+canonical setters) and returns the resulting effective state. DSH
+`set`/`resolve` errors containing unknown preset/availability text map to
+`UNKNOWN_PRESET`; non-live session -> `-32005` `SESSION_NOT_LIVE`; missing
+service -> `-32003`. Permissions are session-scoped.
 
 **Notification `permissions/catalog-changed`** (channel `"permissions"`),
-mapped from `permission-presets/catalog-changed`: params `{ "catalog":
-{ options, defaultOptions, defaultPreset } }` (the current catalog read at
-notification time; the DSH event itself is payload-free).
+mapped from payload-free `permission-presets/catalog-changed`: the sideband
+re-reads `ctx.permissionPresets.catalog()` and broadcasts a global
+notification (no `sessionId`):
 
-**Notification `permissions/changed`** (channel `"permissions"`), raised when
-`permission/preset`, `sandbox/mode`, or `approval/policy` commits (and when an
-Agent creation pins initial permission):
+```json
+{ "catalog": { "options": [PresetOption, ...], "defaultOptions": [PresetOption, ...], "defaultPreset": "..." } }
+```
+
+When the service is absent (or reads fail), the broadcast carries empty
+`options`/`defaultOptions` and `defaultPreset: null`.
+
+**Notification `permissions/changed`** (channel `"permissions"`), raised on
+every durable `permission/preset`, `sandbox/mode`, or `approval/policy`
+session event (which includes initial permission pinning during Agent
+creation):
 
 ```json
 {
@@ -933,13 +1105,49 @@ Agent creation pins initial permission):
 }
 ```
 
-The same facts remain available as durable `session/event` records.
+`seq` is the durable event seq that triggered the projection; the effective
+state is recomputed from the service and session event fold. The same facts
+remain available as durable `session/event` records.
 
-**Approval metadata and decision:**
+**Approval metadata (observe-only; ownership stays with dsh-acp):**
 
-`approval/request` is the tool-approval waterfall `approval/request` (distinct
-from the `user-questions` `intent.kind === "approval"` fixed-action card).
-Server notification (channel `"permissions"`):
+The tool-approval waterfall is the Cordis event `approval/request` (distinct
+from the `user-questions` `intent.kind === "approval"` card). In the ACP
+profile, `dsh-acp` registers its own `approval/request` answerer that forwards
+the request to the ACP client as standard
+`session/request_permission`. The sideband **must not** answer or replace
+that request and does not expose `approval/decide` (calling it returns
+`-32601`) or any approval mutation.
+
+To enrich frontends, the sideband registers a prepended observer:
+
+```js
+ctx.on('approval/request', (request, next) => {
+  publishApprovalMetadata(request) // contained; best-effort
+  return next()                    // delegate unchanged, exactly once
+}, { global: true, prepend: true })
+```
+
+Ordering/ownership contract:
+
+- The observer is registered with `{ prepend: true }`, so it runs before
+  `dsh-acp`'s answerer in the waterfall. It publishes the metadata
+  notification synchronously and then calls `next()` once, returning the
+  downstream promise unchanged; it never returns an approval outcome itself.
+- Because it runs before `dsh-acp`'s listener, the sideband's
+  `approval/request` notification is emitted **before** `dsh-acp` sends the
+  ACP `session/request_permission` request (unless another prepended answerer
+  claims the waterfall first without calling `next()`, in which case the
+  sideband observes nothing). Clients must treat the sideband notification as
+  advisory metadata for presentation only; the decision still arrives through
+  ACP's `session/request_permission`.
+- If no downstream answerer exists, DSH resolves the approval fail-closed
+  (`unavailable`) or per policy; the sideband never changes that outcome.
+- Durable `approval/asked` (`id`, `toolName`, `callId?`, `reason?`) and
+  `approval/decided` (`id`, `outcome`) events still arrive through
+  `session/event` as audit history.
+
+Server notification `approval/request` (channel `"permissions"`):
 
 ```json
 {
@@ -947,36 +1155,25 @@ Server notification (channel `"permissions"`):
   "sessionId": "session-a",
   "toolName": "bash",
   "callId": "call_1",
+  "approvalId": "approval-uuid-1",
   "reason": "writes outside the workspace",
   "displayReason": { "en": "Writes outside the workspace", "zh": "写入工作区之外" },
-  "policy": "ask"
+  "options": [
+    { "value": "allowed-once", "label": "Allow once" },
+    { "value": "rejected", "label": "Reject" }
+  ]
 }
 ```
 
-Fields `callId`, `reason`, `displayReason` are optional (copy from the DSH
-`ApprovalRequestEvent`). `policy` is the effective policy (`ask` or `never`);
-with `never`, DSH rejects approval-requiring operations automatically and no
-request should reach the sideband. The sideband listener must not infer a
-persistent grant from a response.
-
-**`approval/decide`** — request:
-
-```json
-{ "requestId": "appr-1", "sessionId": "session-a", "outcome": "allowed-once" }
-```
-
-`outcome` is `"allowed-once" | "rejected" | "cancelled"`. Result:
-`{ "accepted": true }`. The waterfall resolves with that outcome; `cancelled`
-is reported when the DSH signal aborts (the server also sends
-`approval/cancelled` with `{requestId, sessionId, reason?}`). Unknown/expired
-`requestId` -> `-32005`. If the sideband is the only answerer and the signal
-aborts or the listener delegates, fail closed as DSH specifies (eventually
-`unavailable` if no answerer). First valid decision wins.
-
-The durable audit pair `approval/asked` (`id`, `toolName`, `callId?`,
-`reason?`) and `approval/decided` (`id`, `outcome`) arrives through
-`session/event`; clients must render approval cards from the request/decision
-flow and use those events only as audit history.
+`requestId` is a sideband-generated correlation id (`appr-N`). `callId`,
+`reason`, `displayReason`, and `approvalId` are optional: `callId`/`reason`/
+`displayReason` are copied from the DSH `ApprovalRequestEvent`, and
+`approvalId` is looked up from the latest open durable `approval/asked` event
+matching `callId` (else `toolName`) when available. `options` advertises the
+closed DSH approval outcome vocabulary for presentation (`allowed-once` /
+`rejected`); it is metadata only, not a sideband decision API. The effective
+policy still controls whether DSH asks at all (`never` rejects before the
+waterfall).
 
 ### 7.4 Subagents (`subagents`, P1)
 
@@ -1445,15 +1642,27 @@ may be omitted for purely live notifications. Items preserve placement and
 content order; clients reconcile by `itemId`. Durable
 `agent/inbox/spliced` events also arrive via `session/event`.
 
-### 7.8 Jobs (`jobs`, P2, forward-compatible)
+### 7.8 Jobs / background processes (`jobs`, ready read/control foundation)
 
 DSH pieces: optional `ctx.jobs` (`JobRegistry`: `list(caller?)`,
 `get(id, caller?)`, `readAt(id, from, caller?)`, `kill(id, caller?, reason?)`,
-`events.subscribe(filter, listener)`), durable `job/registered` /
-`job/settled` events. Owner fencing: pass `sessionId` as `caller` when the
-request addresses one Session; owned jobs are visible only to that owner,
-unowned jobs to every caller. Use `readAt`, **never `read`**, so observing
-output does not advance the model's consuming cursor.
+`events.subscribe(filter, listener)`), and durable `job/registered` /
+`job/settled` session events. Manifest: `state: "ready"`,
+`services: ["jobs"]`, methods `jobs.list`, `jobs.get`, `jobs.output`,
+`jobs.kill`, `jobs/event`. Slash aliases `jobs/list`, `jobs/status` (for
+`get`), `jobs/output`, `jobs/kill` are accepted. When `ctx.jobs` is absent the
+manifest reports `servicesAvailable: false` and every method returns `-32003`
+with `data: { "code": "FEATURE_UNAVAILABLE", "services": ["jobs"] }`.
+
+Owner fencing: pass `sessionId` as `caller` when the request addresses one
+Session; owned jobs are visible only to that owner, unowned jobs to every
+caller. When `sessionId` is omitted, `jobs.list` aggregates unowned jobs plus
+jobs visible to live Sessions (via `ctx.agents.list` / `ctx.sessions.list`),
+and `jobs.get` / `jobs.output` / `jobs.kill` resolve the owning live Session
+as caller. Use `readAt`, **never** `read`, so observing output does not
+advance the model's consuming cursor. Unknown or foreign jobs map DSH
+`JOB_NOT_FOUND` / `JOB_FOREIGN_SESSION` / `JOB_OWNER_NOT_LIVE` to `-32005`
+with the DSH code in `error.data.code` and `jobId`.
 
 `JobView`:
 
@@ -1477,14 +1686,16 @@ output does not advance the model's consuming cursor.
 `progress`, `detail`, `finishedAt`, `outputLimitBytes`, `output.spillPaths`
 are optional.
 
-**`jobs/list`** — request `{ "sessionId"?: "session-a" }`. Result:
+**`jobs.list`** — request `{ "sessionId"?: "session-a" }`. Result:
 `{ "jobs": [JobView, ...] }`.
 
-**`jobs/status`** — request `{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c" }`.
-Result: `{ "job": JobView }`.
+**`jobs.get`** (`jobs/status` alias) — request
+`{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c" }`. Result:
+`{ "job": JobView }`.
 
-**`jobs/output`** — request `{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c", "from"?: 0 }`.
-Result:
+**`jobs.output`** — request
+`{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c", "offset"?: 0 }`
+(`from` is accepted as an alias for `offset`). Result:
 
 ```json
 {
@@ -1499,35 +1710,52 @@ Result:
 }
 ```
 
-`chunks` are retained ring chunks overlapping `[from, total)` with absolute
+`chunks` are retained ring chunks overlapping `[offset, total)` with absolute
 byte offsets `at`; `next` is the resume offset (`total`); `lossy` is true when
-`from` fell below `earliest`; `channel` is `stdout | stderr | log`; `gapBefore`
-marks producer/retention loss. `job` is the current projection. Unknown or
-foreign job -> `-32005`.
+`offset` fell below `earliest`; `channel` is `stdout | stderr | log`;
+`gapBefore` marks producer/retention loss. `job` is the current projection.
+Negative/non-integer offsets return `-32602` with
+`data.code = "INVALID_OFFSET"`; unknown or foreign job -> `-32005`.
 
-**`jobs/kill`** — request `{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c", "reason"?: "user stop" }`.
+**`jobs.kill`** — request
+`{ "sessionId"?: "session-a", "jobId": "bash-1a2b3c", "reason"?: "user stop" }`.
 Result: `{ "result": "requested" | "already-finished" }` (maps DSH
 `JobRegistry.kill`). Live job becomes `stopping`; settlement follows through
 `jobs/event` and durable `job/settled`.
 
-**Notification `jobs/event`** (channel `"jobs"`), mapped from
-`ctx.jobs.events.subscribe({ owners: "all" }, ...)` into the DSH `JobEvent`
-union:
+**Notification `jobs/event`** (channel `"jobs"`), two sources:
 
-```json
-{ "type": "registered", "job": { /* JobView */ } }
-{ "type": "progress", "job": { /* JobView */ } }
-{ "type": "stopping", "job": { /* JobView */ } }
-{ "type": "removed", "job": { /* JobView */ } }
-{ "type": "settled", "job": { /* JobView */ }, "cause": "producer", "awaited": false }
-{ "type": "output", "jobId": "bash-1a2b3c", "owner": "session-a", "total": 4096 }
-```
+1. Live registry events from
+   `ctx.jobs.events.subscribe({ owners: "all" }, listener)` (subscribed
+   lazily on first jobs request or startup; disposed in `ctx.effect` cleanup):
 
-`cause` is `producer | kill | teardown`; `output` carries only the new
-`total` so clients call `jobs/output` from their cursor. The plugin must
-unsubscribe from `ctx.jobs.events` in cleanup. This entry is P2 and
-forward-compatible: if `ctx.jobs` is absent, all methods return `-32003` and
-the feature manifest reports `servicesAvailable: false`.
+   ```json
+   { "type": "registered", "source": "registry", "job": { /* JobView */ } }
+   { "type": "progress", "source": "registry", "job": { /* JobView */ } }
+   { "type": "stopping", "source": "registry", "job": { /* JobView */ } }
+   { "type": "removed", "source": "registry", "job": { /* JobView */ } }
+   { "type": "settled", "source": "registry", "job": { /* JobView */ }, "cause": "producer", "awaited": false }
+   { "type": "output", "source": "registry", "jobId": "bash-1a2b3c", "owner": "session-a", "total": 4096 }
+   ```
+
+   `cause` is `producer | kill | teardown`; `output` carries only the new
+   `total` so clients call `jobs.output` from their cursor. Notifications are
+   routed using `job.owner` / `owner` when present (unowned jobs are global to
+   `"jobs"` subscribers).
+
+2. Durable `job/registered` / `job/settled` session events (in addition to
+   being forwarded verbatim on `session/event`):
+
+   ```json
+   { "type": "registered", "source": "session", "sessionId": "session-a", "seq": 12, "time": 1760000000000,
+     "data": { /* JobRegisteredData */ } }
+   { "type": "settled", "source": "session", "sessionId": "session-a", "seq": 18, "time": 1760000005000,
+     "data": { /* JobSettledData */ } }
+   ```
+
+The plugin unsubscribes from `ctx.jobs.events` during cleanup and never calls
+the consuming `jobs.read` API. If `ctx.jobs` is absent, all methods return
+`-32003` and the feature manifest reports `servicesAvailable: false`.
 
 ---
 
@@ -1546,12 +1774,16 @@ the feature manifest reports `servicesAvailable: false`.
 3. Cordis resolves the row's `inject`, imports `index.js`, and calls
    `apply(ctx, config)`.
 4. `apply` registers one `ctx.effect`:
-   - subscribes `agent/assistant-stream` and `session/event` with
-     `{ global: true }`;
+   - subscribes `agent/assistant-stream`, `session/event`, `commands/change`,
+     `permission-presets/catalog-changed`, and `user-questions/request`
+     (prepended waterfall answerer) with `{ global: true }`, and registers the
+     prepended `approval/request` observer that publishes metadata then calls
+     `next()`;
+   - lazily subscribes to `ctx.jobs.events` when `ctx.jobs` is mounted;
    - creates the loopback server (Unix socket or TCP), binds it, sets
      `0600` on the socket, writes the discovery file atomically with `0600`;
    - optional `ctx.get(...)` service lookups are confined to capability
-     reporting / per-request planned handlers and never throw at startup.
+     reporting / per-request handlers and never throw at startup.
 5. Listen failures are contained: the effect closes and removes any
    resources it created; there is no stdout/stderr output and no partial
    discovery file. If an automatic Unix path fails, the plugin retries TCP
@@ -1563,15 +1795,20 @@ The single effect disposer (invoked on plugin unload, profile teardown, ACP
 connection close, stdin EOF, SIGINT/SIGTERM, or Cordis HMR reload) performs,
 idempotently:
 
-1. Unsubscribe the `agent/assistant-stream` / `session/event` listeners (and
-   any feature listeners later added).
-2. Destroy all client sockets and clear subscriptions.
+1. Cancel/reject every pending user question (with sideband-local
+   `UserQuestionError` `ASK_CANCELLED`), clearing pending indexes, timers, and
+   abort listeners. Unsubscribe all Cordis listeners (`agent/assistant-stream`,
+   `session/event`, `commands/change`, `permission-presets/catalog-changed`,
+   `user-questions/request`, `approval/request`) and the `ctx.jobs.events`
+   subscription.
+2. Destroy all client sockets (aborting each connection's in-flight abortable
+   requests and clearing subscriptions).
 3. Close the listening server (accepting no new connections) and unlink the
    Unix socket path it owned.
 4. Remove the discovery file only if it still contains this process's `pid`
    and `token` (never delete a newer process's discovery file).
-5. Future feature timers/streams (approval/question waits, job event
-   subscriptions) must be owned by the same effect; no work may run after
+5. All question timers, approval observers, job event subscriptions, and
+   in-flight command signals are owned by the same effect; no work runs after
    disposal.
 
 ### 8.3 Client connect/reconnect/resync
@@ -1616,10 +1853,11 @@ idempotently:
 - Per-connection parse/shape errors send JSON-RPC errors; parse errors do not
   close an initialized connection. Oversized lines and auth/protocol failures
   close after flushing the error.
-- Planned feature handlers must translate DSH errors to the error table with
-  stable `data.code` values (for example `GOAL_STALE_REVISION`,
-  `QUEUE_ITEM_NOT_FOUND`, `BAD_ANSWER`) and must not leak stack traces or
-  tokens.
+- Feature handlers translate DSH errors to the error table with stable
+  `data.code` values (for example `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`,
+  `UNKNOWN_PRESET`, `BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`,
+  `COMMAND_FAILED`, `JOB_NOT_FOUND`) and do not leak stack traces or tokens.
+  Planned feature handlers must follow the same rule.
 - No stdout/stderr logging anywhere in the plugin. Use no `console.*`, no
   `process.stdout.write`, and no DSH logger that writes to stdout.
 
@@ -1633,9 +1871,9 @@ idempotently:
 |---|---|---|
 | Transport/handshake/auth | `index.js` scaffold (ready) | New Go package (suggested `internal/dsh/sideband` or similar; no Go changes in this slice): discovery reader, NDJSON JSON-RPC client, reconnect/backoff, token handling, feature gate. |
 | Streaming + durable events | `agent/assistant-stream`, `session/event` (ready in scaffold) | Feed the TUI assistant message renderer from live `assistant/stream` deltas; reconcile on `end.outcome` and `session/event` (`assistant/message`, `assistant/attempt`); render tool calls from `tool/call`/`tool/result`; status/turn handling from durable events. Keep ACP for session/prompt/cancel unless the client later opts into sideband mutations. |
-| Commands | `ctx.commands`, `commands/change` (planned) | Command palette/slash completion: `commands/list` for the current live session, `commands/execute` for invocation, `commands/changed` to refresh descriptors. |
-| User questions / plan review | `user-questions/request`, `ctx.userQuestions.answer` (planned) | Question/plan-review modal: consume `user-questions/request`, render `detail` Markdown when `intent.kind === "plan-review"`, return `user-questions/answer` with selected option labels (approve label = approve); `user-questions/cancel` on dismiss; handle `user-questions/cancelled`; support continued questions via `callId`. |
-| Permission presets + approvals | `ctx.permissionPresets`, `approval/request`, durable events (planned) | Permission picker in status/command surface: `permissions/catalog`/`current`/`set`, `permissions/changed`, `permissions/catalog-changed`; approval dialog from `approval/request` with `approval/decide`; render `intent.kind === "approval"` cards distinctly from tool approvals; audit from `session/event`. |
+| Commands | `ctx.commands`, `commands/change` (ready) | Command palette/slash completion: `commands.list` for the current live session, `commands.execute` for invocation (with abort), `commands/changed` to refresh descriptors. |
+| User questions / plan review | `user-questions/request`, `ctx.userQuestions.answer` (ready) | Question/plan-review modal: consume server→client `userQuestions/request`, render `detail` Markdown when `intent.kind === "plan-review"`, answer with a JSON-RPC response or `userQuestions/answer` (approve label = approve); `userQuestions/cancel` on dismiss; handle `userQuestions/resolved` / `userQuestions/cancelled`; support continued questions via `callId`. |
+| Permission presets + approvals | `ctx.permissionPresets`, `approval/request` metadata observer, durable events (ready) | Permission picker in status/command surface: `permissions.catalog`/`current`/`set`, `permissions/changed`, `permissions/catalog-changed`; enrich approval dialogs from sideband `approval/request` metadata while still answering through ACP `session/request_permission`; render `intent.kind === "approval"` cards distinctly from tool approvals; audit from `session/event`. |
 
 ### P1 — complete session surfaces
 
@@ -1648,12 +1886,14 @@ idempotently:
 | Sessions metadata/title/fork/transcript | Session picker/list, title editing (`session/rename` + `session/title` events), transcript viewer/history paging (`session/transcript`), fork action (`session/fork`), `session/updated` notifications; keep ACP session lifecycle intact unless a later slice explicitly migrates it. |
 | Queue/steer | Composer queue UI: `queue/list`, `queue/submit` (queue vs steer), `queue/update` (edit/remove/steer), `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort. |
 
-### P2 — jobs (forward-compatible)
+### P2 — jobs (read/control foundation delivered)
 
-`jobs/list`, `jobs/status`, `jobs/output`, `jobs/kill`, and `jobs/event`
-expose background work owned by sessions. Build on the same subscription and
-feature-manifest machinery; treat absence of `ctx.jobs` as
+`jobs.list`, `jobs.get` (`jobs/status` alias), `jobs.output`, `jobs.kill`, and
+`jobs/event` are implemented and advertised `ready`; background work owned by
+sessions is read/controlled through `ctx.jobs`. Absence of `ctx.jobs` yields
 `FEATURE_UNAVAILABLE`. Never use `jobs.read` (model cursor), only `readAt`.
+Follow-up work could add richer streaming/coalescing or job metadata controls,
+but the read/control foundation is available now.
 
 ### Extending the protocol
 
@@ -1672,15 +1912,38 @@ feature-manifest machinery; treat absence of `ctx.jobs` as
 ## 10. Verified vs manual, residual risks
 
 **Verified by the mock smoke test** (`integrations/dsh-acp-completion/test/smoke.mjs`,
-Node 22, no DSH, no `~/.dsh`): discovery schema and `0600` modes; Unix and TCP
-transports; env and config option sources; pre-initialize rejection (-32001);
-wrong-token and wrong-version rejection (-32001/-32002); successful handshake
-and feature manifest/negotiation; `ping`/`features`; subscription filtering
-and cursors; mapped `assistant/stream` start/chunk(text, reasoning, tool-call,
-usage, finish)/end(committed); `session/event` forwarding; parse/method errors;
-unsubscribe; cleanup of listeners, socket, and discovery; zero plugin stdout
-bytes. The test uses synthetic payload shapes copied from DSH 0.2.2-rc.5 type
-definitions, not a live DSH process.
+Node 22, no DSH process, no `~/.dsh`): discovery schema and `0600` modes; Unix
+and TCP transports; env and config option sources; pre-initialize rejection
+(-32001); wrong-token and wrong-version rejection (-32001/-32002); successful
+handshake and feature manifest/negotiation; `ping`/`features`; subscription
+filtering and cursors; mapped `assistant/stream`
+start/chunk(text, reasoning, tool-call, usage, finish)/end(committed);
+`session/event` forwarding; parse/method errors; unsubscribe; cleanup of all
+listeners, jobs subscription, pending questions, socket, and discovery; zero
+plugin stdout bytes; P0 feature behaviors with a mock ctx:
+
+- commands list (including `/compact`, `/plan`, `/goal`, `/permission`,
+  `/feedback`, `inputHint`, `source`), execute success/error/unmatched/thrown
+  error, invalid params, non-live session, `commands/changed`, and
+  `$/cancel_request` aborting `commands.execute`;
+- `userQuestions/request` server→client request payload, waterfall blocking,
+  answer via JSON-RPC response and via `userQuestions/answer`, bad-batch
+  rejection, cancel, timeout, abort, connection disconnect, continued
+  `callId` answer through `ctx.userQuestions.answer`, resolved/cancelled
+  notifications, and pending cleanup on sideband close;
+- permissions catalog/current/set, session event changes
+  (`permissions/changed`), catalog-changed, unknown/reserved preset rejection
+  without state change, missing session error; approval metadata notification
+  plus delegation to the downstream `approval/request` answerer exactly once
+  (no `approval/decide` method);
+- jobs list/get (including owner resolution and foreign/unknown errors),
+  output via non-consuming `readAt` (never `read`), kill
+  requested/already-finished, live registry `jobs/event`, durable
+  `job/registered`/`job/settled` `jobs/event`, and absent-service
+  `FEATURE_UNAVAILABLE` with `servicesAvailable: false`.
+
+The test uses synthetic payload shapes and mock services matching DSH
+0.2.2-rc.5 APIs, not a live DSH process.
 
 **Manual verification still required:**
 
@@ -1688,13 +1951,22 @@ definitions, not a live DSH process.
    restart `dsh --profile acp` (not performed in this slice).
 2. Confirm the Cordis loader accepts the row, resolves `acpAppStartup`, and
    reports the plugin active; confirm `--help` does not bind the sideband.
-3. Connect a client using discovered socket/token and verify real
+3. Connect a client using the discovered socket/token and verify real
    `agent/assistant-stream` frames and `session/event` payloads match the
    contract, including assistant-stream attempt lifecycle across retries and
    cancellation.
-4. Confirm cleanup on ACP disconnect/SIGTERM removes the socket and discovery
-   file and leaves ACP stdout pure.
-5. Check plugin display metadata/icon rendering in the Plugin Manager
+4. Verify commands against the real registry (including `/compact`, `/plan`,
+   `/goal`, `/permission`, `/feedback`), approval ordering/metadata with
+   `dsh-acp`'s ACP `session/request_permission` on the same session, and real
+   user-question/plan-review flows (`ask_user_question`, `exit_plan_mode`) with
+   timed/continued questions.
+5. Verify jobs against the real `dsh-jobs-local` registry (owner fencing,
+   streaming output cursor, kill/settlement events) and permission
+   catalog/session-event folds.
+6. Confirm cleanup on ACP disconnect/SIGTERM cancels pending questions,
+   unsubscribes jobs/listeners, removes the socket and discovery file, and
+   leaves ACP stdout pure.
+7. Check plugin display metadata/icon rendering in the Plugin Manager
    (locale files and SVG are present; visual rendering not verified).
 
 **Residual risks / open points:**
@@ -1702,10 +1974,31 @@ definitions, not a live DSH process.
 - **Real DSH loader/module shape:** the package exports named `name`,
   `inject`, `apply`; the loader unwraps module namespace/default and resolves
   row `inject`. This follows DSH source but was not executed in a real DSH.
-- **No e2e coverage of planned features:** their contracts derive from
-  installed 0.2.2-rc.5 source APIs; service names/methods could change across
-  DSH versions. `engines.dsh` is pinned to `>=0.2.2-rc.5 <0.3.0`; re-verify on
-  upgrade.
+- **No e2e coverage of P0 features:** their contracts derive from installed
+  0.2.2-rc.5 source APIs and mock tests; service names/methods/events could
+  change across DSH versions. `engines.dsh` is pinned to
+  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. P1 features remain planned.
+- **Question answerer semantics:** cancel/abort reject with a locally created
+  `UserQuestionError` shape (`name`/`message`/`code`) rather than importing
+  `@deepseek-ai/dsh-user-questions`, to keep the plugin dependency-free. DSH's
+  `restoreUserQuestionError` reconstructs it by name/message/code; verify on
+  real DSH. `userQuestions/cancel` does not fall through to another answerer
+  (it cancels the active sideband claim); clients that dismiss must not also
+  send an answer.
+- **Approval observer ordering:** the sideband's `approval/request` observer
+  uses `{ prepend: true }` and always delegates with `next()`. If another
+  prepended answerer claims the waterfall without calling `next()`, or if
+  `dsh-acp`'s listener order changes in a future DSH release, metadata may be
+  missing or ordered after ACP's request; metadata stays advisory and never
+  determines the decision. `approvalId` lookup relies on the durable
+  `approval/asked` event being appended before the waterfall dispatch.
+- **Single dynamic answer route:** user-question requests are delivered to all
+  eligible subscribed connections; first valid answer wins and other
+  connections receive a resolved/cancelled notification rather than a JSON-RPC
+  error response for their still-open server request id. Malformed JSON-RPC
+  responses are ignored while the request stays pending until timeout/cancel/
+  abort/answer. Server request ids (`uq-N`, `appr-N`) are not globally unique
+  across processes.
 - **Discovery file collision:** one well-known discovery path per user; two
   concurrent ACP processes share it (last writer wins). Socket paths include
   the PID so sockets do not collide, but clients using the default discovery
@@ -1713,19 +2006,31 @@ definitions, not a live DSH process.
   `DSH_SIDEBAND_DISCOVERY`/`DSH_SIDEBAND_SOCKET` per instance.
 - **Same-user trust:** socket and discovery are `0600` and token-protected,
   but any same-UID process can read the discovery token and drive all
-  sideband mutations once implemented (including approvals/questions). This is
-  the same trust boundary as the user's terminal/workspace; do not expose the
-  socket file or discovery file to other users.
+  sideband mutations (commands, permission changes, jobs kill, approvals
+  metadata, questions). This is the same trust boundary as the user's
+  terminal/workspace; do not expose the socket file or discovery file to
+  other users.
+- **Jobs without `sessionId`:** owner fencing is enforced when a caller is
+  supplied; omitting `sessionId` intentionally aggregates calls across live
+  Sessions (`jobs.list` loops `list(candidate)`; `jobs.get/output/kill`
+  probe candidate callers). This is trusted-local convenience, not an
+  authorization boundary; clients should pass `sessionId` whenever they have
+  one.
 - **Outbound size:** durable events with large embedded assistant streams can
   exceed the inbound line cap; clients must size read buffers accordingly.
+- **Naming aliases:** canonical dotted RPC names are advertised while slash
+  aliases from the scaffold contract remain accepted. Client code should use
+  the manifest-advertised names; aliases may be removed in a future protocol
+  bump.
 - **Dependency-free constraint for future mutations:** planned queue/steer,
-  questions answers, and fork creation need DSH value helpers (e.g.
-  `createUserMessage`) or Host service calls. The scaffold avoids
+  questions answers, and fork creation may need DSH value helpers (e.g.
+  `createUserMessage`) or Host service calls. This slice avoids
   `@deepseek-ai/*` imports; a later slice must either declare explicit peer
   dependencies or route through existing Host services, and retest.
-- **Feature manifest is advisory for planned features:** `servicesAvailable`
-  reflects optional `ctx.get()` presence at handshake/query time, not full
-  readiness of the unimplemented handlers.
+- **Feature manifest servicesAvailable:** reflects optional `ctx.get()`
+  presence at handshake/query time, not full method readiness of a partially
+  implemented service face; ready handlers still return `-32003` when a
+  required method is absent.
 - **No Go changes in this slice:** Crush's sideband client, reconnect UX, and
   rendering integration are pending and must treat ACP as the existing
   baseline until tested end to end.

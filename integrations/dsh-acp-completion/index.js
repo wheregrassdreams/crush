@@ -1,5 +1,5 @@
 /**
- * DSH ACP-completion sideband plugin scaffold.
+ * DSH ACP-completion sideband plugin (P0 feature batch).
  *
  * Listens on a loopback Unix domain socket (or 127.0.0.1 TCP fallback) and
  * forwards live assistant-stream frames and durable session events to
@@ -30,12 +30,12 @@ const PLUGIN_VERSION = '0.1.0'
 const PROTOCOL_VERSION = 1
 const DISCOVERY_SCHEMA_VERSION = 1
 const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
-const KNOWN_CHANNELS = new Set(['stream', 'session'])
+const KNOWN_CHANNELS = new Set(['stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs'])
 
 /**
  * Feature manifest advertised during initialize. `ready` features are
- * implemented by this scaffold; `planned` entries make the contract visible
- * and report whether their optional DSH services currently resolve.
+ * implemented; `planned` entries make the contract visible and report whether
+ * their optional DSH services currently resolve.
  */
 const FEATURES = [
   {
@@ -60,35 +60,34 @@ const FEATURES = [
   {
     name: 'commands',
     version: 1,
-    state: 'planned',
-    methods: ['commands/list', 'commands/execute', 'commands/changed'],
+    state: 'ready',
+    methods: ['commands.list', 'commands.execute', 'commands/changed'],
     services: ['commands'],
   },
   {
     name: 'user-questions',
     version: 1,
-    state: 'planned',
+    state: 'ready',
     methods: [
-      'user-questions/request',
-      'user-questions/answer',
-      'user-questions/cancel',
-      'user-questions/cancelled',
+      'userQuestions/request',
+      'userQuestions/answer',
+      'userQuestions/cancel',
+      'userQuestions/resolved',
+      'userQuestions/cancelled',
     ],
     services: ['userQuestions'],
   },
   {
     name: 'permissions',
     version: 1,
-    state: 'planned',
+    state: 'ready',
     methods: [
-      'permissions/catalog',
-      'permissions/current',
-      'permissions/set',
+      'permissions.catalog',
+      'permissions.current',
+      'permissions.set',
       'permissions/catalog-changed',
       'permissions/changed',
       'approval/request',
-      'approval/decide',
-      'approval/cancelled',
     ],
     services: ['permissionPresets', 'approval'],
   },
@@ -138,11 +137,31 @@ const FEATURES = [
   {
     name: 'jobs',
     version: 1,
-    state: 'planned',
-    methods: ['jobs/list', 'jobs/status', 'jobs/output', 'jobs/kill', 'jobs/event'],
+    state: 'ready',
+    methods: ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'],
     services: ['jobs'],
   },
 ]
+
+/** Map DSH UserQuestionError codes to sideband errors. */
+function mapUserQuestionError(error, fallbackRpcCode) {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const message = error?.message ?? 'User question operation failed'
+  switch (code) {
+    case 'BAD_ANSWER':
+      return new RpcError(ERRORS.INVALID_PARAMS, message, { code })
+    case 'REPLY_QUEUED':
+      return new RpcError(ERRORS.CONFLICT, message, { code })
+    case 'CALLER_NOT_LIVE':
+    case 'DELEGATED_CALLER':
+      return new RpcError(ERRORS.NOT_FOUND, message, { code })
+    case 'ASK_CANCELLED':
+    case 'ASK_ABORTED':
+      return new RpcError(ERRORS.CANCELLED, message, { code })
+    default:
+      return new RpcError(fallbackRpcCode, message, { ...(code === undefined ? {} : { code }) })
+  }
+}
 
 /** Read an optional service without failing startup when it is absent. */
 function safeGet(ctx, serviceName) {
@@ -198,6 +217,206 @@ function tcpPort(value, fallback) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 65535 ? value : fallback
 }
 
+/** Validate a non-negative safe integer option. */
+function nonNegativeInteger(value, fallback) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback
+}
+
+/** True for a plain (non-array, non-null) object. */
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Validate a required non-empty string parameter. */
+function requiredString(params, field) {
+  const value = params?.[field]
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new RpcError(ERRORS.INVALID_PARAMS, `${field} must be a non-empty string`, {
+      code: 'INVALID_PARAMS',
+      field,
+    })
+  }
+  return value
+}
+
+/** Validate an optional non-empty string parameter. */
+function optionalString(params, field) {
+  if (params === undefined || params === null || !Object.hasOwn(params, field) || params[field] === undefined) {
+    return undefined
+  }
+  const value = params[field]
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new RpcError(ERRORS.INVALID_PARAMS, `${field} must be a non-empty string`, {
+      code: 'INVALID_PARAMS',
+      field,
+    })
+  }
+  return value
+}
+
+/** JSON-RPC error carrying a stable code and optional data. */
+class RpcError extends Error {
+  constructor(code, message, data) {
+    super(message)
+    this.name = 'RpcError'
+    this.rpcCode = code
+    this.data = data
+  }
+}
+
+/** Typed error for an unmounted optional DSH service. */
+function featureUnavailable(feature, services) {
+  return new RpcError(ERRORS.FEATURE_UNAVAILABLE, `Feature unavailable: ${feature}`, {
+    code: 'FEATURE_UNAVAILABLE',
+    feature,
+    services,
+  })
+}
+
+/** Resolve the exact live Agent for a session id. */
+function getAgent(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  try {
+    const agents = safeGet(ctx, 'agents')
+    if (agents !== undefined && typeof agents.get === 'function') {
+      const agent = agents.get(sessionId)
+      if (agent !== undefined) return agent
+    }
+  } catch {
+    // Optional lookup failure falls back to sessions below.
+  }
+  return undefined
+}
+
+/** Resolve a live Session, preferring the Agent's exact session instance. */
+function getSession(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  const agent = getAgent(ctx, sessionId)
+  if (agent?.session !== undefined) return agent.session
+  try {
+    const sessions = safeGet(ctx, 'sessions')
+    if (sessions !== undefined && typeof sessions.get === 'function') {
+      const session = sessions.get(sessionId)
+      if (session !== undefined) return session
+    }
+  } catch {
+    // Missing session store means the session is not live.
+  }
+  return undefined
+}
+
+/** Resolve an Agent-shaped subject for command registry calls. */
+function getCommandAgent(ctx, sessionId) {
+  const agent = getAgent(ctx, sessionId)
+  if (agent !== undefined) return agent
+  const session = getSession(ctx, sessionId)
+  if (session === undefined) return undefined
+  return { id: sessionId, session }
+}
+
+/** Snapshot live Session events through the supported accessors. */
+function sessionEvents(session) {
+  try {
+    if (typeof session?.snapshotEvents === 'function') {
+      const snapshot = session.snapshotEvents()
+      if (Array.isArray(snapshot)) return snapshot
+    }
+    if (Array.isArray(session?.events)) return session.events
+  } catch {
+    // A malformed Session never breaks an observer notification.
+  }
+  return []
+}
+
+/** Read the last value of a field from durable session events of one type. */
+function foldLastEventField(events, type, field) {
+  let value
+  for (const event of events) {
+    if (event?.type !== type) continue
+    const next = event?.data?.[field]
+    if (typeof next === 'string') value = next
+  }
+  return value
+}
+
+/** List live session ids known through the Agent/Session stores. */
+function liveSessionIds(ctx) {
+  const ids = new Set()
+  try {
+    const agents = safeGet(ctx, 'agents')
+    if (agents !== undefined && typeof agents.list === 'function') {
+      for (const agent of agents.list() ?? []) {
+        const id = sessionIdOf(agent)
+        if (id !== undefined) ids.add(id)
+      }
+    }
+  } catch {
+    // Optional service.
+  }
+  try {
+    const sessions = safeGet(ctx, 'sessions')
+    if (sessions !== undefined && typeof sessions.list === 'function') {
+      for (const session of sessions.list() ?? []) {
+        const id = sessionIdOf(session)
+        if (id !== undefined) ids.add(id)
+      }
+    }
+  } catch {
+    // Optional service.
+  }
+  return [...ids]
+}
+
+/** Build a DSH-compatible UserQuestionError shape without importing DSH. */
+function userQuestionError(code, message) {
+  const error = new Error(message)
+  error.name = 'UserQuestionError'
+  error.code = code
+  return error
+}
+
+/** Validate and normalize one AskUserQuestionAnswer batch. */
+function validateAnswerBatch(questions, rawAnswers) {
+  const questionIds = questions.map(question => question?.id)
+  const bad = message => new RpcError(ERRORS.INVALID_PARAMS, message, { code: 'BAD_ANSWER' })
+  if (!Array.isArray(rawAnswers)) throw bad('answers must be an array')
+  const seen = new Set()
+  const answers = rawAnswers.map(item => {
+    if (!isRecord(item) || typeof item.id !== 'string') throw bad('each answer requires a string id')
+    if (seen.has(item.id)) throw bad(`duplicate answer for question ${JSON.stringify(item.id)}`)
+    seen.add(item.id)
+    if (!Array.isArray(item.selected) || item.selected.some(label => typeof label !== 'string')) {
+      throw bad(`answer ${JSON.stringify(item.id)} selected must be an array of strings`)
+    }
+    if (item.custom !== undefined && typeof item.custom !== 'string') {
+      throw bad(`answer ${JSON.stringify(item.id)} custom must be a string when supplied`)
+    }
+    return {
+      id: item.id,
+      selected: [...item.selected],
+      ...(item.custom === undefined ? {} : { custom: item.custom }),
+    }
+  })
+  if (seen.size !== questionIds.length || questionIds.some(id => !seen.has(id))) {
+    throw bad('answer batch must name each question id exactly once')
+  }
+  return { answers }
+}
+
+/** Map a DSH error with a `code` property to a sideband RpcError. */
+function mapCodedError(error, fallbackCode, fallbackMessage, mapping = {}) {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  if (code !== undefined && Object.hasOwn(mapping, code)) {
+    const mapped = mapping[code]
+    return new RpcError(mapped.rpcCode, error?.message ?? fallbackMessage, {
+      code: mapped.code ?? code,
+    })
+  }
+  return new RpcError(fallbackCode, error?.message ?? fallbackMessage, {
+    ...(code === undefined ? {} : { code }),
+  })
+}
+
 /** Resolve transport, socket, discovery, token, and limit options. */
 function resolveOptions(config, env) {
   const configuredTransport = config.transport ?? envString(env, 'DSH_SIDEBAND_TRANSPORT')
@@ -233,6 +452,10 @@ function resolveOptions(config, env) {
     DEFAULT_MAX_MESSAGE_BYTES,
   )
   const configuredTcpPort = tcpPort(config.tcpPort ?? envNumber(env, 'DSH_SIDEBAND_TCP_PORT'), 0)
+  const questionTimeoutMs = nonNegativeInteger(
+    config.questionTimeoutMs ?? envNumber(env, 'DSH_SIDEBAND_QUESTION_TIMEOUT_MS'),
+    0,
+  )
 
   return {
     transport,
@@ -243,6 +466,7 @@ function resolveOptions(config, env) {
     maxMessageBytes,
     tcpHost: '127.0.0.1',
     tcpPort: configuredTcpPort,
+    questionTimeoutMs,
   }
 }
 
@@ -368,12 +592,12 @@ class Connection {
     this.destroyed = false
     this.pending = Buffer.alloc(0)
     this.queue = Promise.resolve()
+    this.inflight = new Map()
+    this.cleaned = false
 
     socket.on('error', () => {})
     socket.on('close', () => {
-      this.destroyed = true
-      this.subscription = undefined
-      this.sideband.connections.delete(this)
+      this.cleanup()
     })
     socket.on('data', chunk => this.onData(chunk))
     socket.on('end', () => {
@@ -406,6 +630,41 @@ class Connection {
     this.send({ jsonrpc: '2.0', method, params })
   }
 
+  /** Idempotently release per-connection resources and notify the sideband. */
+  cleanup() {
+    if (this.cleaned) return
+    this.cleaned = true
+    this.destroyed = true
+    this.subscription = undefined
+    this.abortInflight()
+    this.sideband.connections.delete(this)
+    this.sideband.connectionClosed(this)
+  }
+
+  /** Abort every in-flight abortable client request on this connection. */
+  abortInflight() {
+    for (const controller of this.inflight.values()) {
+      try {
+        controller.abort()
+      } catch {
+        // Already aborted.
+      }
+    }
+    this.inflight.clear()
+  }
+
+  /** Abort one in-flight request, if present. */
+  abortRequest(id) {
+    const controller = this.inflight.get(id)
+    if (controller === undefined) return false
+    try {
+      controller.abort()
+    } catch {
+      // Already aborted.
+    }
+    return true
+  }
+
   /** Flush a final error response, then stop sending and accept no more input. */
   rejectAndClose(id, code, message, data) {
     this.sendError(id, code, message, data)
@@ -415,16 +674,18 @@ class Connection {
     } catch {
       // Already closed.
     }
+    this.cleanup()
   }
 
   destroy() {
     this.destroyed = true
-    this.subscription = undefined
+    this.abortInflight()
     try {
       this.socket.destroy()
     } catch {
       // Already closed.
     }
+    this.cleanup()
   }
 
   onData(chunk) {
@@ -476,17 +737,44 @@ class Connection {
       return
     }
     if (typeof message.method !== 'string' || message.method === '') {
-      // Responses to server-initiated requests are not used by this scaffold.
-      if (hasId && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'))) return
+      // Response to a server-initiated request (userQuestions/request).
+      if (hasId && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'))) {
+        try {
+          this.sideband.handleClientResponse(this, message)
+        } catch {
+          // Malformed responses never tear down the connection.
+        }
+        return
+      }
       if (hasId) this.sendError(id, ERRORS.INVALID_REQUEST, 'Invalid Request')
       return
     }
     const isNotification = !hasId
     try {
-      await this.dispatch(message.method, message.params, id, isNotification)
-    } catch {
-      if (!isNotification) this.sendError(id, ERRORS.INTERNAL, 'Internal error')
+      // Long-running requests (commands.execute, user-questions) must not
+      // block later lines: $/cancel_request and userQuestions/answer may arrive
+      // while the request is still pending.
+      Promise.resolve(this.dispatch(message.method, message.params, id, isNotification)).catch(error => {
+        if (isNotification || this.destroyed) return
+        if (error instanceof RpcError) {
+          this.sendError(id, error.rpcCode, error.message, error.data)
+        } else {
+          this.sendError(id, ERRORS.INTERNAL, 'Internal error')
+        }
+      })
+    } catch (error) {
+      if (!isNotification) {
+        if (error instanceof RpcError) this.sendError(id, error.rpcCode, error.message, error.data)
+        else this.sendError(id, ERRORS.INTERNAL, 'Internal error')
+      }
     }
+  }
+
+  /** Abort an in-flight request from a $/cancel_request notification. */
+  handleCancelRequest(params) {
+    if (!isRecord(params)) return
+    if (!Object.hasOwn(params, 'id')) return
+    this.abortRequest(params.id)
   }
 
   async dispatch(method, params, id, isNotification) {
@@ -503,7 +791,8 @@ class Connection {
       return
     }
     if (isNotification) {
-      // $/cancel_request and unknown notifications are accepted as no-ops.
+      if (method === '$/cancel_request') this.handleCancelRequest(params)
+      // Unknown notifications are accepted as no-ops.
       return
     }
     switch (method) {
@@ -535,6 +824,73 @@ class Connection {
         this.subscription = undefined
         this.sendResult(id, { subscriptionId: null })
         return
+      case 'commands.list':
+      case 'commands/list': {
+        const result = this.sideband.handleCommandsList(params)
+        this.sendResult(id, result)
+        return
+      }
+      case 'commands.execute':
+      case 'commands/execute': {
+        const controller = new AbortController()
+        if (id !== undefined && id !== null) this.inflight.set(id, controller)
+        try {
+          const result = await this.sideband.handleCommandsExecute(params, controller.signal)
+          this.sendResult(id, result)
+        } finally {
+          if (id !== undefined && id !== null) this.inflight.delete(id)
+        }
+        return
+      }
+      case 'userQuestions/answer':
+      case 'user-questions/answer': {
+        const result = await this.sideband.handleUserQuestionAnswer(params, this)
+        this.sendResult(id, result)
+        return
+      }
+      case 'userQuestions/cancel':
+      case 'user-questions/cancel': {
+        const result = this.sideband.handleUserQuestionCancel(params, this)
+        this.sendResult(id, result)
+        return
+      }
+      case 'permissions.catalog':
+      case 'permissions/catalog': {
+        this.sendResult(id, this.sideband.handlePermissionsCatalog(params))
+        return
+      }
+      case 'permissions.current':
+      case 'permissions/current': {
+        this.sendResult(id, this.sideband.handlePermissionsCurrent(params))
+        return
+      }
+      case 'permissions.set':
+      case 'permissions/set': {
+        this.sendResult(id, this.sideband.handlePermissionsSet(params))
+        return
+      }
+      case 'jobs.list':
+      case 'jobs/list': {
+        const result = await this.sideband.handleJobsList(params)
+        this.sendResult(id, result)
+        return
+      }
+      case 'jobs.get':
+      case 'jobs/status':
+      case 'jobs/get': {
+        this.sendResult(id, this.sideband.handleJobsGet(params))
+        return
+      }
+      case 'jobs.output':
+      case 'jobs/output': {
+        this.sendResult(id, this.sideband.handleJobsOutput(params))
+        return
+      }
+      case 'jobs.kill':
+      case 'jobs/kill': {
+        this.sendResult(id, this.sideband.handleJobsKill(params))
+        return
+      }
       default:
         this.sendError(id, ERRORS.METHOD_NOT_FOUND, `Method not found: ${method}`)
     }
@@ -666,6 +1022,9 @@ class Connection {
     const subscription = this.subscription
     if (!this.initialized || subscription === undefined) return false
     if (!subscription.channels.has(channel)) return false
+    // Global feature notifications (commands/changed, catalog changes) carry
+    // no session id and reach every subscriber of their channel.
+    if (sessionId === undefined || sessionId === null) return true
     return subscription.wildcard || subscription.sessions.has(sessionId)
   }
 }
@@ -686,6 +1045,12 @@ class Sideband {
     this.closing = undefined
     this.starting = undefined
     this.subscriptionSeq = 0
+    this.questionSeq = 0
+    this.approvalSeq = 0
+    this.pendingQuestions = new Map()
+    this.pendingByCallId = new Map()
+    this.pendingByQuestionId = new Map()
+    this.jobsSubscribed = false
   }
 
   nextSubscriptionId() {
@@ -700,25 +1065,50 @@ class Sideband {
   }
 
   subscribe() {
+    this.subscribeEvent('agent/assistant-stream', payload => this.handleStream(payload), { global: true })
+    this.subscribeEvent('session/event', (session, event) => this.handleSessionEvent(session, event), { global: true })
+    this.subscribeEvent('commands/change', () => this.handleCommandsChange(), { global: true })
+    this.subscribeEvent(
+      'permission-presets/catalog-changed',
+      () => this.handlePermissionCatalogChanged(),
+      { global: true },
+    )
+    this.subscribeEvent(
+      'user-questions/request',
+      (request, next) => this.handleUserQuestionRequest(request, next),
+      { global: true, prepend: true },
+    )
+    // Observe approvals before dsh-acp's answerer consumes the waterfall, then
+    // delegate unchanged. Sideband never answers an approval request itself.
+    this.subscribeEvent(
+      'approval/request',
+      (request, next) => this.observeApprovalRequest(request, next),
+      { global: true, prepend: true },
+    )
+    this.ensureJobsSubscription()
+  }
+
+  /** Register one optional Cordis listener with contained failure. */
+  subscribeEvent(event, handler, options) {
     try {
-      const offStream = this.ctx.on(
-        'agent/assistant-stream',
-        payload => this.handleStream(payload),
-        { global: true },
-      )
-      if (typeof offStream === 'function') this.disposers.push(offStream)
+      const dispose = this.ctx.on(event, handler, options)
+      if (typeof dispose === 'function') this.disposers.push(dispose)
     } catch {
-      // Event bus unavailable: sideband still serves ping/features/subscribe.
+      // Event bus or event unavailable: other listeners still work.
     }
+  }
+
+  /** Subscribe lazily to the optional jobs event stream, once. */
+  ensureJobsSubscription() {
+    if (this.closed || this.jobsSubscribed) return
+    const jobs = safeGet(this.ctx, 'jobs')
+    if (jobs === undefined || jobs.events === undefined || typeof jobs.events.subscribe !== 'function') return
     try {
-      const offEvent = this.ctx.on(
-        'session/event',
-        (session, event) => this.handleSessionEvent(session, event),
-        { global: true },
-      )
-      if (typeof offEvent === 'function') this.disposers.push(offEvent)
+      const dispose = jobs.events.subscribe({ owners: 'all' }, event => this.handleJobEvent(event))
+      this.jobsSubscribed = true
+      if (typeof dispose === 'function') this.disposers.push(dispose)
     } catch {
-      // Event bus unavailable.
+      // Optional jobs event stream unavailable.
     }
   }
 
@@ -741,8 +1131,142 @@ class Sideband {
       const sessionId = sessionIdOf(session)
       if (sessionId === undefined || event === null || typeof event !== 'object') return
       this.broadcast('session', sessionId, 'session/event', { sessionId, event })
+      if (
+        event.type === 'permission/preset'
+        || event.type === 'sandbox/mode'
+        || event.type === 'approval/policy'
+      ) {
+        try {
+          const state = this.permissionState(session, sessionId, { requireService: false })
+          this.broadcast('permissions', sessionId, 'permissions/changed', {
+            ...state,
+            ...(event.seq === undefined ? {} : { seq: event.seq }),
+          })
+        } catch {
+          // A malformed permission fold must not break event forwarding.
+        }
+      }
+      if (event.type === 'job/registered' || event.type === 'job/settled') {
+        this.broadcast('jobs', sessionId, 'jobs/event', {
+          type: event.type === 'job/registered' ? 'registered' : 'settled',
+          source: 'session',
+          sessionId,
+          ...(event.seq === undefined ? {} : { seq: event.seq }),
+          ...(event.time === undefined ? {} : { time: event.time }),
+          data: event.data,
+        })
+      }
     } catch {
       // Contain mapping/serialization failures.
+    }
+  }
+
+  /** Eligible authenticated connections for a channel/session notification. */
+  eligibleConnections(sessionId, channel) {
+    const result = []
+    for (const connection of this.connections) {
+      if (connection.destroyed || connection.socket.destroyed) continue
+      if (!connection.initialized) continue
+      if (!connection.matches(sessionId, channel)) continue
+      result.push(connection)
+    }
+    return result
+  }
+
+  /** Notify connections about one pending question resolution/cancellation. */
+  broadcastQuestionNotification(method, pending, reason) {
+    this.broadcast('user-questions', pending.sessionId, method, {
+      requestId: pending.requestId,
+      ...(pending.sessionId === undefined ? {} : { sessionId: pending.sessionId }),
+      ...(pending.callId === undefined ? {} : { callId: pending.callId }),
+      reason,
+    })
+  }
+
+  /** Create a pending question entry and index it by request/call/question id. */
+  registerPendingQuestion(pending) {
+    this.pendingQuestions.set(pending.requestId, pending)
+    if (pending.callId !== undefined) this.pendingByCallId.set(String(pending.callId), pending.requestId)
+    for (const id of pending.questionIds) this.pendingByQuestionId.set(String(id), pending.requestId)
+  }
+
+  /** Remove a settled question from every index. */
+  unregisterPendingQuestion(pending) {
+    if (this.pendingQuestions.get(pending.requestId) === pending) {
+      this.pendingQuestions.delete(pending.requestId)
+    }
+    if (pending.callId !== undefined
+      && this.pendingByCallId.get(String(pending.callId)) === pending.requestId) {
+      this.pendingByCallId.delete(String(pending.callId))
+    }
+    for (const id of pending.questionIds) {
+      if (this.pendingByQuestionId.get(String(id)) === pending.requestId) {
+        this.pendingByQuestionId.delete(String(id))
+      }
+    }
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer)
+      pending.timer = undefined
+    }
+    if (pending.signal !== undefined && pending.onAbort !== undefined) {
+      pending.signal.removeEventListener('abort', pending.onAbort)
+    }
+  }
+
+  /** Find a pending question by request, call, or question id. */
+  findPendingQuestion(params) {
+    if (!isRecord(params)) return undefined
+    if (typeof params.requestId === 'string' && params.requestId !== '') {
+      return this.pendingQuestions.get(params.requestId)
+    }
+    if (typeof params.callId === 'string' && params.callId !== '') {
+      const requestId = this.pendingByCallId.get(params.callId)
+      if (requestId !== undefined) return this.pendingQuestions.get(requestId)
+    }
+    if (typeof params.questionId === 'string' && params.questionId !== '') {
+      const requestId = this.pendingByQuestionId.get(params.questionId)
+      if (requestId !== undefined) return this.pendingQuestions.get(requestId)
+    }
+    return undefined
+  }
+
+  /** Resolve one pending question with a validated answer batch. */
+  settleQuestionAnswer(pending, rawAnswers) {
+    if (pending.settled) return
+    const answer = validateAnswerBatch(pending.questions, rawAnswers)
+    pending.settled = true
+    this.unregisterPendingQuestion(pending)
+    pending.resolve(answer)
+    this.broadcastQuestionNotification('userQuestions/resolved', pending, 'answered')
+  }
+
+  /** Cancel/reject one pending question with a DSH-compatible error. */
+  settleQuestionCancel(pending, reason, error) {
+    if (pending.settled) return
+    pending.settled = true
+    this.unregisterPendingQuestion(pending)
+    pending.reject(error)
+    this.broadcastQuestionNotification('userQuestions/cancelled', pending, reason)
+  }
+
+  /** Cancel every pending question (connection loss or plugin disposal). */
+  cancelAllPendingQuestions(reason, code, message) {
+    for (const pending of [...this.pendingQuestions.values()]) {
+      this.settleQuestionCancel(pending, reason, userQuestionError(code, message))
+    }
+  }
+
+  /** Connection closed: drop it from pending question answerer sets. */
+  connectionClosed(connection) {
+    for (const pending of [...this.pendingQuestions.values()]) {
+      if (!pending.connections.delete(connection)) continue
+      if (pending.connections.size === 0 && !pending.settled) {
+        this.settleQuestionCancel(
+          pending,
+          'disconnected',
+          userQuestionError('ASK_CANCELLED', 'The sideband client disconnected before answering'),
+        )
+      }
     }
   }
 
@@ -763,6 +1287,791 @@ class Sideband {
         // Per-connection write failures are contained.
       }
     }
+  }
+
+  /** Resolve an optional DSH service with required methods, or throw -32003. */
+  requireService(name, methods, feature) {
+    const service = safeGet(this.ctx, name)
+    if (service === undefined || methods.some(method => typeof service?.[method] !== 'function')) {
+      throw featureUnavailable(feature, [name])
+    }
+    return service
+  }
+
+  /** Resolve an exact live Agent for command execution/list. */
+  requireAgent(sessionId) {
+    const agent = getCommandAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    return agent
+  }
+
+  /** Resolve a live Session for permission mutations/queries. */
+  requireSession(sessionId) {
+    const session = getSession(this.ctx, sessionId)
+    if (session === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    return session
+  }
+
+  /** Handle commands.list / commands/list. */
+  handleCommandsList(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'commands.list params must be an object')
+    }
+    const sessionId = requiredString(params ?? {}, 'sessionId')
+    const commands = this.requireService('commands', ['list'], 'commands')
+    const agent = this.requireAgent(sessionId)
+    let raw
+    try {
+      raw = commands.list(agent)
+    } catch (error) {
+      throw mapCodedError(error, ERRORS.INTERNAL, 'commands.list failed', {
+        SESSION_NOT_LIVE: { rpcCode: ERRORS.NOT_FOUND, code: 'SESSION_NOT_LIVE' },
+      })
+    }
+    if (!Array.isArray(raw)) {
+      throw new RpcError(ERRORS.INTERNAL, 'commands.list returned a non-array result')
+    }
+    const descriptors = []
+    for (const descriptor of raw) {
+      if (!isRecord(descriptor) || typeof descriptor.name !== 'string') continue
+      const input = descriptor.input === undefined ? undefined : descriptor.input
+      descriptors.push({
+        ...descriptor,
+        ...(isRecord(input) && typeof input.hint === 'string'
+          ? { inputHint: input.hint }
+          : {}),
+        source: typeof descriptor.definitionId === 'string'
+          ? descriptor.definitionId
+          : 'global',
+      })
+    }
+    return { sessionId, commands: descriptors }
+  }
+
+  /** Handle commands.execute / commands/execute with AbortSignal support. */
+  async handleCommandsExecute(params, signal) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'commands.execute params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const line = requiredString(params, 'line')
+    let attachments = []
+    if (params.attachments !== undefined) {
+      if (!Array.isArray(params.attachments)) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'attachments must be an array', {
+          code: 'INVALID_PARAMS',
+          field: 'attachments',
+        })
+      }
+      attachments = params.attachments
+    }
+    const commands = this.requireService('commands', ['execute'], 'commands')
+    const agent = this.requireAgent(sessionId)
+    let execution
+    try {
+      execution = await commands.execute(agent, line, attachments, signal)
+    } catch (error) {
+      if (signal?.aborted === true || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+        throw new RpcError(ERRORS.CANCELLED, 'Command execution cancelled', { code: 'CANCELLED' })
+      }
+      const mapped = mapCodedError(error, ERRORS.INTERNAL, 'commands.execute failed', {
+        SESSION_NOT_LIVE: { rpcCode: ERRORS.NOT_FOUND, code: 'SESSION_NOT_LIVE' },
+      })
+      if (typeof error?.code !== 'string') mapped.data = { ...mapped.data, code: 'COMMAND_FAILED' }
+      throw mapped
+    }
+    if (execution === undefined || execution === null) {
+      return { matched: false }
+    }
+    if (!isRecord(execution) || !isRecord(execution.result)) {
+      throw new RpcError(ERRORS.INTERNAL, 'commands.execute returned an invalid result')
+    }
+    const result = execution.result
+    return {
+      matched: true,
+      commandId: execution.commandId,
+      result: {
+        kind: result.kind,
+        ...(result.text === undefined ? {} : { text: result.text }),
+        ...(result.sourceEventSeq === undefined ? {} : { sourceEventSeq: result.sourceEventSeq }),
+      },
+    }
+  }
+
+  /** commands/change is payload-free; notify every commands subscriber. */
+  handleCommandsChange() {
+    this.broadcast('commands', undefined, 'commands/changed', {})
+  }
+
+  /** Handle the user-questions waterfall answerer. */
+  handleUserQuestionRequest(request, next) {
+    if (this.closed || !isRecord(request) || !Array.isArray(request.questions) || request.questions.length === 0) {
+      return next()
+    }
+    const sessionId = sessionIdOf(request.agent)
+    const connections = this.eligibleConnections(sessionId, 'user-questions')
+    if (connections.length === 0) return next()
+
+    let payloadQuestions
+    try {
+      payloadQuestions = JSON.parse(JSON.stringify(request.questions))
+    } catch {
+      return next()
+    }
+    const requestId = `uq-${++this.questionSeq}`
+    const wait = isRecord(request.wait)
+      ? {
+        ...(request.wait.callId === undefined ? {} : { callId: request.wait.callId }),
+        ...(request.wait.timed === undefined ? {} : { timed: request.wait.timed }),
+      }
+      : undefined
+    let callId = typeof wait?.callId === 'string' ? wait.callId : undefined
+    if (callId === undefined) {
+      for (const question of request.questions) {
+        if (typeof question?.intent?.callId === 'string') {
+          callId = question.intent.callId
+          break
+        }
+      }
+    }
+    const timeoutMs = this.options.questionTimeoutMs
+    const createdAt = Date.now()
+    const questionIds = request.questions
+      .map(question => question?.id)
+      .filter(id => typeof id === 'string')
+    const payload = {
+      requestId,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(callId === undefined ? {} : { callId }),
+      ...(wait === undefined ? {} : { wait, timed: wait.timed === true }),
+      questions: payloadQuestions,
+      ...(timeoutMs > 0 ? { expiresAt: createdAt + timeoutMs, timeoutMs } : {}),
+    }
+    try {
+      JSON.stringify(payload)
+    } catch {
+      return next()
+    }
+    if (request.signal?.aborted === true) {
+      return Promise.reject(userQuestionError(
+        'ASK_ABORTED',
+        'ask_user_question was aborted before the user answered',
+      ))
+    }
+
+    return new Promise((resolve, reject) => {
+      const pending = {
+        requestId,
+        sessionId,
+        callId,
+        questionIds,
+        questions: request.questions,
+        connections: new Set(),
+        resolve,
+        reject,
+        timer: undefined,
+        signal: request.signal,
+        onAbort: undefined,
+        settled: false,
+      }
+      this.registerPendingQuestion(pending)
+      if (request.signal !== undefined) {
+        pending.onAbort = () => {
+          this.settleQuestionCancel(
+            pending,
+            'aborted',
+            userQuestionError('ASK_ABORTED', 'ask_user_question was aborted before the user answered'),
+          )
+        }
+        request.signal.addEventListener('abort', pending.onAbort, { once: true })
+      }
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          this.settleQuestionCancel(
+            pending,
+            'timeout',
+            userQuestionError('ASK_CANCELLED', 'ask_user_question timed out waiting for a sideband answer'),
+          )
+        }, timeoutMs)
+        if (typeof pending.timer.unref === 'function') pending.timer.unref()
+      }
+      let sent = 0
+      for (const connection of connections) {
+        if (connection.destroyed || connection.socket.destroyed) continue
+        if (this.sendServerRequest(connection, requestId, 'userQuestions/request', payload)) {
+          pending.connections.add(connection)
+          sent += 1
+        }
+      }
+      if (sent === 0) {
+        this.unregisterPendingQuestion(pending)
+        pending.settled = true
+        const fallback = next()
+        Promise.resolve(fallback).then(resolve, reject)
+      }
+    })
+  }
+
+  /** Send one server-initiated JSON-RPC request. */
+  sendServerRequest(connection, id, method, params) {
+    if (connection.destroyed || connection.socket.destroyed) return false
+    try {
+      connection.send({ jsonrpc: '2.0', id, method, params })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Handle a JSON-RPC response to a sideband userQuestions/request. */
+  handleClientResponse(connection, message) {
+    if (typeof message.id !== 'string') return false
+    const pending = this.pendingQuestions.get(message.id)
+    if (pending === undefined) return false
+    if (!pending.connections.has(connection)) return true
+    if (message.error !== undefined) {
+      this.settleQuestionCancel(
+        pending,
+        'cancelled',
+        userQuestionError('ASK_CANCELLED', 'The sideband client cancelled the question'),
+      )
+      return true
+    }
+    const result = message.result
+    if (isRecord(result) && result.cancelled === true) {
+      this.settleQuestionCancel(
+        pending,
+        'cancelled',
+        userQuestionError('ASK_CANCELLED', 'The user cancelled the question'),
+      )
+      return true
+    }
+    const rawAnswers = isRecord(result) ? result.answers : undefined
+    try {
+      this.settleQuestionAnswer(pending, rawAnswers)
+    } catch {
+      // A malformed response leaves the request pending for another client or
+      // until cancellation/timeout.
+    }
+    return true
+  }
+
+  /** Handle userQuestions/answer (pending request or continued callId). */
+  async handleUserQuestionAnswer(params, connection) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'userQuestions/answer params must be an object')
+    }
+    const pending = this.findPendingQuestion(params)
+    if (pending !== undefined) {
+      if (!pending.connections.has(connection)) {
+        throw new RpcError(ERRORS.NOT_FOUND, 'User question request is not pending for this connection', {
+          code: 'REQUEST_NOT_PENDING',
+        })
+      }
+      this.settleQuestionAnswer(pending, params.answers)
+      return { accepted: true, mode: 'request' }
+    }
+    if (typeof params.requestId === 'string' && params.requestId !== '') {
+      throw new RpcError(ERRORS.NOT_FOUND, 'User question request is not pending', {
+        code: 'REQUEST_NOT_PENDING',
+      })
+    }
+    if (typeof params.callId !== 'string' || params.callId === '') {
+      throw new RpcError(ERRORS.NOT_FOUND, 'User question request is not pending', {
+        code: 'REQUEST_NOT_PENDING',
+      })
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const service = this.requireService('userQuestions', ['answer'], 'user-questions')
+    const agent = getAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    if (!Array.isArray(params.answers)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'answers must be an array', { code: 'BAD_ANSWER' })
+    }
+    let stillContinued
+    try {
+      stillContinued = service.answer(agent, params.callId, { answers: params.answers })
+    } catch (error) {
+      throw mapUserQuestionError(error, ERRORS.INTERNAL)
+    }
+    if (stillContinued === false) {
+      throw new RpcError(ERRORS.NOT_FOUND, 'Continued user question was not found', {
+        code: 'REQUEST_NOT_PENDING',
+      })
+    }
+    return { accepted: true, mode: 'continued', stillContinued: Boolean(stillContinued) }
+  }
+
+  /** Handle userQuestions/cancel. */
+  handleUserQuestionCancel(params, connection) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'userQuestions/cancel params must be an object')
+    }
+    const pending = this.findPendingQuestion(params)
+    if (pending !== undefined) {
+      if (!pending.connections.has(connection)) {
+        throw new RpcError(ERRORS.NOT_FOUND, 'User question request is not pending for this connection', {
+          code: 'REQUEST_NOT_PENDING',
+        })
+      }
+      const reason = typeof params.reason === 'string' && params.reason !== ''
+        ? params.reason
+        : 'cancelled'
+      this.settleQuestionCancel(
+        pending,
+        reason,
+        userQuestionError('ASK_CANCELLED', 'The user cancelled the question'),
+      )
+      return { accepted: true, mode: 'request' }
+    }
+    if (typeof params.callId === 'string' && params.callId !== '') {
+      // Continued calls cannot retract a queued reply; acknowledge dismissal.
+      return { accepted: true, mode: 'continued' }
+    }
+    throw new RpcError(ERRORS.NOT_FOUND, 'User question request is not pending', {
+      code: 'REQUEST_NOT_PENDING',
+    })
+  }
+
+  /** Compute the complete effective permission state for one session. */
+  permissionState(session, sessionId, { requirePermissionService = false } = {}) {
+    let service
+    if (requirePermissionService) {
+      service = this.requireService('permissionPresets', ['current', 'optionOf'], 'permissions')
+    } else {
+      try {
+        service = safeGet(this.ctx, 'permissionPresets')
+      } catch {
+        service = undefined
+      }
+    }
+    const readString = read => {
+      try {
+        const value = read()
+        return typeof value === 'string' && value !== '' ? value : undefined
+      } catch {
+        return undefined
+      }
+    }
+    let current
+    if (service !== undefined && typeof service.current === 'function') {
+      try {
+        current = service.current(session)
+      } catch (error) {
+        if (requirePermissionService) {
+          throw mapCodedError(error, ERRORS.INTERNAL, 'permissionPresets.current failed')
+        }
+      }
+    }
+    const events = sessionEvents(session)
+    if (current === undefined) {
+      current = foldLastEventField(events, 'permission/preset', 'preset')
+    }
+    let option
+    if (service !== undefined && typeof service.optionOf === 'function' && typeof current === 'string') {
+      try {
+        const value = service.optionOf(current)
+        if (isRecord(value)) option = { ...value }
+      } catch {
+        // custom/unknown current may not resolve to an option.
+      }
+    }
+    let resolved
+    if (service !== undefined && typeof service.resolve === 'function'
+      && typeof current === 'string' && current !== 'custom') {
+      try {
+        const value = service.resolve(current)
+        if (isRecord(value)) resolved = value
+      } catch {
+        // Unavailable/reserved presets are not resolved.
+      }
+    }
+    const sandbox = foldLastEventField(events, 'sandbox/mode', 'mode')
+      ?? resolved?.sandbox
+      ?? readString(() => safeGet(this.ctx, 'sandboxPolicy')?.defaultMode)
+      ?? readString(() => safeGet(this.ctx, 'shell')?.sandboxMode)
+    const approval = foldLastEventField(events, 'approval/policy', 'policy')
+      ?? resolved?.approval
+      ?? readString(() => {
+        const service = safeGet(this.ctx, 'approval')
+        return service?.overrideOf?.(session) ?? service?.config?.policy
+      })
+    return {
+      sessionId,
+      ...(typeof current === 'string' ? { current } : {}),
+      ...(option === undefined ? {} : { option }),
+      ...(sandbox === undefined ? {} : { sandbox }),
+      ...(approval === undefined ? {} : { approval }),
+    }
+  }
+
+  /** Handle permissions.catalog / permissions/catalog. */
+  handlePermissionsCatalog(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'permissions.catalog params must be an object')
+    }
+    const service = this.requireService('permissionPresets', ['catalog'], 'permissions')
+    const sessionId = optionalString(params ?? {}, 'sessionId')
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (error) {
+      throw mapCodedError(error, ERRORS.INTERNAL, 'permissionPresets.catalog failed')
+    }
+    if (!isRecord(catalog)) {
+      throw new RpcError(ERRORS.INTERNAL, 'permissionPresets.catalog returned an invalid result')
+    }
+    const result = {
+      options: Array.isArray(catalog.options) ? catalog.options : [],
+      defaultOptions: Array.isArray(catalog.defaultOptions) ? catalog.defaultOptions : [],
+      defaultPreset: catalog.defaultPreset,
+    }
+    if (sessionId !== undefined) {
+      const session = this.requireSession(sessionId)
+      if (typeof service.current !== 'function') {
+        throw featureUnavailable('permissions', ['permissionPresets'])
+      }
+      try {
+        result.current = service.current(session)
+      } catch (error) {
+        throw mapCodedError(error, ERRORS.INTERNAL, 'permissionPresets.current failed')
+      }
+    }
+    return result
+  }
+
+  /** Handle permissions.current / permissions/current. */
+  handlePermissionsCurrent(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'permissions.current params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const session = this.requireSession(sessionId)
+    return this.permissionState(session, sessionId, { requirePermissionService: true })
+  }
+
+  /** Handle permissions.set / permissions/set. */
+  handlePermissionsSet(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'permissions.set params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const preset = requiredString(params, 'preset')
+    const service = this.requireService(
+      'permissionPresets',
+      ['catalog', 'set', 'current', 'optionOf'],
+      'permissions',
+    )
+    const session = this.requireSession(sessionId)
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (error) {
+      throw mapCodedError(error, ERRORS.INTERNAL, 'permissionPresets.catalog failed')
+    }
+    const available = Array.isArray(catalog?.options)
+      ? catalog.options.map(option => option?.value).filter(value => typeof value === 'string')
+      : []
+    if (preset === 'custom' || !available.includes(preset)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, `Unknown or unavailable permission preset: ${preset}`, {
+        code: 'UNKNOWN_PRESET',
+        preset,
+        available,
+      })
+    }
+    try {
+      service.set(session, preset)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/unknown preset|not available|reserved/iu.test(message)) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, message, {
+          code: 'UNKNOWN_PRESET',
+          preset,
+          available,
+        })
+      }
+      throw mapCodedError(error, ERRORS.INTERNAL, 'permissionPresets.set failed')
+    }
+    return this.permissionState(session, sessionId, { requirePermissionService: true })
+  }
+
+  /** permission-presets/catalog-changed is payload-free; read the live catalog. */
+  handlePermissionCatalogChanged() {
+    let catalog
+    try {
+      const service = safeGet(this.ctx, 'permissionPresets')
+      const value = service?.catalog?.()
+      catalog = isRecord(value)
+        ? {
+          options: Array.isArray(value.options) ? value.options : [],
+          defaultOptions: Array.isArray(value.defaultOptions) ? value.defaultOptions : [],
+          defaultPreset: value.defaultPreset,
+        }
+        : { options: [], defaultOptions: [], defaultPreset: null }
+    } catch {
+      catalog = { options: [], defaultOptions: [], defaultPreset: null }
+    }
+    this.broadcast('permissions', undefined, 'permissions/catalog-changed', { catalog })
+  }
+
+  /** Observe approval/request for metadata enrichment; never answer it. */
+  observeApprovalRequest(request, next) {
+    try {
+      if (!this.closed && isRecord(request)) {
+        const session = request.agent?.session
+        const sessionId = sessionIdOf(request.agent) ?? sessionIdOf(session)
+        const approvalId = this.pendingApprovalId(session, request.callId, request.toolName)
+        const requestId = `appr-${++this.approvalSeq}`
+        const params = {
+          requestId,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          toolName: request.toolName,
+          ...(request.callId === undefined ? {} : { callId: String(request.callId) }),
+          ...(approvalId === undefined ? {} : { approvalId }),
+          ...(request.reason === undefined ? {} : { reason: request.reason }),
+          ...(request.displayReason === undefined ? {} : { displayReason: request.displayReason }),
+          options: [
+            { value: 'allowed-once', label: 'Allow once' },
+            { value: 'rejected', label: 'Reject' },
+          ],
+        }
+        this.broadcast('permissions', sessionId, 'approval/request', params)
+      }
+    } catch {
+      // Metadata enrichment is best-effort; never disturb the approval chain.
+    }
+    return next()
+  }
+
+  /** Find the open approval/asked audit id paired with a pending ask. */
+  pendingApprovalId(session, callId, toolName) {
+    const events = sessionEvents(session)
+    const decided = new Set()
+    for (const event of events) {
+      if (event?.type === 'approval/decided' && event.data?.id !== undefined) {
+        decided.add(String(event.data.id))
+      }
+    }
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type !== 'approval/asked' || event.data?.id === undefined) continue
+      if (decided.has(String(event.data.id))) continue
+      if (callId !== undefined && event.data.callId !== undefined) {
+        if (String(event.data.callId) === String(callId)) return String(event.data.id)
+        continue
+      }
+      if (toolName === undefined || event.data.toolName === toolName) return String(event.data.id)
+    }
+    return undefined
+  }
+
+  /** Require the optional jobs registry and attach its event stream. */
+  requireJobs() {
+    const jobs = this.requireService('jobs', ['list', 'get', 'readAt', 'kill'], 'jobs')
+    this.ensureJobsSubscription()
+    return jobs
+  }
+
+  /** Map a DSH JobError to the sideband error model. */
+  mapJobError(error, jobId) {
+    const code = typeof error?.code === 'string' ? error.code : undefined
+    const detail = {
+      ...(code === undefined ? {} : { code }),
+      ...(jobId === undefined ? {} : { jobId }),
+    }
+    if (code === 'JOB_NOT_FOUND' || code === 'JOB_FOREIGN_SESSION' || code === 'JOB_OWNER_NOT_LIVE') {
+      return new RpcError(ERRORS.NOT_FOUND, error?.message ?? 'Job not found', {
+        ...detail,
+        code: code ?? 'JOB_NOT_FOUND',
+      })
+    }
+    if (code === 'JOB_LIMIT_REACHED') {
+      return new RpcError(ERRORS.CONFLICT, error?.message ?? 'Job limit reached', {
+        ...detail,
+        code,
+      })
+    }
+    return new RpcError(ERRORS.INTERNAL, error?.message ?? 'Job operation failed', {
+      ...detail,
+      code: code ?? 'JOB_FAILED',
+    })
+  }
+
+  /** Resolve the fenced caller for a job lookup: explicit id or owning live session. */
+  resolveJobCaller(jobs, sessionId, jobId) {
+    if (sessionId !== undefined) return sessionId
+    let firstError
+    try {
+      jobs.get(jobId, undefined)
+      return undefined
+    } catch (error) {
+      firstError = error
+    }
+    for (const candidate of liveSessionIds(this.ctx)) {
+      try {
+        jobs.get(jobId, candidate)
+        return candidate
+      } catch {
+        // Try the next live owner.
+      }
+    }
+    throw this.mapJobError(firstError ?? { code: 'JOB_NOT_FOUND', message: `Unknown job ${jobId}` }, jobId)
+  }
+
+  /** Handle jobs.list / jobs/list. */
+  handleJobsList(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'jobs.list params must be an object')
+    }
+    const sessionId = optionalString(params ?? {}, 'sessionId')
+    const jobs = this.requireJobs()
+    let result
+    try {
+      if (sessionId !== undefined) {
+        result = jobs.list(sessionId)
+      } else {
+        const byId = new Map()
+        for (const job of jobs.list(undefined) ?? []) {
+          if (job?.id !== undefined) byId.set(String(job.id), job)
+        }
+        for (const candidate of liveSessionIds(this.ctx)) {
+          for (const job of jobs.list(candidate) ?? []) {
+            if (job?.id !== undefined) byId.set(String(job.id), job)
+          }
+        }
+        result = [...byId.values()]
+      }
+    } catch (error) {
+      throw this.mapJobError(error)
+    }
+    return { jobs: Array.isArray(result) ? result : [] }
+  }
+
+  /** Handle jobs.get / jobs/status. */
+  handleJobsGet(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'jobs.get params must be an object')
+    }
+    const jobId = requiredString(params, 'jobId')
+    const sessionId = optionalString(params, 'sessionId')
+    const jobs = this.requireJobs()
+    const caller = this.resolveJobCaller(jobs, sessionId, jobId)
+    try {
+      return { job: jobs.get(jobId, caller) }
+    } catch (error) {
+      throw this.mapJobError(error, jobId)
+    }
+  }
+
+  /** Handle jobs.output / jobs/output using non-consuming readAt only. */
+  handleJobsOutput(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'jobs.output params must be an object')
+    }
+    const jobId = requiredString(params, 'jobId')
+    const sessionId = optionalString(params, 'sessionId')
+    const rawOffset = params.offset !== undefined ? params.offset : params.from
+    const offset = rawOffset === undefined ? 0 : rawOffset
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'offset must be a non-negative safe integer', {
+        code: 'INVALID_OFFSET',
+      })
+    }
+    const jobs = this.requireJobs()
+    const caller = this.resolveJobCaller(jobs, sessionId, jobId)
+    let read
+    let job
+    try {
+      read = jobs.readAt(jobId, offset, caller)
+      job = jobs.get(jobId, caller)
+    } catch (error) {
+      throw this.mapJobError(error, jobId)
+    }
+    return {
+      jobId,
+      chunks: Array.isArray(read?.chunks) ? read.chunks : [],
+      next: typeof read?.next === 'number' ? read.next : 0,
+      lossy: read?.lossy === true,
+      job,
+    }
+  }
+
+  /** Handle jobs.kill / jobs/kill. */
+  handleJobsKill(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'jobs.kill params must be an object')
+    }
+    const jobId = requiredString(params, 'jobId')
+    const sessionId = optionalString(params, 'sessionId')
+    if (params.reason !== undefined && typeof params.reason !== 'string') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'reason must be a string')
+    }
+    const jobs = this.requireJobs()
+    const caller = this.resolveJobCaller(jobs, sessionId, jobId)
+    let outcome
+    try {
+      outcome = jobs.kill(jobId, caller, params.reason)
+    } catch (error) {
+      throw this.mapJobError(error, jobId)
+    }
+    const result = typeof outcome === 'string'
+      ? outcome
+      : typeof outcome?.outcome === 'string'
+        ? outcome.outcome
+        : String(outcome)
+    return { result }
+  }
+
+  /** Forward one live JobRegistry event as jobs/event. */
+  handleJobEvent(event) {
+    if (this.closed || !isRecord(event)) return
+    let sessionId
+    let params
+    if (event.type === 'output') {
+      sessionId = event.owner
+      params = {
+        type: 'output',
+        source: 'registry',
+        jobId: String(event.id),
+        ...(event.owner === undefined ? {} : { owner: event.owner }),
+        total: event.total,
+      }
+    } else if (event.type === 'settled') {
+      sessionId = event.job?.owner
+      params = {
+        type: 'settled',
+        source: 'registry',
+        job: event.job,
+        cause: event.cause,
+        awaited: event.awaited === true,
+      }
+    } else if (
+      event.type === 'registered'
+      || event.type === 'progress'
+      || event.type === 'stopping'
+      || event.type === 'removed'
+    ) {
+      sessionId = event.job?.owner
+      params = { type: event.type, source: 'registry', job: event.job }
+    } else {
+      return
+    }
+    this.broadcast('jobs', sessionId, 'jobs/event', params)
   }
 
   accept(socket) {
@@ -951,6 +2260,7 @@ class Sideband {
       if (this.starting !== undefined) {
         await this.starting.catch(() => {})
       }
+      this.cancelAllPendingQuestions('closed', 'ASK_CANCELLED', 'The sideband is shutting down')
       for (const connection of [...this.connections]) {
         connection.destroy()
       }
