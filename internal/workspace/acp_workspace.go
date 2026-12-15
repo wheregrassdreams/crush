@@ -370,6 +370,10 @@ type ACPWorkspace struct {
 	// reconciliation with ACP committed chunks, keyed by session ID.
 	// Guarded by mu.
 	sidebandSessions map[string]*sidebandSessionState
+	// sidebandQuestionMu guards pendingSidebandQuestions, the in-flight DSH
+	// userQuestions/request prompts awaiting a TUI answer or cancellation.
+	sidebandQuestionMu       sync.Mutex
+	pendingSidebandQuestions map[string]*pendingSidebandQuestion
 
 	closeOnce sync.Once
 }
@@ -1051,6 +1055,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.persistSessionTitles(titles)
 	w.persistHiddenSessions(hidden)
 	w.deleteCachedTranscript(sessionID)
+	w.cancelSidebandQuestionsForSession(sessionID, "session closed")
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
 	case deleteErr != nil:

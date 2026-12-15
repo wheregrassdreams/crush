@@ -96,6 +96,7 @@ func (w *ACPWorkspace) startSideband() {
 // shutdownSideband stops the sideband loop and closes any live connection.
 // Callers cancel w.ctx first so the loop exits promptly.
 func (w *ACPWorkspace) shutdownSideband() {
+	w.cancelAllSidebandQuestions("sideband closed")
 	w.sideband.mu.Lock()
 	c := w.sideband.client
 	w.sideband.client = nil
@@ -122,12 +123,16 @@ func (w *ACPWorkspace) runSideband() {
 			return
 		}
 		opts := sideband.Options{
-			ClientName:     "crush",
-			ClientVersion:  "acp-frontend",
-			Sessions:       []string{"*"},
-			Channels:       []string{"stream", "session"},
-			OnStream:       w.handleSidebandStream,
-			OnSessionEvent: w.handleSidebandSessionEvent,
+			ClientName:        "crush",
+			ClientVersion:     "acp-frontend",
+			RequestedFeatures: []string{"streaming", "session-events", sidebandUserQuestionsFeature},
+			RequiredFeatures:  []string{"streaming", "session-events"},
+			Sessions:          []string{"*"},
+			Channels:          []string{"stream", "session", sidebandUserQuestionsChannel},
+			OnStream:          w.handleSidebandStream,
+			OnSessionEvent:    w.handleSidebandSessionEvent,
+			OnNotification:    w.handleSidebandNotification,
+			OnRequest:         w.handleSidebandRequest,
 		}
 		client, err := sideband.Connect(ctx, opts)
 		if err != nil {
@@ -229,6 +234,7 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 		Scope:  w.capabilityScope(),
 		Reason: reason,
 	})
+	w.cancelAllSidebandQuestions(reason)
 	w.discardAllSidebandDrafts()
 }
 

@@ -67,6 +67,15 @@ type Options struct {
 	// OnSessionEvent is called on the read loop for each session/event
 	// notification.
 	OnSessionEvent func(SessionEventNotification)
+	// OnNotification is called on the read loop for every notification before
+	// typed dispatch. Keep it non-blocking.
+	OnNotification func(method string, params json.RawMessage)
+	// OnRequest handles server-initiated JSON-RPC requests. It runs on its own
+	// goroutine so the read loop never blocks while waiting for a user. The
+	// context is cancelled when the connection closes. Returning a value sends
+	// a JSON-RPC result; returning an *RPCError preserves its code and data;
+	// any other error becomes an internal error.
+	OnRequest func(ctx context.Context, method string, params json.RawMessage) (any, error)
 	// OnDisconnect is called once when the active connection ends, including
 	// on Close.
 	OnDisconnect func(error)
@@ -136,9 +145,12 @@ type connSession struct {
 	nextID       atomic.Uint64
 	writeTimeout time.Duration
 	maxLineBytes int
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func newConnSession(conn net.Conn, opts Options) *connSession {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &connSession{
 		conn:         conn,
 		reader:       bufio.NewReaderSize(conn, readerBufferBytes),
@@ -146,6 +158,8 @@ func newConnSession(conn net.Conn, opts Options) *connSession {
 		done:         make(chan struct{}),
 		writeTimeout: opts.WriteTimeout,
 		maxLineBytes: opts.MaxMessageBytes,
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 }
 
@@ -169,6 +183,9 @@ func (s *connSession) close(err error) {
 		s.mu.Unlock()
 		if s.conn != nil {
 			_ = s.conn.Close()
+		}
+		if s.cancel != nil {
+			s.cancel()
 		}
 		for _, ch := range pending {
 			select {
@@ -404,7 +421,7 @@ func (c *Client) dialAndHandshake(ctx context.Context, ep Endpoint) (*connSessio
 }
 
 func (c *Client) readLoop(s *connSession) {
-	err := s.readLoop(c.dispatchNotification)
+	err := s.readLoop(c.dispatchNotification, c.opts.OnRequest)
 	if err == nil {
 		err = ErrDisconnected
 	} else if !errors.Is(err, ErrClosed) && !errors.Is(err, ErrDisconnected) {
@@ -425,7 +442,7 @@ func (c *Client) readLoop(s *connSession) {
 	}
 }
 
-func (s *connSession) readLoop(dispatch func(method string, params json.RawMessage)) error {
+func (s *connSession) readLoop(dispatch func(method string, params json.RawMessage), onRequest func(context.Context, string, json.RawMessage) (any, error)) error {
 	for {
 		line, err := s.readLine()
 		if err != nil {
@@ -446,9 +463,9 @@ func (s *connSession) readLoop(dispatch func(method string, params json.RawMessa
 		}
 		if envelope.Method != "" {
 			if len(envelope.ID) > 0 && string(envelope.ID) != "null" {
-				// The plugin sends no server-initiated requests. Answer with
-				// method-not-found instead of dropping the reply silently.
-				s.writeErrorResponse(envelope.ID, CodeMethodNotFound, "Method not found: "+envelope.Method)
+				// Server-initiated requests may wait for a user answer, so they
+				// run off the read loop and write their own response when done.
+				go s.handleRequest(envelope, onRequest)
 				continue
 			}
 			if dispatch != nil {
@@ -481,11 +498,37 @@ func (s *connSession) isClosed() bool {
 	return s.closed
 }
 
-func (s *connSession) writeErrorResponse(id json.RawMessage, code int, message string) {
-	payload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"error":   map[string]any{"code": code, "message": message},
+func (s *connSession) writeErrorResponse(id json.RawMessage, code int, message string, data json.RawMessage) {
+	payload := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   struct {
+			Code    int             `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data,omitempty"`
+		} `json:"error"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+	}
+	payload.Error.Code = code
+	payload.Error.Message = message
+	payload.Error.Data = data
+	line, err := json.Marshal(payload)
+	if err == nil {
+		_ = s.writeLine(line)
+	}
+}
+
+func (s *connSession) writeResultResponse(id json.RawMessage, result any) {
+	payload := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
 	}
 	line, err := json.Marshal(payload)
 	if err == nil {
@@ -493,7 +536,49 @@ func (s *connSession) writeErrorResponse(id json.RawMessage, code int, message s
 	}
 }
 
+func (s *connSession) handleRequest(envelope rpcEnvelope, onRequest func(context.Context, string, json.RawMessage) (any, error)) {
+	if onRequest == nil {
+		if !s.isClosed() {
+			s.writeErrorResponse(envelope.ID, CodeMethodNotFound, "Method not found: "+envelope.Method, nil)
+		}
+		return
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := callOnRequest(onRequest, ctx, envelope.Method, envelope.Params)
+	if s.isClosed() {
+		return
+	}
+	if err != nil {
+		var rpcErr *RPCError
+		switch {
+		case errors.As(err, &rpcErr):
+			s.writeErrorResponse(envelope.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			s.writeErrorResponse(envelope.ID, CodeCancelled, err.Error(), nil)
+		default:
+			s.writeErrorResponse(envelope.ID, CodeInternalError, err.Error(), nil)
+		}
+		return
+	}
+	s.writeResultResponse(envelope.ID, result)
+}
+
+func callOnRequest(fn func(context.Context, string, json.RawMessage) (any, error), ctx context.Context, method string, params json.RawMessage) (result any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("sideband: request handler panic: %v", r)
+		}
+	}()
+	return fn(ctx, method, params)
+}
+
 func (c *Client) dispatchNotification(method string, params json.RawMessage) {
+	if c.opts.OnNotification != nil {
+		safeNotification(c.opts.OnNotification, method, params)
+	}
 	switch method {
 	case "assistant/stream":
 		notification, err := DecodeStreamNotification(params)
@@ -534,6 +619,11 @@ func callSessionEvent(fn func(SessionEventNotification), n SessionEventNotificat
 func safeDisconnect(fn func(error), err error) {
 	defer func() { _ = recover() }()
 	fn(err)
+}
+
+func safeNotification(fn func(string, json.RawMessage), method string, params json.RawMessage) {
+	defer func() { _ = recover() }()
+	fn(method, params)
 }
 
 // Close closes the connection, fails pending requests and invokes
@@ -641,6 +731,28 @@ func (c *Client) SubscribeResult() SubscribeResult {
 		res.Cursors = cursors
 	}
 	return res
+}
+
+// Call sends a JSON-RPC request on the active connection and decodes its
+// result into result when non-nil. The request is bounded by the caller's
+// context and Options.RequestTimeout.
+func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	s := c.sess
+	c.mu.Unlock()
+	if s == nil {
+		return ErrDisconnected
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	defer cancel()
+	return s.request(reqCtx, method, params, result)
 }
 
 // Ping sends a ping request and validates the pong. An optional echo value is

@@ -229,9 +229,13 @@ func (w *ACPWorkspace) announceElicitationResolved(p *pendingElicitation) {
 	})
 }
 
-// QuestionAnswer resolves the pending elicitation named by batchID. Invalid
-// or incomplete answers are declined rather than accepted silently.
+// QuestionAnswer resolves the pending elicitation or sideband question named
+// by batchID. Invalid or incomplete elicitation answers are declined rather
+// than accepted silently; invalid sideband answers fail closed as cancelled.
 func (w *ACPWorkspace) QuestionAnswer(batchID string, answers []question.Answer) bool {
+	if w.resolveSidebandQuestionAnswer(batchID, answers) {
+		return true
+	}
 	p := w.takeElicitation(batchID)
 	if p == nil {
 		return false
@@ -256,8 +260,12 @@ func (w *ACPWorkspace) QuestionAnswer(batchID string, answers []question.Answer)
 	return true
 }
 
-// QuestionCancel cancels the pending elicitation named by batchID.
+// QuestionCancel cancels the pending elicitation or sideband question named
+// by batchID.
 func (w *ACPWorkspace) QuestionCancel(batchID string) bool {
+	if w.cancelSidebandQuestion(batchID, "cancelled") {
+		return true
+	}
 	p := w.takeElicitation(batchID)
 	if p == nil {
 		return false
@@ -268,9 +276,12 @@ func (w *ACPWorkspace) QuestionCancel(batchID string) bool {
 	return true
 }
 
-// QuestionDecline explicitly declines the pending elicitation named by
-// batchID.
+// QuestionDecline explicitly declines the pending elicitation or sideband
+// question named by batchID.
 func (w *ACPWorkspace) QuestionDecline(batchID string) bool {
+	if w.cancelSidebandQuestion(batchID, "declined") {
+		return true
+	}
 	p := w.takeElicitation(batchID)
 	if p == nil {
 		return false

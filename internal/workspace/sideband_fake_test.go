@@ -25,9 +25,22 @@ type wsFakeSideband struct {
 	listener      net.Listener
 	conns         chan *wsFakeSidebandConn
 	acceptDone    chan struct{}
+	features      map[string]any
 
 	mu     sync.Mutex
 	closed bool
+}
+
+type wsFakeSidebandRPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+type wsFakeSidebandResponse struct {
+	ID     json.RawMessage
+	Result json.RawMessage
+	Error  *wsFakeSidebandRPCError
 }
 
 type wsFakeSidebandConn struct {
@@ -39,11 +52,45 @@ type wsFakeSidebandConn struct {
 	subOnce      sync.Once
 	closedCh     chan struct{}
 	closeOnce    sync.Once
+	responses    chan wsFakeSidebandResponse
+
+	stateMu        sync.Mutex
+	requested      []string
+	subscribed     []string
+	subscribedSess []string
+}
+
+func defaultWSFakeFeatures() map[string]any {
+	return map[string]any{
+		"streaming":      map[string]any{"version": 1, "state": "ready", "methods": []string{"assistant/stream"}},
+		"session-events": map[string]any{"version": 1, "state": "ready", "methods": []string{"session/event"}},
+		"user-questions": map[string]any{
+			"version": 1,
+			"state":   "ready",
+			"methods": []string{
+				"userQuestions/request",
+				"userQuestions/answer",
+				"userQuestions/cancel",
+				"userQuestions/resolved",
+				"userQuestions/cancelled",
+			},
+			"services":          []string{"userQuestions"},
+			"servicesAvailable": true,
+		},
+	}
 }
 
 func startWSFakeSideband(t *testing.T) *wsFakeSideband {
 	t.Helper()
+	return startWSFakeSidebandWithFeatures(t, nil)
+}
+
+func startWSFakeSidebandWithFeatures(t *testing.T, features map[string]any) *wsFakeSideband {
+	t.Helper()
 	dir := t.TempDir()
+	if features == nil {
+		features = defaultWSFakeFeatures()
+	}
 	s := &wsFakeSideband{
 		t:             t,
 		token:         "workspace-sideband-token",
@@ -51,6 +98,7 @@ func startWSFakeSideband(t *testing.T) *wsFakeSideband {
 		discoveryPath: filepath.Join(dir, "dsh-acp-completion.json"),
 		conns:         make(chan *wsFakeSidebandConn, 16),
 		acceptDone:    make(chan struct{}),
+		features:      features,
 	}
 	ln, err := net.Listen("unix", s.socketPath)
 	require.NoError(t, err)
@@ -88,6 +136,7 @@ func (s *wsFakeSideband) acceptLoop() {
 			conn:         conn,
 			subscribedCh: make(chan struct{}),
 			closedCh:     make(chan struct{}),
+			responses:    make(chan wsFakeSidebandResponse, 32),
 		}
 		s.mu.Lock()
 		if s.closed {
@@ -164,6 +213,38 @@ func (c *wsFakeSidebandConn) notify(method string, params any) error {
 	})
 }
 
+func (c *wsFakeSidebandConn) sendRequest(id any, method string, params any) error {
+	return c.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (c *wsFakeSidebandConn) waitResponse(t *testing.T) wsFakeSidebandResponse {
+	t.Helper()
+	select {
+	case resp := <-c.responses:
+		return resp
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sideband client response")
+		return wsFakeSidebandResponse{}
+	}
+}
+
+func (c *wsFakeSidebandConn) initRequestedFeatures() []string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return append([]string(nil), c.requested...)
+}
+
+func (c *wsFakeSidebandConn) subscribeChannels() []string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return append([]string(nil), c.subscribed...)
+}
+
 func (c *wsFakeSidebandConn) serve() {
 	defer c.close()
 	reader := bufio.NewReader(c.conn)
@@ -177,11 +258,22 @@ func (c *wsFakeSidebandConn) serve() {
 			continue
 		}
 		var env struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
+			ID     json.RawMessage         `json:"id"`
+			Method string                  `json:"method"`
+			Params json.RawMessage         `json:"params"`
+			Result json.RawMessage         `json:"result"`
+			Error  *wsFakeSidebandRPCError `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+		if env.Method == "" {
+			if len(env.ID) > 0 && string(env.ID) != "null" {
+				select {
+				case c.responses <- wsFakeSidebandResponse{ID: env.ID, Result: env.Result, Error: env.Error}:
+				default:
+				}
+			}
 			continue
 		}
 		switch env.Method {
@@ -192,6 +284,7 @@ func (c *wsFakeSidebandConn) serve() {
 					Scheme string `json:"scheme"`
 					Token  string `json:"token"`
 				} `json:"auth"`
+				RequestedFeatures []string `json:"requestedFeatures"`
 			}
 			_ = json.Unmarshal(env.Params, &p)
 			if p.Auth.Scheme != "bearer" || p.Auth.Token != c.server.token {
@@ -202,9 +295,29 @@ func (c *wsFakeSidebandConn) serve() {
 				})
 				return
 			}
-			features := map[string]any{
-				"streaming":      map[string]any{"version": 1, "state": "ready", "methods": []string{"assistant/stream"}},
-				"session-events": map[string]any{"version": 1, "state": "ready", "methods": []string{"session/event"}},
+			c.stateMu.Lock()
+			c.requested = append([]string(nil), p.RequestedFeatures...)
+			c.stateMu.Unlock()
+			features := make(map[string]any, len(c.server.features))
+			ready := make([]string, 0, len(c.server.features))
+			for name, feat := range c.server.features {
+				features[name] = feat
+				if entry, ok := feat.(map[string]any); ok && entry["state"] == "ready" {
+					ready = append(ready, name)
+				}
+			}
+			negotiated := ready
+			if len(p.RequestedFeatures) > 0 {
+				wanted := make(map[string]bool, len(p.RequestedFeatures))
+				for _, name := range p.RequestedFeatures {
+					wanted[name] = true
+				}
+				negotiated = make([]string, 0, len(ready))
+				for _, name := range ready {
+					if wanted[name] {
+						negotiated = append(negotiated, name)
+					}
+				}
 			}
 			_ = c.send(map[string]any{
 				"jsonrpc": "2.0",
@@ -213,18 +326,33 @@ func (c *wsFakeSidebandConn) serve() {
 					"protocolVersion":    1,
 					"server":             map[string]any{"name": "@local/dsh-acp-completion", "version": "0.1.0"},
 					"authenticated":      true,
-					"negotiatedFeatures": []string{"streaming", "session-events"},
+					"negotiatedFeatures": negotiated,
 					"features":           features,
 				},
 			})
 		case "subscribe":
+			var p struct {
+				Sessions []string `json:"sessions"`
+				Channels []string `json:"channels"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			if len(p.Sessions) == 0 {
+				p.Sessions = []string{"*"}
+			}
+			if len(p.Channels) == 0 {
+				p.Channels = []string{"stream", "session"}
+			}
+			c.stateMu.Lock()
+			c.subscribed = append([]string(nil), p.Channels...)
+			c.subscribedSess = append([]string(nil), p.Sessions...)
+			c.stateMu.Unlock()
 			_ = c.send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      env.ID,
 				"result": map[string]any{
 					"subscriptionId": "sub-1",
-					"sessions":       []string{"*"},
-					"channels":       []string{"stream", "session"},
+					"sessions":       p.Sessions,
+					"channels":       p.Channels,
 				},
 			})
 			c.subOnce.Do(func() { close(c.subscribedCh) })

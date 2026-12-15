@@ -223,6 +223,7 @@ type fakeConn struct {
 	subOnce      sync.Once
 	closedCh     chan struct{}
 	closeOnce    sync.Once
+	responses    chan rpcEnvelope
 
 	mu          sync.Mutex
 	initialized bool
@@ -236,6 +237,7 @@ func newFakeConn(server *fakeServer, conn net.Conn) *fakeConn {
 		initCh:       make(chan struct{}),
 		subscribedCh: make(chan struct{}),
 		closedCh:     make(chan struct{}),
+		responses:    make(chan rpcEnvelope, 32),
 	}
 }
 
@@ -293,6 +295,26 @@ func (c *fakeConn) push(method string, params any) error {
 	})
 }
 
+func (c *fakeConn) sendRequest(id any, method string, params any) error {
+	return c.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (c *fakeConn) waitResponse(t *testing.T) rpcEnvelope {
+	t.Helper()
+	select {
+	case env := <-c.responses:
+		return env
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for client response")
+		return rpcEnvelope{}
+	}
+}
+
 func (c *fakeConn) sendResult(id json.RawMessage, result any) {
 	_ = c.send(map[string]any{
 		"jsonrpc": "2.0",
@@ -330,6 +352,12 @@ func (c *fakeConn) serve() {
 			continue
 		}
 		if env.Method == "" {
+			if len(env.ID) > 0 && string(env.ID) != "null" {
+				select {
+				case c.responses <- env:
+				default:
+				}
+			}
 			continue
 		}
 		if env.Method == "initialize" {
