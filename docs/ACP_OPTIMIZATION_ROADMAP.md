@@ -1,6 +1,6 @@
 # ACP frontend optimization roadmap
 
-Status: living document. Last updated 2026-12-14.
+Status: living document. Last updated 2026-12-15.
 
 This schedules the remaining work after the ACP-only cutover and the first
 round of real DSH use. It is ordered by user-visible correctness first, then
@@ -99,6 +99,10 @@ P0-7) are the highest-leverage step and unblock the rest.
 | P1-7 | Block menu completion | S | message actions | Add Maximize for long blocks; keep copy snapshot semantics documented. |
 | P1-8 | Composer pointer polish | S | mouse router | Attachment chips hover/tooltip; textarea double/triple click and drag edge auto-scroll. |
 
+P1-5 landed on `acp-frontend` (`4814ff154`): sidebar Agents child rows are
+hoverable and openable. The in-progress compaction spinner also animates
+(`4da1ff2bd`).
+
 ### P2 — product depth
 
 | ID | Item | Effort | Depends on | Acceptance |
@@ -114,9 +118,13 @@ P0-7) are the highest-leverage step and unblock the rest.
 
 ### Planned adapter slices
 
-Planned, not in flight; IDs continue the numbering above and map one-to-one to
-the implementation sequence in
+IDs continue the numbering above and map one-to-one to the implementation
+sequence in
 [ACP_AGENT_ADAPTERS.md](ACP_AGENT_ADAPTERS.md#implementation-sequence).
+
+Status (2026-12-15): P0-6 (`14c6c8778`), P0-7 (`214b84f7b`), P1-9
+(`c10e9c75e`), and P1-10 (`71cc498d2`, `b23cf968d`, `d07931c6d`) have landed
+on `acp-frontend`. P2-9 remains open.
 
 | ID | Item | Effort | Depends on | Acceptance |
 | --- | --- | --- | --- | --- |
@@ -295,8 +303,8 @@ Dates are targets, not commitments. Each row is one integration batch.
 | Dec 21 | Polish | P2-3, P2-4, P2-5 | Failure expansion, priorities, terminal title. |
 | Dec 22 | Frontier | P2-6, P2-7, P2-8 | Bang warnings, searchable help, unified `@`. |
 
-The planned adapter slices (P0-6, P0-7, P1-9, P1-10, P2-9) have no window
-yet; P0-6 and P0-7 slot in once the Dec 19 batch frees capacity.
+Of the adapter slices, P0-6, P0-7, P1-9, and P1-10 have landed; P2-9 has no
+window yet.
 
 If capacity is short, drop in this order: P2-8, P2-7, P2-2, P2-1.
 

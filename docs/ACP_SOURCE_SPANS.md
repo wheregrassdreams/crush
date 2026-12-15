@@ -1,7 +1,7 @@
 # Exact partial-copy source spans
 
-Status: implemented on `refactor/source-spans` (vertical slice). Last updated
-2026-12-14.
+Status: landed on `acp-frontend` at `5e907fd4b` (vertical slice). Last updated
+2026-12-15.
 
 ## Problem
 

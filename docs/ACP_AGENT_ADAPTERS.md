@@ -1,6 +1,6 @@
 # ACP agent adapters: Orca, t3code, and our design direction
 
-Status: research note and design direction. Last updated 2026-12-14.
+Status: research note and design direction. Last updated 2026-12-15.
 Companion to [ACP_FRONTEND.md](ACP_FRONTEND.md) (target layering) and
 [ACP_OPTIMIZATION_ROADMAP.md](ACP_OPTIMIZATION_ROADMAP.md) (scheduling).
 
@@ -222,6 +222,12 @@ copy" rather than implying agent history.
 ## Implementation sequence
 
 The first two slices are deliberately small and unblock the rest.
+
+Status (2026-12-15): slices 1–4 have landed on `acp-frontend`: P0-6 capability
+set with provenance (`14c6c8778`), P0-7 action-to-strategy policy table
+(`214b84f7b`), P1-9 flavor layer responsibilities (`c10e9c75e`), and P1-10
+single event/item fold (`71cc498d2`, `b23cf968d`, `d07931c6d`). Slice 5
+(P2-9 client-hosted MCP tools) remains open.
 
 | # | Slice | Roadmap | Exit |
 | --- | --- | --- | --- |
