@@ -375,6 +375,13 @@ type ACPWorkspace struct {
 	sidebandQuestionMu       sync.Mutex
 	pendingSidebandQuestions map[string]*pendingSidebandQuestion
 
+	// sidebandCommandsMu guards the cached sideband-advertised command lists
+	// and their refresh generations.
+	sidebandCommandsMu       sync.Mutex
+	sidebandCommands         map[string][]AgentCommand
+	sidebandCommandsObserved map[string]bool
+	sidebandCommandsGen      map[string]uint64
+
 	closeOnce sync.Once
 }
 
@@ -784,6 +791,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	go w.pump(id)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
 	w.emitMCPWarnings(id, warnings)
+	w.requestSidebandCommandsRefresh(id)
 	return sess, nil
 }
 
@@ -1056,6 +1064,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.persistHiddenSessions(hidden)
 	w.deleteCachedTranscript(sessionID)
 	w.cancelSidebandQuestionsForSession(sessionID, "session closed")
+	w.forgetSidebandCommands(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
 	case deleteErr != nil:
@@ -1088,6 +1097,7 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.mu.Lock()
 	w.current = sessionID
 	w.mu.Unlock()
+	w.requestSidebandCommandsRefresh(sessionID)
 	return nil
 }
 
@@ -2932,12 +2942,14 @@ func (w *ACPWorkspace) applySessionInfo(sessionID string, update *acpsdk.Session
 	}
 }
 
-// Commands returns the commands the agent advertised for a session, in
-// advertisement order.
+// Commands returns the commands advertised for a session, merging ACP
+// available_commands_update entries with sideband commands without duplicates.
 func (w *ACPWorkspace) Commands(sessionID string) []AgentCommand {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	return append([]AgentCommand(nil), w.commands[sessionID]...)
+	acp := append([]AgentCommand(nil), w.commands[sessionID]...)
+	w.mu.Unlock()
+	sideband := w.SidebandCommands(sessionID)
+	return mergeCommands(acp, sideband)
 }
 
 // applyAvailableCommands stores one complete command list. The update is a
@@ -3645,11 +3657,13 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.warnResumeAsNew(sessionID)
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
+		w.requestSidebandCommandsRefresh(sessionID)
 		return nil
 	}
 	if io == nil {
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
+		w.requestSidebandCommandsRefresh(sessionID)
 		return nil
 	}
 	w.replay[sessionID] = false
@@ -3708,6 +3722,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		}
 		go w.pump(sessionID)
 		w.emitMCPWarnings(sessionID, warnings)
+		w.requestSidebandCommandsRefresh(sessionID)
 		return nil
 	}
 
@@ -3755,6 +3770,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 
 	go w.pump(sessionID)
 	w.emitMCPWarnings(sessionID, warnings)
+	w.requestSidebandCommandsRefresh(sessionID)
 	return nil
 }
 

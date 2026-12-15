@@ -1805,6 +1805,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chat.AppendMessages(item)
 			m.chat.ScrollToBottom()
 		}
+	case sidebandCommandResultMsg:
+		cmds = append(cmds, m.handleSidebandCommandResult(msg)...)
 	case configOptionSetMsg:
 		if msg.err != nil {
 			cmds = append(cmds, util.ReportError(msg.err))
@@ -3194,6 +3196,21 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				// it; other slash commands keep their normal route.
 				if cmd, ok := m.handleAgentCommand(value); ok {
 					if reset := m.resetComposerDraft(prevHeight, false); reset != nil {
+						cmds = append(cmds, reset)
+					}
+					m.randomizePlaceholders()
+					m.historyReset()
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					return tea.Batch(cmds...)
+				}
+
+				// A slash line matching a sideband-advertised command runs
+				// through commands.execute instead of session/prompt. Unknown
+				// slash text falls through to the normal prompt path.
+				if cmd, ok := m.handleSidebandCommand(value); ok {
+					if reset := m.resetComposerDraft(prevHeight, true); reset != nil {
 						cmds = append(cmds, reset)
 					}
 					m.randomizePlaceholders()

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sort"
@@ -122,19 +123,7 @@ func (w *ACPWorkspace) runSideband() {
 		if ctx.Err() != nil {
 			return
 		}
-		opts := sideband.Options{
-			ClientName:        "crush",
-			ClientVersion:     "acp-frontend",
-			RequestedFeatures: []string{"streaming", "session-events", sidebandUserQuestionsFeature},
-			RequiredFeatures:  []string{"streaming", "session-events"},
-			Sessions:          []string{"*"},
-			Channels:          []string{"stream", "session", sidebandUserQuestionsChannel},
-			OnStream:          w.handleSidebandStream,
-			OnSessionEvent:    w.handleSidebandSessionEvent,
-			OnNotification:    w.handleSidebandNotification,
-			OnRequest:         w.handleSidebandRequest,
-		}
-		client, err := sideband.Connect(ctx, opts)
+		client, err := connectSidebandWithFallback(ctx, w)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -183,6 +172,79 @@ func (w *ACPWorkspace) runSideband() {
 	}
 }
 
+// connectSidebandWithFallback connects with the optional feature channels and,
+// when an older server rejects unknown channels, retries with the supported
+// subset so core streaming and session events keep working.
+func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideband.Client, error) {
+	channels := []string{
+		"stream",
+		"session",
+		sidebandCommandsChannel,
+		sidebandUserQuestionsChannel,
+	}
+	for {
+		opts := sideband.Options{
+			ClientName:        "crush",
+			ClientVersion:     "acp-frontend",
+			RequestedFeatures: []string{"streaming", "session-events", sidebandCommandsFeature, sidebandUserQuestionsFeature},
+			RequiredFeatures:  []string{"streaming", "session-events"},
+			Sessions:          []string{"*"},
+			Channels:          channels,
+			OnStream:          w.handleSidebandStream,
+			OnSessionEvent:    w.handleSidebandSessionEvent,
+			OnNotification:    w.handleSidebandNotification,
+			OnRequest:         w.handleSidebandRequest,
+		}
+		client, err := sideband.Connect(ctx, opts)
+		if err == nil {
+			return client, nil
+		}
+		fallback, ok := sidebandFallbackChannels(err, channels)
+		if !ok {
+			return nil, err
+		}
+		slog.Debug("Sideband rejected optional channels; retrying with supported channels",
+			"channels", fallback, "error", err)
+		channels = fallback
+	}
+}
+
+// sidebandFallbackChannels computes the supported channel subset after a
+// subscribe validation error. Older servers reject channels they do not
+// know with -32602 and may advertise the supported set in error data.
+func sidebandFallbackChannels(err error, channels []string) ([]string, bool) {
+	var rpcErr *sideband.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != sideband.CodeInvalidParams {
+		return nil, false
+	}
+	var payload struct {
+		Supported []string `json:"supported"`
+	}
+	_ = json.Unmarshal(rpcErr.Data, &payload)
+	var next []string
+	if len(payload.Supported) > 0 {
+		supported := make(map[string]bool, len(payload.Supported))
+		for _, channel := range payload.Supported {
+			supported[channel] = true
+		}
+		for _, channel := range channels {
+			if supported[channel] {
+				next = append(next, channel)
+			}
+		}
+	} else {
+		for _, channel := range channels {
+			if channel == "stream" || channel == "session" {
+				next = append(next, channel)
+			}
+		}
+	}
+	if len(next) == 0 || len(next) >= len(channels) {
+		return nil, false
+	}
+	return next, true
+}
+
 func sidebandNextBackoff(current time.Duration) time.Duration {
 	next := current * 2
 	if next > sidebandMaxBackoff {
@@ -220,11 +282,17 @@ func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
 		Scope:  w.capabilityScope(),
 		Reason: reason,
 	})
+	if sidebandClientFeatureAvailable(client, sidebandCommandsFeature) {
+		go w.refreshLoadedSidebandCommands()
+	} else {
+		w.clearSidebandCommands()
+	}
 }
 
 func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 	w.sideband.mu.Lock()
-	if w.sideband.client == client {
+	matched := w.sideband.client == client
+	if matched {
 		w.sideband.client = nil
 	}
 	w.sideband.mu.Unlock()
@@ -234,6 +302,9 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 		Scope:  w.capabilityScope(),
 		Reason: reason,
 	})
+	if matched {
+		w.clearSidebandCommands()
+	}
 	w.cancelAllSidebandQuestions(reason)
 	w.discardAllSidebandDrafts()
 }

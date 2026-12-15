@@ -37,5 +37,13 @@ func (m *UI) compactConversation() tea.Cmd {
 	if strategy.Kind != workspace.StrategyCompactCommand || strategy.Command == "" {
 		return util.ReportWarn("The connected agent does not expose a compaction command.")
 	}
-	return m.insertAgentCommand("/" + strategy.Command + " ")
+	line := "/" + strategy.Command
+	// A sideband-advertised compact command is executable immediately through
+	// commands.execute. ACP-advertised commands stay inserted into the
+	// composer because the agent owns their execution.
+	if host, ok := m.com.Workspace.(workspace.SidebandCommandHost); ok &&
+		matchesSidebandCommand(host.SidebandCommands(sessionID), strategy.Command) {
+		return m.executeSidebandCommand(host, sessionID, line)
+	}
+	return m.insertAgentCommand(line + " ")
 }

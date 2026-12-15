@@ -122,6 +122,12 @@ func (w *ACPWorkspace) SidebandFeatureAvailable(feature string) bool {
 	w.sideband.mu.Lock()
 	client := w.sideband.client
 	w.sideband.mu.Unlock()
+	return sidebandClientFeatureAvailable(client, feature)
+}
+
+// sidebandClientFeatureAvailable checks handshake negotiation and, for
+// features driven by a notification channel, that the channel is subscribed.
+func sidebandClientFeatureAvailable(client *sideband.Client, feature string) bool {
 	if client == nil {
 		return false
 	}
@@ -140,16 +146,21 @@ func (w *ACPWorkspace) SidebandFeatureAvailable(feature string) bool {
 	if !negotiated {
 		return false
 	}
-	if feature == sidebandUserQuestionsFeature {
+	channel := ""
+	switch feature {
+	case sidebandUserQuestionsFeature:
+		channel = sidebandUserQuestionsChannel
+	case sidebandCommandsFeature:
+		channel = sidebandCommandsChannel
+	}
+	if channel != "" {
 		sub := client.SubscribeResult()
-		subscribed := false
-		for _, channel := range sub.Channels {
-			if channel == sidebandUserQuestionsChannel {
-				subscribed = true
-				break
+		for _, subscribed := range sub.Channels {
+			if subscribed == channel {
+				return true
 			}
 		}
-		return subscribed
+		return false
 	}
 	return true
 }
@@ -187,6 +198,8 @@ func (w *ACPWorkspace) handleSidebandRequest(ctx context.Context, method string,
 // pending question. It never double-resolves a batch already answered locally.
 func (w *ACPWorkspace) handleSidebandNotification(method string, params json.RawMessage) {
 	switch method {
+	case sidebandCommandsChangedMethod:
+		w.handleSidebandCommandsChanged()
 	case sidebandUserQuestionsResolvedMethod, sidebandUserQuestionsCancelledMethod:
 		var notification sidebandUserQuestionNotification
 		if err := json.Unmarshal(params, &notification); err != nil || notification.RequestID == "" {

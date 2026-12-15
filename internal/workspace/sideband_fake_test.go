@@ -27,8 +27,23 @@ type wsFakeSideband struct {
 	acceptDone    chan struct{}
 	features      map[string]any
 
+	// strictChannels simulates an older server that rejects channels for
+	// features it does not advertise.
+	strictChannels bool
+
+	commandMu         sync.Mutex
+	commandsBySession map[string][]map[string]any
+	commandExec       func(sessionID, line string) (map[string]any, *wsFakeSidebandRPCError)
+	commandLists      chan string
+	commandExecutes   chan wsFakeCommandExecute
+
 	mu     sync.Mutex
 	closed bool
+}
+
+type wsFakeCommandExecute struct {
+	SessionID string
+	Line      string
 }
 
 type wsFakeSidebandRPCError struct {
@@ -64,6 +79,13 @@ func defaultWSFakeFeatures() map[string]any {
 	return map[string]any{
 		"streaming":      map[string]any{"version": 1, "state": "ready", "methods": []string{"assistant/stream"}},
 		"session-events": map[string]any{"version": 1, "state": "ready", "methods": []string{"session/event"}},
+		"commands": map[string]any{
+			"version":           1,
+			"state":             "ready",
+			"methods":           []string{"commands.list", "commands.execute", "commands/changed"},
+			"services":          []string{"commands"},
+			"servicesAvailable": true,
+		},
 		"user-questions": map[string]any{
 			"version": 1,
 			"state":   "ready",
@@ -92,13 +114,16 @@ func startWSFakeSidebandWithFeatures(t *testing.T, features map[string]any) *wsF
 		features = defaultWSFakeFeatures()
 	}
 	s := &wsFakeSideband{
-		t:             t,
-		token:         "workspace-sideband-token",
-		socketPath:    filepath.Join(dir, "sideband.sock"),
-		discoveryPath: filepath.Join(dir, "dsh-acp-completion.json"),
-		conns:         make(chan *wsFakeSidebandConn, 16),
-		acceptDone:    make(chan struct{}),
-		features:      features,
+		t:                 t,
+		token:             "workspace-sideband-token",
+		socketPath:        filepath.Join(dir, "sideband.sock"),
+		discoveryPath:     filepath.Join(dir, "dsh-acp-completion.json"),
+		conns:             make(chan *wsFakeSidebandConn, 16),
+		acceptDone:        make(chan struct{}),
+		features:          features,
+		commandsBySession: make(map[string][]map[string]any),
+		commandLists:      make(chan string, 64),
+		commandExecutes:   make(chan wsFakeCommandExecute, 64),
 	}
 	ln, err := net.Listen("unix", s.socketPath)
 	require.NoError(t, err)
@@ -174,6 +199,81 @@ func (s *wsFakeSideband) waitConn(t *testing.T) *wsFakeSidebandConn {
 		t.Fatal("timed out waiting for sideband connection")
 		return nil
 	}
+}
+
+// supportedChannels mirrors the plugin channel-to-feature mapping for the
+// strict compatibility mode.
+func (s *wsFakeSideband) supportedChannels() []string {
+	featuresForChannel := map[string]string{
+		"stream":         "streaming",
+		"session":        "session-events",
+		"commands":       "commands",
+		"user-questions": "user-questions",
+		"permissions":    "permissions",
+		"jobs":           "jobs",
+	}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs"}
+	var supported []string
+	for _, channel := range order {
+		feature, ok := s.features[featuresForChannel[channel]]
+		if !ok {
+			continue
+		}
+		if entry, ok := feature.(map[string]any); ok && entry["state"] == "ready" {
+			supported = append(supported, channel)
+		}
+	}
+	return supported
+}
+
+func (s *wsFakeSideband) setCommands(sessionID string, cmds []map[string]any) {
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
+	s.commandsBySession[sessionID] = cmds
+}
+
+func (s *wsFakeSideband) commandsFor(sessionID string) []map[string]any {
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
+	return append([]map[string]any(nil), s.commandsBySession[sessionID]...)
+}
+
+func (s *wsFakeSideband) setCommandExecute(fn func(sessionID, line string) (map[string]any, *wsFakeSidebandRPCError)) {
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
+	s.commandExec = fn
+}
+
+func (s *wsFakeSideband) commandExecFn() func(sessionID, line string) (map[string]any, *wsFakeSidebandRPCError) {
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
+	return s.commandExec
+}
+
+func (s *wsFakeSideband) waitCommandList(t *testing.T) string {
+	t.Helper()
+	select {
+	case sessionID := <-s.commandLists:
+		return sessionID
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for commands.list")
+		return ""
+	}
+}
+
+func (s *wsFakeSideband) waitCommandExecute(t *testing.T) wsFakeCommandExecute {
+	t.Helper()
+	select {
+	case req := <-s.commandExecutes:
+		return req
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for commands.execute")
+		return wsFakeCommandExecute{}
+	}
+}
+
+func (c *wsFakeSidebandConn) pushCommandsChanged() error {
+	return c.notify("commands/changed", map[string]any{})
 }
 
 func (c *wsFakeSidebandConn) close() {
@@ -342,6 +442,31 @@ func (c *wsFakeSidebandConn) serve() {
 			if len(p.Channels) == 0 {
 				p.Channels = []string{"stream", "session"}
 			}
+			if c.server.strictChannels {
+				supported := c.server.supportedChannels()
+				allowed := make(map[string]bool, len(supported))
+				for _, channel := range supported {
+					allowed[channel] = true
+				}
+				var unsupported []string
+				for _, channel := range p.Channels {
+					if !allowed[channel] {
+						unsupported = append(unsupported, channel)
+					}
+				}
+				if len(unsupported) > 0 {
+					_ = c.send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      env.ID,
+						"error": map[string]any{
+							"code":    -32602,
+							"message": "Unsupported channel(s): " + strings.Join(unsupported, ", "),
+							"data":    map[string]any{"supported": supported},
+						},
+					})
+					continue
+				}
+			}
 			c.stateMu.Lock()
 			c.subscribed = append([]string(nil), p.Channels...)
 			c.subscribedSess = append([]string(nil), p.Sessions...)
@@ -361,6 +486,61 @@ func (c *wsFakeSidebandConn) serve() {
 				"jsonrpc": "2.0",
 				"id":      env.ID,
 				"result":  map[string]any{"pong": true, "protocolVersion": 1, "serverTime": time.Now().UnixMilli()},
+			})
+		case "commands.list", "commands/list":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			select {
+			case c.server.commandLists <- p.SessionID:
+			default:
+			}
+			cmds := c.server.commandsFor(p.SessionID)
+			if cmds == nil {
+				cmds = []map[string]any{}
+			}
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{"sessionId": p.SessionID, "commands": cmds},
+			})
+		case "commands.execute", "commands/execute":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				Line      string `json:"line"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			select {
+			case c.server.commandExecutes <- wsFakeCommandExecute{SessionID: p.SessionID, Line: p.Line}:
+			default:
+			}
+			fn := c.server.commandExecFn()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"matched":   true,
+						"commandId": "cmd-fake",
+						"result":    map[string]any{"kind": "success", "text": "ok"},
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID, p.Line)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"error":   map[string]any{"code": rpcErr.Code, "message": rpcErr.Message, "data": rpcErr.Data},
+				})
+				continue
+			}
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  result,
 			})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {

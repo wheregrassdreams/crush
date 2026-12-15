@@ -273,20 +273,35 @@ func (w *ACPWorkspace) checkRequirements(strategy Strategy, sessionID, failure s
 // verbatim, whether the command list was observed, and whether it matched.
 func (w *ACPWorkspace) lookupAgentCommand(sessionID, command string) (string, bool, bool) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if sessionID == "" {
 		sessionID = w.current
 	}
 	if sessionID != "" {
-		cmds, observed := w.commands[sessionID]
-		name, ok := matchAgentCommand(cmds, command)
-		return name, observed, ok
+		acp, observed := w.commands[sessionID]
+		acpCopy := append([]AgentCommand(nil), acp...)
+		w.mu.Unlock()
+		sideband, sidebandObserved := w.sidebandCommandsFor(sessionID)
+		name, ok := matchAgentCommand(mergeCommands(acpCopy, sideband), command)
+		return name, observed || sidebandObserved, ok
 	}
-	if len(w.commands) == 0 {
+	acpSessions := make(map[string][]AgentCommand, len(w.commands))
+	for id, cmds := range w.commands {
+		acpSessions[id] = append([]AgentCommand(nil), cmds...)
+	}
+	w.mu.Unlock()
+	sidebandSessions := w.sidebandCommandsSnapshotMap()
+	if len(acpSessions) == 0 && len(sidebandSessions) == 0 {
 		return "", false, false
 	}
-	for _, cmds := range w.commands {
+	for id, cmds := range acpSessions {
+		if name, ok := matchAgentCommand(mergeCommands(cmds, sidebandSessions[id]), command); ok {
+			return name, true, true
+		}
+	}
+	for id, cmds := range sidebandSessions {
+		if _, seen := acpSessions[id]; seen {
+			continue
+		}
 		if name, ok := matchAgentCommand(cmds, command); ok {
 			return name, true, true
 		}
