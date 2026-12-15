@@ -136,9 +136,12 @@ func TestWorkspaceSidebandSubagentsListUpdateTranscriptAndMerge(t *testing.T) {
 				"events": []any{
 					map[string]any{
 						"type": "user/message", "seq": 1, "time": time.Now().UnixMilli(),
-						"data": map[string]any{"message": map[string]any{
-							"content": []any{map[string]any{"type": "text", "text": "Find the parser"}},
-						}},
+						"data": map[string]any{
+							"source": map[string]any{"kind": "user"},
+							"message": map[string]any{
+								"content": []any{map[string]any{"type": "text", "text": "Find the parser"}},
+							},
+						},
 					},
 					map[string]any{
 						"type": "assistant/message", "seq": 2, "time": time.Now().UnixMilli(),

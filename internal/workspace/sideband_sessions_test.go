@@ -415,6 +415,7 @@ func sampleTranscriptEvents() []map[string]any {
 		transcriptEventMap("user/message", 0, map[string]any{
 			"id":      "u1",
 			"role":    "user",
+			"source":  map[string]any{"kind": "user"},
 			"content": []map[string]any{{"type": "text", "text": "Hello"}},
 		}),
 		transcriptEventMap("assistant/message", 1, map[string]any{
@@ -624,6 +625,7 @@ func TestWorkspaceSidebandTranscriptErrorFallsBackAndPages(t *testing.T) {
 					"events": []map[string]any{
 						transcriptEventMap("user/message", 2, map[string]any{
 							"id": "u2", "role": "user",
+							"source":  map[string]any{"kind": "user"},
 							"content": []map[string]any{{"type": "text", "text": "Second"}},
 						}),
 						transcriptEventMap("assistant/message", 3, map[string]any{
@@ -644,6 +646,7 @@ func TestWorkspaceSidebandTranscriptErrorFallsBackAndPages(t *testing.T) {
 				"events": []map[string]any{
 					transcriptEventMap("user/message", 0, map[string]any{
 						"id": "u1", "role": "user",
+						"source":  map[string]any{"kind": "user"},
 						"content": []map[string]any{{"type": "text", "text": "First"}},
 					}),
 					transcriptEventMap("assistant/message", 1, map[string]any{
@@ -692,6 +695,7 @@ func TestWorkspaceSidebandTranscriptRefreshesOnReconnectWhenEmpty(t *testing.T) 
 			"events": []map[string]any{
 				transcriptEventMap("user/message", 0, map[string]any{
 					"id": "u1", "role": "user",
+					"source":  map[string]any{"kind": "user"},
 					"content": []map[string]any{{"type": "text", "text": "Recovered"}},
 				}),
 				transcriptEventMap("assistant/message", 1, map[string]any{

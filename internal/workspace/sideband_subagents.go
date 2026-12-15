@@ -636,6 +636,9 @@ func sidebandTranscriptItems(events []sideband.SessionEvent) []SubagentTranscrip
 		}
 		switch event.Type {
 		case "user/message":
+			if !sidebandSubagentUserMessageFacing(event.Data) {
+				continue
+			}
 			text := sidebandTranscriptMessageText(event.Data)
 			if strings.TrimSpace(text) == "" {
 				continue
@@ -739,6 +742,32 @@ func sidebandTranscriptItems(events []sideband.SessionEvent) []SubagentTranscrip
 		}
 	}
 	return items
+}
+
+// sidebandSubagentUserMessageFacing reports whether a child transcript
+// user/message event is user-facing. DSH stores injected runtime context and
+// notices as role=user messages too; they must stay hidden from the viewer.
+func sidebandSubagentUserMessageFacing(raw json.RawMessage) bool {
+	var data struct {
+		Source *struct {
+			Kind string `json:"kind"`
+		} `json:"source"`
+		Message *struct {
+			Source *struct {
+				Kind string `json:"kind"`
+			} `json:"source"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return false
+	}
+	if data.Message != nil && data.Message.Source != nil {
+		return sidebandUserSourceFacing(data.Message.Source.Kind)
+	}
+	if data.Source != nil {
+		return sidebandUserSourceFacing(data.Source.Kind)
+	}
+	return false
 }
 
 func sidebandTranscriptMessageText(raw json.RawMessage) string {

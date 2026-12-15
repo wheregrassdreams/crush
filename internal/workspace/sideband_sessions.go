@@ -796,6 +796,7 @@ type sidebandTranscriptMessage struct {
 	IsError    bool                   `json:"isError"`
 	Source     struct {
 		CallID string `json:"callId"`
+		Kind   string `json:"kind"`
 	} `json:"source"`
 }
 
@@ -924,7 +925,10 @@ func sidebandTranscriptUpdates(events []sidebandTranscriptEvent) []acpsdk.Sessio
 }
 
 // sidebandParseUserMessage decodes a durable user/message payload into its
-// message envelope and flattened text content.
+// message envelope and flattened text content. Only user-facing messages
+// (source.kind "user" or "retry") are rendered; DSH also records injected
+// runtime context and plan-mode notices as role=user messages addressed to
+// the model, and those stay internal to the agent.
 func sidebandParseUserMessage(data json.RawMessage) (sidebandTranscriptMessage, string, bool) {
 	var msg sidebandTranscriptMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -933,11 +937,27 @@ func sidebandParseUserMessage(data json.RawMessage) (sidebandTranscriptMessage, 
 	if msg.Role != "" && msg.Role != "user" {
 		return sidebandTranscriptMessage{}, "", false
 	}
+	if !sidebandUserSourceFacing(msg.Source.Kind) {
+		return sidebandTranscriptMessage{}, "", false
+	}
 	text := sidebandUserMessageText(msg.Content)
 	if strings.TrimSpace(text) == "" {
 		return sidebandTranscriptMessage{}, "", false
 	}
 	return msg, text, true
+}
+
+// sidebandUserSourceFacing reports whether a durable user/message source kind
+// represents a user-facing prompt. Every other kind, including injected
+// runtime context, plan-mode notices, and unknown or missing sources, is
+// internal to the agent and never rendered as a chat message.
+func sidebandUserSourceFacing(kind string) bool {
+	switch strings.TrimSpace(kind) {
+	case "user", "retry":
+		return true
+	default:
+		return false
+	}
 }
 
 // sidebandLiveUserMessage converts a live durable user/message session event
