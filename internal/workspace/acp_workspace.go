@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -318,6 +319,10 @@ type ACPWorkspace struct {
 	// queueing can have more than one in flight.
 	activeTurns   map[string][]*activeTurn
 	titleOverride map[string]string
+	// acpSessionFields caches the fields reported by ACP session/list and
+	// session_info_update so asynchronous sideband metadata refreshes cannot
+	// demote fields ACP already reported. Guarded by mu.
+	acpSessionFields map[string]acpSessionFields
 	// hidden holds session IDs the user explicitly removed from the list.
 	// Close-only agents keep the session on their side, so session/list would
 	// otherwise bring the row back. Guarded by mu and persisted in the global
@@ -768,6 +773,36 @@ func (w *ACPWorkspace) nextID(prefix string) string {
 
 // --- Sessions ---
 
+// acpSessionFields are the metadata fields ACP session/list or
+// session_info_update reported for one session.
+type acpSessionFields struct {
+	title     string
+	hasTitle  bool
+	cwd       string
+	updatedAt int64
+	createdAt int64
+}
+
+// addSessionOrderLocked appends id to the unique session order when absent.
+// Callers must hold w.mu.
+func (w *ACPWorkspace) addSessionOrderLocked(id string) {
+	if id == "" || slices.Contains(w.order, id) {
+		return
+	}
+	w.order = append(w.order, id)
+}
+
+// removeSessionOrderLocked removes every occurrence of id from the session
+// order. Callers must hold w.mu.
+func (w *ACPWorkspace) removeSessionOrderLocked(id string) {
+	if id == "" {
+		return
+	}
+	w.order = slices.DeleteFunc(w.order, func(existing string) bool {
+		return existing == id
+	})
+}
+
 // CreateSession asks the agent for a new session, handing it the project and
 // user context files as an append-only system prompt when the agent accepts
 // one. A freshly created session is never hidden; an agent that reuses a
@@ -806,8 +841,9 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	}
 	w.mu.Lock()
 	delete(w.compactions, id)
+	delete(w.acpSessionFields, id)
 	w.sessions[id] = sess
-	w.order = append(w.order, id)
+	w.addSessionOrderLocked(id)
 	w.messages[id] = nil
 	delete(w.turnStartIDs, id)
 	w.resetItemStateLocked(id)
@@ -872,19 +908,26 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 // updated first so --continue resumes the newest one. Hidden sessions are
 // always skipped, even if the agent still lists them.
 func (w *ACPWorkspace) ListSessions(ctx context.Context) ([]session.Session, error) {
-	// Sideband metadata is folded first so ACP session/list remains
-	// authoritative for every field it reports; explicit local renames still
-	// win over both sources.
-	w.refreshSidebandSessionsBestEffort(ctx)
+	// Sideband metadata is cached by the attach/background refresh and kept
+	// fresh by notifications. Never block the list on a sideband RPC: the
+	// cache is folded with ACP session/list, which stays authoritative for
+	// every field it reports, and explicit local renames still win.
+	w.requestSidebandSessionsRefresh()
 	listErr := w.mergeAgentSessions(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]session.Session, 0, len(w.order))
+	seen := make(map[string]bool, len(w.order))
 	for _, id := range w.order {
-		if w.isHiddenLocked(id) {
+		if id == "" || seen[id] || w.isHiddenLocked(id) {
 			continue
 		}
+		seen[id] = true
 		if sess, ok := w.sessions[id]; ok {
+			if override := strings.TrimSpace(w.titleOverride[id]); override != "" {
+				sess.Title = override
+				w.sessions[id] = sess
+			}
 			out = append(out, sess)
 		}
 	}
@@ -930,6 +973,7 @@ func (w *ACPWorkspace) saveSessionLocally(sess session.Session) session.Session 
 	sess.UpdatedAt = time.Now().Unix()
 	w.mu.Lock()
 	w.sessions[sess.ID] = sess
+	w.addSessionOrderLocked(sess.ID)
 	// A local rename wins over the title the agent reports later.
 	if title := strings.TrimSpace(sess.Title); title != "" {
 		if w.titleOverride == nil {
@@ -1119,6 +1163,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.compactions, sessionID)
 	delete(w.lastStop, sessionID)
 	delete(w.titleOverride, sessionID)
+	delete(w.acpSessionFields, sessionID)
 	delete(w.files, sessionID)
 	delete(w.usage, sessionID)
 	delete(w.subagents, sessionID)
@@ -1127,12 +1172,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.loadLocks, sessionID)
 	delete(w.sidebandSessions, sessionID)
 	resetCompactionSourcesLocked(w, sessionID)
-	for i, id := range w.order {
-		if id == sessionID {
-			w.order = append(w.order[:i], w.order[i+1:]...)
-			break
-		}
-	}
+	w.removeSessionOrderLocked(sessionID)
 	titles := w.sessionTitlesLocked()
 	hidden := w.hiddenSessionIDsLocked()
 	w.mu.Unlock()
@@ -3035,6 +3075,30 @@ func (w *ACPWorkspace) applySessionInfo(sessionID string, update *acpsdk.Session
 		}
 	}
 	w.sessions[sessionID] = sess
+	if !w.replay[sessionID] && !w.isHiddenLocked(sessionID) {
+		fields := w.acpSessionFields[sessionID]
+		title, set := update.Title.Value()
+		switch {
+		case set:
+			fields.title = title
+			fields.hasTitle = true
+		case update.Title.IsNull():
+			fields.title = ""
+			fields.hasTitle = false
+		}
+		if raw, ok := update.UpdatedAt.Value(); ok {
+			if ts, parsed := parseSessionTimestamp(&raw); parsed {
+				fields.updatedAt = ts
+				if fields.createdAt == 0 {
+					fields.createdAt = ts
+				}
+			}
+		}
+		if w.acpSessionFields == nil {
+			w.acpSessionFields = make(map[string]acpSessionFields)
+		}
+		w.acpSessionFields[sessionID] = fields
+	}
 	w.mu.Unlock()
 	if emit {
 		w.emit(pubsub.Event[session.Session]{Type: pubsub.UpdatedEvent, Payload: sess})
@@ -4006,11 +4070,37 @@ func (w *ACPWorkspace) mergeAgentSessions(ctx context.Context) error {
 			// time, while a fabricated one would claim the session was just
 			// used.
 			sess = session.Session{ID: id}
-			w.order = append(w.order, id)
 		}
-		w.sessions[id] = w.mergeAgentSessionInfo(sess, info)
+		merged := w.mergeAgentSessionInfo(sess, info)
+		w.sessions[id] = merged
+		w.addSessionOrderLocked(id)
+		w.noteACPSessionInfoLocked(id, info)
 	}
 	return nil
+}
+
+// noteACPSessionInfoLocked records the fields ACP reported for a session so
+// asynchronous sideband list refreshes keep ACP authoritative. Callers must
+// hold w.mu.
+func (w *ACPWorkspace) noteACPSessionInfoLocked(id string, info acpsdk.SessionInfo) {
+	if w.acpSessionFields == nil {
+		w.acpSessionFields = make(map[string]acpSessionFields)
+	}
+	fields := w.acpSessionFields[id]
+	if title := sessionTitle(info); title != "" {
+		fields.title = title
+		fields.hasTitle = true
+	}
+	if info.Cwd != "" {
+		fields.cwd = info.Cwd
+	}
+	if ts, ok := parseSessionTimestamp(info.UpdatedAt); ok {
+		fields.updatedAt = ts
+		if fields.createdAt == 0 {
+			fields.createdAt = ts
+		}
+	}
+	w.acpSessionFields[id] = fields
 }
 
 // mergeAgentSessionInfo folds the fields session/list actually reports into

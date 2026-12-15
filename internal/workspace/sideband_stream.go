@@ -24,10 +24,11 @@ const (
 // connection runs in its own goroutine so a missing or slow sideband never
 // blocks workspace startup or ACP update handling.
 type sidebandRuntime struct {
-	mu      sync.Mutex
-	client  *sideband.Client
-	started bool
-	wg      sync.WaitGroup
+	mu                 sync.Mutex
+	client             *sideband.Client
+	started            bool
+	sessionsRefreshing bool
+	wg                 sync.WaitGroup
 }
 
 type sidebandCategory string

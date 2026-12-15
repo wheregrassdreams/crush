@@ -30,9 +30,10 @@ const (
 	sidebandSessionsTranscriptMethod = "sessions.transcript"
 	sidebandSessionsUpdatedMethod    = "sessions/updated"
 
-	sidebandSessionRefreshTimeout    = 2 * time.Second
-	sidebandTranscriptRefreshTimeout = 5 * time.Second
-	sidebandTranscriptMaxPages       = 32
+	sidebandSessionRefreshTimeout            = 2 * time.Second
+	sidebandSessionsBackgroundRefreshTimeout = 15 * time.Second
+	sidebandTranscriptRefreshTimeout         = 5 * time.Second
+	sidebandTranscriptMaxPages               = 32
 )
 
 // SidebandSessionsAvailable reports whether the active sideband connection
@@ -180,9 +181,7 @@ func (w *ACPWorkspace) mergeSidebandSessionSummaryLocked(sess session.Session, s
 	if sess.ID == "" {
 		sess.ID = id
 	}
-	if override := strings.TrimSpace(w.titleOverride[id]); override != "" {
-		sess.Title = override
-	} else if applyTitle && summary.Title != nil {
+	if applyTitle && summary.Title != nil {
 		if title := strings.TrimSpace(*summary.Title); title != "" {
 			sess.Title = title
 		}
@@ -213,6 +212,27 @@ func (w *ACPWorkspace) mergeSidebandSessionSummaryLocked(sess session.Session, s
 	}
 	if sess.CreatedAt == 0 && sess.UpdatedAt > 0 {
 		sess.CreatedAt = sess.UpdatedAt
+	}
+	// A list/metadata refresh is a fallback source: fields ACP already
+	// reported stay authoritative regardless of which response arrives first.
+	if applyTitle {
+		if fields, ok := w.acpSessionFields[id]; ok {
+			if fields.hasTitle {
+				sess.Title = fields.title
+			}
+			if fields.cwd != "" {
+				sess.Cwd = fields.cwd
+			}
+			if fields.updatedAt > 0 {
+				sess.UpdatedAt = fields.updatedAt
+			}
+			if fields.createdAt > 0 {
+				sess.CreatedAt = fields.createdAt
+			}
+		}
+	}
+	if override := strings.TrimSpace(w.titleOverride[id]); override != "" {
+		sess.Title = override
 	}
 	return sess
 }
@@ -267,9 +287,7 @@ func (w *ACPWorkspace) applySidebandSessionSummary(summary sidebandSessionSummar
 	before := sess
 	sess = w.mergeSidebandSessionSummaryLocked(sess, summary, applyTitle)
 	w.sessions[id] = sess
-	if created && !slices.Contains(w.order, id) {
-		w.order = append(w.order, id)
-	}
+	w.addSessionOrderLocked(id)
 	changed := !sessionMetadataEqual(before, sess)
 	w.mu.Unlock()
 
@@ -305,22 +323,45 @@ func (w *ACPWorkspace) refreshSidebandSessions(ctx context.Context, client *side
 	return nil
 }
 
-// refreshSidebandSessionsBestEffort refreshes metadata for ListSessions.
-// Sideband metadata is merged before ACP session/list so ACP remains
-// authoritative for fields it reports; local explicit renames still win.
-func (w *ACPWorkspace) refreshSidebandSessionsBestEffort(ctx context.Context) {
+// beginSidebandSessionsRefresh claims the single background sessions.list
+// slot. Repeated ListSessions calls while a slow refresh is in flight coalesce
+// instead of stacking RPCs.
+func (w *ACPWorkspace) beginSidebandSessionsRefresh() bool {
+	w.sideband.mu.Lock()
+	defer w.sideband.mu.Unlock()
+	if w.sideband.sessionsRefreshing {
+		return false
+	}
+	w.sideband.sessionsRefreshing = true
+	return true
+}
+
+func (w *ACPWorkspace) endSidebandSessionsRefresh() {
+	w.sideband.mu.Lock()
+	w.sideband.sessionsRefreshing = false
+	w.sideband.mu.Unlock()
+}
+
+// requestSidebandSessionsRefresh starts one coalesced background
+// sessions.list refresh. ListSessions never waits for it: the UI reads cached
+// metadata immediately and receives pubsub events when the refresh lands.
+func (w *ACPWorkspace) requestSidebandSessionsRefresh() {
 	client := w.sidebandSessionClient()
-	if client == nil {
+	if client == nil || !w.beginSidebandSessionsRefresh() {
 		return
 	}
+	ctx := w.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, sidebandSessionRefreshTimeout)
-	defer cancel()
-	if err := w.refreshSidebandSessions(reqCtx, client, false); err != nil && !sidebandSessionCallQuiet(err) {
-		slog.Debug("Sideband sessions.list failed", "error", err)
-	}
+	go func() {
+		defer w.endSidebandSessionsRefresh()
+		reqCtx, cancel := context.WithTimeout(ctx, sidebandSessionsBackgroundRefreshTimeout)
+		defer cancel()
+		if err := w.refreshSidebandSessions(reqCtx, client, true); err != nil && !sidebandSessionCallQuiet(err) {
+			slog.Debug("Sideband sessions.list background refresh failed", "error", err)
+		}
+	}()
 }
 
 // refreshSidebandSessionMetadata fetches sessions.metadata for explicit IDs
@@ -387,11 +428,14 @@ func (w *ACPWorkspace) refreshSidebandSessionsOnAttach(client *sideband.Client) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, sidebandSessionRefreshTimeout)
-	err := w.refreshSidebandSessions(reqCtx, client, true)
-	cancel()
-	if err != nil && !sidebandSessionCallQuiet(err) {
-		slog.Debug("Sideband sessions.list failed on connect", "error", err)
+	if w.beginSidebandSessionsRefresh() {
+		reqCtx, cancel := context.WithTimeout(ctx, sidebandSessionsBackgroundRefreshTimeout)
+		err := w.refreshSidebandSessions(reqCtx, client, true)
+		cancel()
+		w.endSidebandSessionsRefresh()
+		if err != nil && !sidebandSessionCallQuiet(err) {
+			slog.Debug("Sideband sessions.list failed on connect", "error", err)
+		}
 	}
 	if !w.sidebandClientActive(client) {
 		return
@@ -562,9 +606,7 @@ func (w *ACPWorkspace) ensureSidebandSessionStub(sessionID string) (bool, bool) 
 		return false, true
 	}
 	w.sessions[sessionID] = session.Session{ID: sessionID}
-	if !slices.Contains(w.order, sessionID) {
-		w.order = append(w.order, sessionID)
-	}
+	w.addSessionOrderLocked(sessionID)
 	return true, true
 }
 
@@ -590,10 +632,9 @@ func (w *ACPWorkspace) handleSidebandSessionDisposed(sessionID string) {
 	_, known := w.sessions[sessionID]
 	if known {
 		delete(w.sessions, sessionID)
-		if idx := slices.Index(w.order, sessionID); idx >= 0 {
-			w.order = append(w.order[:idx], w.order[idx+1:]...)
-		}
+		delete(w.acpSessionFields, sessionID)
 	}
+	w.removeSessionOrderLocked(sessionID)
 	w.mu.Unlock()
 	w.forgetSidebandSession(sessionID)
 	if known {
@@ -662,9 +703,7 @@ func (w *ACPWorkspace) renameSessionViaSideband(ctx context.Context, client *sid
 		base.UpdatedAt = time.Now().Unix()
 	}
 	w.sessions[sess.ID] = base
-	if !known && !slices.Contains(w.order, sess.ID) {
-		w.order = append(w.order, sess.ID)
-	}
+	w.addSessionOrderLocked(sess.ID)
 	titles := w.sessionTitlesLocked()
 	w.mu.Unlock()
 	w.persistSessionTitles(titles)

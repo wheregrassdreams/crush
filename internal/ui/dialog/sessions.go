@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -434,6 +435,94 @@ func (s *Session) selectedSessionItem() *SessionItem {
 		return item.(*SessionItem)
 	}
 	return nil
+}
+
+// ApplySessionUpdate merges a live session pubsub event into an open dialog
+// without re-listing the workspace. Existing rows update in place so a
+// background metadata refresh cannot disturb the user's selection or scroll.
+func (s *Session) ApplySessionUpdate(sess session.Session) {
+	if sess.ID == "" {
+		return
+	}
+	idx := -1
+	for i := range s.sessions {
+		if s.sessions[i].ID == sess.ID {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		if sessionDialogMetadataEqual(s.sessions[idx], sess) {
+			return
+		}
+		s.sessions[idx] = sess
+	} else {
+		s.sessions = append(s.sessions, sess)
+		sort.SliceStable(s.sessions, func(i, j int) bool {
+			if s.sessions[i].UpdatedAt != s.sessions[j].UpdatedAt {
+				return s.sessions[i].UpdatedAt > s.sessions[j].UpdatedAt
+			}
+			if s.sessions[i].CreatedAt != s.sessions[j].CreatedAt {
+				return s.sessions[i].CreatedAt > s.sessions[j].CreatedAt
+			}
+			return s.sessions[i].ID < s.sessions[j].ID
+		})
+	}
+	if s.sessionsMode != sessionsModeNormal {
+		return
+	}
+	s.rebuildList()
+}
+
+// ApplySessionDelete removes a deleted session from an open dialog.
+func (s *Session) ApplySessionDelete(id string) {
+	if id == "" {
+		return
+	}
+	filtered := s.sessions[:0]
+	for _, sess := range s.sessions {
+		if sess.ID != id {
+			filtered = append(filtered, sess)
+		}
+	}
+	if len(filtered) == len(s.sessions) {
+		return
+	}
+	s.sessions = filtered
+	if s.sessionsMode != sessionsModeNormal {
+		return
+	}
+	s.rebuildList()
+}
+
+func sessionDialogMetadataEqual(a, b session.Session) bool {
+	return a.ID == b.ID &&
+		a.Title == b.Title &&
+		a.Cwd == b.Cwd &&
+		a.CreatedAt == b.CreatedAt &&
+		a.UpdatedAt == b.UpdatedAt &&
+		a.Running == b.Running &&
+		a.Blank == b.Blank &&
+		a.ParentSessionID == b.ParentSessionID &&
+		a.Origin == b.Origin &&
+		a.Archived == b.Archived
+}
+
+func (s *Session) rebuildList() {
+	selectedID := ""
+	if item := s.selectedSessionItem(); item != nil {
+		selectedID = item.ID()
+	}
+	s.list.SetItems(sessionItems(s.com.Styles, sessionsModeNormal, s.resume, s.sessions...)...)
+	if selectedID == "" {
+		return
+	}
+	for i, item := range s.list.FilteredItems() {
+		if sessionItem, ok := item.(*SessionItem); ok && sessionItem.ID() == selectedID {
+			s.list.SetSelected(i)
+			return
+		}
+	}
 }
 
 func (s *Session) confirmDeleteSession() Action {

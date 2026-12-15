@@ -124,11 +124,9 @@ func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (sessi
 	forkItems := itemsForSession(parentItems, sessionID, id)
 
 	w.mu.Lock()
-	_, known := w.sessions[id]
+	delete(w.acpSessionFields, id)
 	w.sessions[id] = sess
-	if !known {
-		w.order = append(w.order, id)
-	}
+	w.addSessionOrderLocked(id)
 	w.messages[id] = transcript
 	w.copyTurnStartsLocked(sessionID, id)
 	w.setItemsLocked(id, forkItems, transcript)

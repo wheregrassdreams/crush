@@ -84,6 +84,12 @@ func TestWorkspaceSidebandSessionsListAndMetadata(t *testing.T) {
 	require.Contains(t, conn.initRequestedFeatures(), sidebandSessionsFeature)
 	require.Contains(t, conn.subscribeChannels(), sidebandSessionsChannel)
 	require.True(t, w.SidebandSessionsAvailable())
+	waitWorkspaceCondition(t, "attach sessions.list applied", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		_, ok := w.sessions["new-sess"]
+		return ok
+	})
 
 	sessions, err := w.ListSessions(context.Background())
 	require.NoError(t, err)
@@ -716,4 +722,201 @@ func TestWorkspaceSidebandTranscriptRefreshesOnReconnectWhenEmpty(t *testing.T) 
 	refreshed := snapshotMessages(w, "sess")
 	require.Equal(t, "Recovered", refreshed[0].Content().Text)
 	require.Equal(t, "History", refreshed[1].Content().Text)
+}
+
+func TestWorkspaceListSessionsDoesNotWaitForSlowSidebandList(t *testing.T) {
+	srv := startWSFakeSideband(t)
+	w := newSidebandStreamWorkspace(t)
+	w.cwd = "/work"
+	w.caps.ListSessions = true
+	w.sessionIO = &fakeSessionIO{
+		listResp: acpsdk.ListSessionsResponse{Sessions: []acpsdk.SessionInfo{{
+			SessionId: "acp-sess",
+			Title:     ptrString("ACP row"),
+			Cwd:       "/work",
+			UpdatedAt: ptrString("2020-01-02T03:04:05Z"),
+		}}},
+	}
+	w.mu.Lock()
+	w.sessions["local-sess"] = session.Session{ID: "local-sess", Title: "Local cached", Cwd: "/work", UpdatedAt: 10}
+	w.addSessionOrderLocked("local-sess")
+	w.mu.Unlock()
+
+	srv.setSessionsList(func() ([]map[string]any, *wsFakeSidebandRPCError) {
+		return []map[string]any{}, nil
+	})
+	_ = connectWorkspaceSideband(t, w, srv)
+	waitWorkspaceCondition(t, "attach sessions.list settled", func() bool {
+		w.sideband.mu.Lock()
+		refreshing := w.sideband.sessionsRefreshing
+		w.sideband.mu.Unlock()
+		return !refreshing && len(srv.sessionsListRequestsSnapshot()) >= 1
+	})
+
+	started := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	t.Cleanup(release)
+	srv.setSessionsList(func() ([]map[string]any, *wsFakeSidebandRPCError) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-releaseCh
+		return []map[string]any{
+			sidebandSessionSummaryMap("local-sess", "Enriched title", 1_700_000_010_000, "/work"),
+			sidebandSessionSummaryMap("acp-sess", "Stale sideband title", 1_900_000_000_000, "/work"),
+		}, nil
+	})
+
+	start := time.Now()
+	sessions, err := w.ListSessions(context.Background())
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.Less(t, elapsed, 300*time.Millisecond, "ListSessions must not wait for sideband sessions.list")
+	require.Len(t, sessions, 2)
+	byID := make(map[string]session.Session, len(sessions))
+	for _, sess := range sessions {
+		byID[sess.ID] = sess
+	}
+	require.Equal(t, "Local cached", byID["local-sess"].Title)
+	require.Equal(t, "ACP row", byID["acp-sess"].Title)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background sideband sessions.list refresh did not start")
+	}
+	time.Sleep(150 * time.Millisecond)
+	// While the background response is still in flight the cached row stays
+	// visible with its previous metadata.
+	w.mu.Lock()
+	require.Equal(t, "Local cached", w.sessions["local-sess"].Title)
+	w.mu.Unlock()
+
+	release()
+	waitWorkspaceCondition(t, "background sideband metadata enriched", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.sessions["local-sess"].Title == "Enriched title"
+	})
+	waitWorkspaceSessionEvent(t, w, "local-sess", pubsub.UpdatedEvent, func(sess session.Session) bool {
+		return sess.Title == "Enriched title"
+	})
+	w.mu.Lock()
+	require.Equal(t, "ACP row", w.sessions["acp-sess"].Title, "async sideband list must not override ACP metadata")
+	require.Equal(t, int64(1577934245), w.sessions["acp-sess"].UpdatedAt)
+	w.mu.Unlock()
+}
+
+func TestWorkspaceSidebandCreatedBeforeCreateSessionDoesNotDuplicateRow(t *testing.T) {
+	srv := startWSFakeSideband(t)
+	w, _, _ := newHiddenTestWorkspace(t, Capabilities{}, &fakeSessionIO{})
+	t.Cleanup(func() {
+		w.cancel()
+		w.shutdownSideband()
+	})
+	w.configIO = &fakeConfigIO{
+		base:    modelConfigOptions("model-a", "model-a"),
+		session: make(map[acpsdk.SessionId][]acpsdk.SessionConfigOption),
+	}
+	srv.setSessionsList(func() ([]map[string]any, *wsFakeSidebandRPCError) {
+		return []map[string]any{}, nil
+	})
+	conn := connectWorkspaceSideband(t, w, srv)
+
+	summary := sidebandSessionSummaryMap("session-1", "Sideband ready", time.Now().UnixMilli(), w.cwd)
+	summary["blank"] = true
+	require.NoError(t, conn.pushSessionUpdated(map[string]any{
+		"kind":      "created",
+		"sessionId": "session-1",
+		"session":   summary,
+	}))
+	waitWorkspaceCondition(t, "sideband-created session cached", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		_, ok := w.sessions["session-1"]
+		return ok && len(w.order) == 1 && w.order[0] == "session-1"
+	})
+
+	created, err := w.CreateSession(context.Background(), "fresh")
+	require.NoError(t, err)
+	require.Equal(t, "session-1", created.ID)
+
+	w.mu.Lock()
+	order := append([]string(nil), w.order...)
+	w.mu.Unlock()
+	require.Equal(t, []string{"session-1"}, order, "CreateSession must not duplicate an order entry added by the sideband event")
+
+	sessions, err := w.ListSessions(context.Background())
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+	require.Equal(t, "session-1", sessions[0].ID)
+}
+
+func TestWorkspaceSidebandCreatedBeforeForkDoesNotDuplicateRow(t *testing.T) {
+	srv := startWSFakeSideband(t)
+	io := &fakeSessionIO{forkResp: acpsdk.UnstableForkSessionResponse{SessionId: "child"}}
+	w := forkTestWorkspace(t, Capabilities{Fork: true}, io)
+	t.Cleanup(func() {
+		w.cancel()
+		w.shutdownSideband()
+	})
+	srv.setSessionsList(func() ([]map[string]any, *wsFakeSidebandRPCError) {
+		return []map[string]any{}, nil
+	})
+	conn := connectWorkspaceSideband(t, w, srv)
+
+	summary := sidebandSessionSummaryMap("child", "Sideband child", time.Now().UnixMilli(), w.cwd)
+	require.NoError(t, conn.pushSessionUpdated(map[string]any{
+		"kind":      "created",
+		"sessionId": "child",
+		"session":   summary,
+	}))
+	waitWorkspaceCondition(t, "sideband fork session cached", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		_, ok := w.sessions["child"]
+		return ok
+	})
+
+	forked, err := w.ForkSession(context.Background(), "parent")
+	require.NoError(t, err)
+	require.Equal(t, "child", forked.ID)
+	w.mu.Lock()
+	childCount := 0
+	for _, id := range w.order {
+		if id == "child" {
+			childCount++
+		}
+	}
+	w.mu.Unlock()
+	require.Equal(t, 1, childCount, "ForkSession must not duplicate a sideband-created order entry")
+
+	sessions, err := w.ListSessions(context.Background())
+	require.NoError(t, err)
+	require.Len(t, sessions, 2)
+}
+
+func TestWorkspaceListSessionsDefensivelyDedupesOrderAndDeleteClearsIt(t *testing.T) {
+	w := newSidebandStreamWorkspace(t)
+	w.cwd = "/work"
+	w.mu.Lock()
+	w.sessions["a"] = session.Session{ID: "a", Title: "A", UpdatedAt: 20}
+	w.sessions["b"] = session.Session{ID: "b", Title: "B", UpdatedAt: 10}
+	w.order = []string{"a", "a", "b", "a"}
+	w.mu.Unlock()
+
+	sessions, err := w.ListSessions(context.Background())
+	require.NoError(t, err)
+	require.Len(t, sessions, 2)
+	require.Equal(t, "a", sessions[0].ID)
+	require.Equal(t, "b", sessions[1].ID)
+
+	require.NoError(t, w.DeleteSession(context.Background(), "a"))
+	w.mu.Lock()
+	order := append([]string(nil), w.order...)
+	w.mu.Unlock()
+	require.Equal(t, []string{"b"}, order, "delete must remove every duplicate order entry")
 }

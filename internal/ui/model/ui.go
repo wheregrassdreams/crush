@@ -1207,6 +1207,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.dialog.CloseFrontDialog()
 
 	case pubsub.Event[session.Session]:
+		m.applySessionDialogEvent(msg)
 		if msg.Type == pubsub.DeletedEvent {
 			if m.session != nil && m.session.ID == msg.Payload.ID {
 				if cmd := m.newSession(); cmd != nil {
@@ -6719,6 +6720,23 @@ func (m *UI) openNotificationsDialog() tea.Cmd {
 	notificationsDialog := dialog.NewNotifications(m.com)
 	m.dialog.OpenDialog(notificationsDialog)
 	return nil
+}
+
+// applySessionDialogEvent keeps an already-open sessions dialog current with
+// session pubsub events, avoiding a re-list per event.
+func (m *UI) applySessionDialogEvent(msg pubsub.Event[session.Session]) {
+	if m.dialog == nil {
+		return
+	}
+	d, ok := m.dialog.Dialog(dialog.SessionsID).(*dialog.Session)
+	if !ok || d == nil {
+		return
+	}
+	if msg.Type == pubsub.DeletedEvent {
+		d.ApplySessionDelete(msg.Payload.ID)
+		return
+	}
+	d.ApplySessionUpdate(msg.Payload)
 }
 
 // openSessionsDialog opens the sessions dialog. If the dialog is already open,
