@@ -49,6 +49,9 @@ for ACP frames. It uses only Node built-ins (no dependencies, no
   - sessions: `sessions.list`, `sessions.metadata`, `session/metadata`,
     `sessions.rename`, `sessions.transcript` log/surface paging, and
     `sessions/updated` title/lifecycle/status/error/flush notifications;
+    `test/sessions-perf.mjs` covers bounded cold-read concurrency, single-flight
+    list coalescing, revision-checked caching, event/title invalidation,
+    deterministic order, and corrupt/missing errors;
   - resync: `resync` snapshot (subagents/compaction/session-meta/cursors/limits)
     and `session/resync` per-session snapshot with `afterSeq`;
 
@@ -116,6 +119,7 @@ for ACP frames. It uses only Node built-ins (no dependencies, no
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
 | `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx (P0/P1). |
 | `test/p2.mjs` | Dependency-free Node 22 P2 test for goals and queue/steer with a mock ctx. |
+| `test/sessions-perf.mjs` | Dependency-free Node 22 test for `sessions.list` cold-read latency, bounded concurrency, single-flight, caching, and invalidation. |
 | `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access). |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
 | `icon.svg` | Original icon. |
@@ -197,6 +201,7 @@ never reads or writes `~/.dsh`, and does not start DSH):
 ```sh
 node integrations/dsh-acp-completion/test/smoke.mjs
 node integrations/dsh-acp-completion/test/p2.mjs
+node integrations/dsh-acp-completion/test/sessions-perf.mjs
 # or: cd integrations/dsh-acp-completion && npm test
 ```
 
@@ -213,7 +218,29 @@ runs print:
 ```text
 dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)
 dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)
+dsh-acp-completion sessions-perf: PASS (bounded concurrency, single-flight, cache/invalidation, order/errors, stdout silent)
 ```
+
+### Session list latency and caching
+
+Live sessions are summarized in memory. Cold sessions prefer DSH
+`sessionQuery.observeSession({ projectionMode: 'none' })` (which skips the
+replay-clone work of `readSession`) and fall back to `readSession` when
+`observeSession` is absent. Cold reads run with bounded concurrency (8 at a
+time; logs of 512 KiB or larger use a 2-at-a-time memory-limited sub-pool)
+while preserving input/filter order and deterministic sort.
+
+Cold summaries are cached per session and checked against the optional
+`sessionPersistence.identity` plus `revision` when available (so an external
+log change invalidates without waiting for an event); durable
+`session/event`, `session/title`, `session/created`, `session/disposed`, and
+`session/flush` events invalidate the affected session immediately, and
+agent status transitions clear in-flight list snapshots. Concurrent identical
+`sessions.list`/`sessions.metadata` calls coalesce onto one in-flight pass.
+The cached base summary is re-stamped with the current `archived` set on each
+read, and failed/corrupt reads are never cached. This preserves the documented
+SessionSummary fields (`titleSnapshot`, `updatedAt`, `blank`, `seq`, lineage,
+and archive filtering) while avoiding repeated full-log reads.
 
 The mock does not exercise Cordis loader row activation or real DSH event
 payloads. For real-loader and subscriber coverage without a model request,

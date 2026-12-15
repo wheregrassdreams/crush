@@ -1724,8 +1724,19 @@ then `createdAt` desc. `includeSubagents` defaults `false` (subagent-origin
 sessions excluded); `cwd` filters exact header `cwd`; `cursor` is accepted
 for forward compatibility but pagination/`nextCursor` is not implemented yet
 (one complete page returned). Reads live Sessions directly and cold Sessions
-through `ctx.sessionQuery` (live `listSessions` + `readSession`/
-`observeSession`, no Agent resume). Unreadable/corrupt rows still surface
+through `ctx.sessionQuery` (live `listSessions` + `observeSession` with
+`projectionMode: "none"`, falling back to `readSession` when `observeSession`
+is absent, no Agent resume). Cold reads use bounded concurrency (8; logs of
+512 KiB or larger use a 2-at-a-time memory-limited sub-pool), preserving
+discovery/filter order and deterministic `updatedAt`/`createdAt` sort.
+Concurrent identical `sessions.list`/`sessions.metadata` calls single-flight
+onto one pass. Cold summaries are cached per session and validated against
+`sessionPersistence.identity`/`revision` when available, invalidated by
+durable `session/event` (including `session/title`), `session/created`,
+`session/disposed`, and `session/flush`, with `archived` re-stamped from the
+current registry on every read; failed/corrupt reads are not cached. The exact
+SessionSummary fields and `updatedAt` max-of-createdAt/last-event/title and
+`blank` semantics above are unchanged. Unreadable/corrupt rows still surface
 header-only facts best effort. Requires a live store or `ctx.sessionQuery`;
 neither -> `-32003` (`services: ["sessions", "sessionQuery"]`).
 

@@ -30,6 +30,11 @@ const PLUGIN_VERSION = '0.1.0'
 const PROTOCOL_VERSION = 1
 const DISCOVERY_SCHEMA_VERSION = 1
 const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+/** Bounded parallel cold-session reads per collection pass. */
+const COLD_SESSION_CONCURRENCY = 8
+/** Larger stored logs use a smaller sub-pool to limit peak decoded memory. */
+const COLD_HEAVY_SESSION_BYTES = 512 * 1024
+const COLD_HEAVY_SESSION_CONCURRENCY = 2
 const KNOWN_CHANNELS = new Set([
   'stream',
   'session',
@@ -178,6 +183,26 @@ function mapUserQuestionError(error, fallbackRpcCode) {
     default:
       return new RpcError(fallbackRpcCode, message, { ...(code === undefined ? {} : { code }) })
   }
+}
+
+/** Run an async mapper over items with bounded concurrency, preserving order. */
+async function mapBounded(items, limit, mapper) {
+  const results = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    for (;;) {
+      const index = next
+      if (index >= items.length) return
+      next += 1
+      results[index] = await mapper(items[index], index)
+    }
+  }
+  const workers = []
+  for (let index = 0; index < Math.min(limit, items.length); index += 1) {
+    workers.push(worker())
+  }
+  await Promise.all(workers)
+  return results
 }
 
 /** Read an optional service without failing startup when it is absent. */
@@ -994,6 +1019,13 @@ function buildSessionSummary({
   }
   if (lastSeq !== undefined) summary.seq = lastSeq
   return summary
+}
+
+/** Reapply the current archived flag to a cached base summary. */
+function withArchivedSummary(summary, sessionId, archivedSet) {
+  return archivedSet === undefined
+    ? { ...summary }
+    : { ...summary, archived: archivedSet.has(sessionId) }
 }
 
 /** Default subagent capability flags from mounted services. */
@@ -1884,6 +1916,13 @@ class Sideband {
     this.queueFingerprints = new Map()
     this.queueRequests = new Map()
     this.queueAdmissionChains = new Map()
+    this.coldSummaryCache = new Map()
+    this.coldSummaryFlights = new Map()
+    this.summaryGenerations = new Map()
+    this.collectFlights = new Map()
+    this.coldCachePersistenceIdentity = undefined
+    this.heavyColdReads = 0
+    this.heavyColdReadWaiters = []
   }
 
   nextSubscriptionId() {
@@ -1990,6 +2029,7 @@ class Sideband {
     try {
       const sessionId = sessionIdOf(session)
       if (sessionId === undefined || event === null || typeof event !== 'object') return
+      this.invalidateSessionSummaryCache(sessionId)
       this.broadcast('session', sessionId, 'session/event', { sessionId, event })
       if (
         event.type === 'permission/preset'
@@ -2998,6 +3038,33 @@ class Sideband {
       }
     }
     const query = safeGet(this.ctx, 'sessionQuery')
+    if (query !== undefined && typeof query.observeSession === 'function') {
+      let observation
+      try {
+        observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+        const header = isRecord(observation?.header) ? observation.header : { id: sessionId }
+        const events = Array.isArray(observation?.events) ? observation.events : []
+        return {
+          sessionId,
+          header,
+          events,
+          live: observation?.source === 'live',
+          source: 'sessionQuery',
+          inheritedEventCount: typeof observation?.inheritedEventCount === 'number'
+            ? observation.inheritedEventCount
+            : 0,
+          cursor: typeof observation?.cursor === 'number' ? observation.cursor : undefined,
+        }
+      } catch (error) {
+        throw mapSessionQueryError(error, `Failed to read session ${sessionId}`)
+      } finally {
+        try {
+          observation?.[Symbol.dispose]?.()
+        } catch {
+          // Lease disposal is best effort.
+        }
+      }
+    }
     if (query !== undefined && typeof query.readSession === 'function') {
       try {
         const snapshot = await query.readSession(sessionId)
@@ -3016,33 +3083,6 @@ class Sideband {
         }
       } catch (error) {
         throw mapSessionQueryError(error, `Failed to read session ${sessionId}`)
-      }
-    }
-    if (query !== undefined && typeof query.observeSession === 'function') {
-      let observation
-      try {
-        observation = await query.observeSession(sessionId, { projectionMode: 'none' })
-        const header = isRecord(observation?.header) ? observation.header : { id: sessionId }
-        const events = Array.isArray(observation?.events) ? observation.events : []
-        return {
-          sessionId,
-          header,
-          events,
-          live: observation?.source === 'live',
-          source: 'sessionQuery',
-          inheritedEventCount: typeof observation?.inheritedEventCount === 'number'
-            ? observation.inheritedEventCount
-            : 0,
-          cursor: observation?.cursor,
-        }
-      } catch (error) {
-        throw mapSessionQueryError(error, `Failed to read session ${sessionId}`)
-      } finally {
-        try {
-          observation?.[Symbol.dispose]?.()
-        } catch {
-          // Lease disposal is best effort.
-        }
       }
     }
     throw featureUnavailable(feature, ['sessionQuery'])
@@ -3139,8 +3179,148 @@ class Sideband {
     })
   }
 
+  /** Drop cached and in-flight summary state for one session. */
+  invalidateSessionSummaryCache(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    this.summaryGenerations.set(sessionId, (this.summaryGenerations.get(sessionId) ?? 0) + 1)
+    this.coldSummaryCache.delete(sessionId)
+    for (const key of [...this.coldSummaryFlights.keys()]) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.coldSummaryFlights.delete(key)
+    }
+    if (this.collectFlights.size > 0) this.collectFlights.clear()
+  }
+
+  /** Read persistence revisions once per collection for cache validation. */
+  async coldSessionRevisions() {
+    const persistence = safeGet(this.ctx, 'sessionPersistence')
+    if (persistence === undefined || typeof persistence.list !== 'function') return undefined
+    try {
+      const snapshots = await persistence.list()
+      if (!Array.isArray(snapshots)) return undefined
+      const identity = persistence.identity
+      if (identity !== this.coldCachePersistenceIdentity) {
+        this.coldSummaryCache.clear()
+        this.coldSummaryFlights.clear()
+        this.coldCachePersistenceIdentity = identity
+      }
+      const revisions = new Map()
+      for (const snapshot of snapshots) {
+        if (!isRecord(snapshot) || !isRecord(snapshot.header)) continue
+        const id = snapshot.header.id
+        if (typeof id !== 'string' || id === '') continue
+        revisions.set(id, {
+          revision: snapshot.revision,
+          sizeBytes: typeof snapshot.sizeBytes === 'number' ? snapshot.sizeBytes : undefined,
+        })
+      }
+      return { identity, revisions }
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Run one heavy cold-log read through the smaller memory-limited pool. */
+  async withColdReadBudget(sizeBytes, run) {
+    if (!(typeof sizeBytes === 'number' && sizeBytes >= COLD_HEAVY_SESSION_BYTES)) return run()
+    if (this.heavyColdReads < COLD_HEAVY_SESSION_CONCURRENCY) {
+      this.heavyColdReads += 1
+    } else {
+      await new Promise(resolve => this.heavyColdReadWaiters.push(resolve))
+    }
+    try {
+      return await run()
+    } finally {
+      const next = this.heavyColdReadWaiters.shift()
+      if (next !== undefined) next()
+      else this.heavyColdReads -= 1
+    }
+  }
+
+  /** Summarize one cold session with revision-checked caching and single-flight. */
+  async coldSessionSummaryFor(sessionId, archivedSet, getRevisionInfo) {
+    if (getSession(this.ctx, sessionId) !== undefined) {
+      return this.sessionSummaryFor(sessionId, archivedSet)
+    }
+    const revisionInfo = await getRevisionInfo()
+    const identity = revisionInfo?.identity
+    const revisionEntry = revisionInfo?.revisions.get(sessionId)
+    const revision = revisionEntry?.revision
+    const sizeBytes = revisionEntry?.sizeBytes
+    const generation = this.summaryGenerations.get(sessionId) ?? 0
+    const cached = this.coldSummaryCache.get(sessionId)
+    if (cached !== undefined
+      && cached.generation === generation
+      && cached.identity === identity
+      && cached.revision === revision) {
+      return withArchivedSummary(cached.summary, sessionId, archivedSet)
+    }
+    const revisionKey = typeof revision === 'symbol' ? revision.description ?? '' : String(revision ?? '')
+    const flightKey = `${sessionId}\u0000${generation}\u0000${revisionKey}`
+    let flight = this.coldSummaryFlights.get(flightKey)
+    if (flight === undefined) {
+      const promise = (async () => {
+        const summary = await this.withColdReadBudget(
+          sizeBytes,
+          () => this.sessionSummaryFor(sessionId, undefined),
+        )
+        if ((this.summaryGenerations.get(sessionId) ?? 0) === generation
+          && (this.coldCachePersistenceIdentity === identity || identity === undefined)) {
+          const current = this.coldSummaryCache.get(sessionId)
+          const replaceable = current === undefined
+            || current.generation !== generation
+            || current.identity !== identity
+            || current.revision === revision
+          if (replaceable && summary.live !== true) {
+            this.coldSummaryCache.set(sessionId, { identity, revision, generation, summary })
+          }
+        }
+        return summary
+      })()
+      flight = { sessionId, promise }
+      this.coldSummaryFlights.set(flightKey, flight)
+      void promise.finally(() => {
+        if (this.coldSummaryFlights.get(flightKey) === flight) this.coldSummaryFlights.delete(flightKey)
+      }).catch(() => {})
+    }
+    const summary = await flight.promise
+    return withArchivedSummary(summary, sessionId, archivedSet)
+  }
+
   /** Collect SessionSummaries for requested ids or the whole logical corpus. */
-  async collectSessionSummaries({
+  async collectSessionSummaries(options = {}) {
+    const {
+      sessionIds,
+      includeSubagents = false,
+      cwd,
+      skipMissing = false,
+      sort = true,
+    } = options
+    const key = JSON.stringify([
+      sessionIds === undefined ? null : sessionIds,
+      includeSubagents === true,
+      cwd === undefined ? null : cwd,
+      skipMissing === true,
+      sort !== false,
+    ])
+    const existing = this.collectFlights.get(key)
+    if (existing !== undefined) return existing
+    const flight = this.collectSessionSummariesPass({
+      sessionIds,
+      includeSubagents,
+      cwd,
+      skipMissing,
+      sort,
+    })
+    this.collectFlights.set(key, flight)
+    try {
+      return await flight
+    } finally {
+      if (this.collectFlights.get(key) === flight) this.collectFlights.delete(key)
+    }
+  }
+
+  /** Run one uncached collection pass over requested ids or the corpus. */
+  async collectSessionSummariesPass({
     sessionIds,
     includeSubagents = false,
     cwd,
@@ -3149,17 +3329,31 @@ class Sideband {
   } = {}) {
     const archivedSet = archivedSessionSet(this.ctx)
     const summaries = []
+    let revisionsPromise
+    const getRevisionInfo = () => {
+      revisionsPromise ??= this.coldSessionRevisions()
+      return revisionsPromise
+    }
     if (sessionIds !== undefined) {
-      for (const sessionId of sessionIds) {
+      const results = await mapBounded(sessionIds, COLD_SESSION_CONCURRENCY, async sessionId => {
         try {
-          const summary = await this.sessionSummaryFor(sessionId, archivedSet)
-          if (cwd !== undefined && summary.cwd !== cwd) continue
-          if (!includeSubagents && summary.origin === 'subagent') continue
-          summaries.push(summary)
+          return {
+            ok: true,
+            summary: await this.coldSessionSummaryFor(sessionId, archivedSet, getRevisionInfo),
+          }
         } catch (error) {
-          if (skipMissing && error instanceof RpcError && error.rpcCode === ERRORS.NOT_FOUND) continue
-          throw error
+          return { ok: false, error }
         }
+      })
+      for (const result of results) {
+        if (!result.ok) {
+          if (skipMissing && result.error instanceof RpcError && result.error.rpcCode === ERRORS.NOT_FOUND) continue
+          throw result.error
+        }
+        const summary = result.summary
+        if (cwd !== undefined && summary.cwd !== cwd) continue
+        if (!includeSubagents && summary.origin === 'subagent') continue
+        summaries.push(summary)
       }
       return sort
         ? summaries.sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt)
@@ -3167,40 +3361,51 @@ class Sideband {
     }
     const records = await this.listDiscoveredSessions()
     if (records === undefined) throw featureUnavailable('sessions', ['sessions', 'sessionQuery'])
+    const candidates = []
     for (const record of records) {
       const sessionId = typeof record.header?.id === 'string' ? record.header.id : undefined
       if (sessionId === undefined) continue
       if (!includeSubagents && record.header?.origin === 'subagent') continue
       if (cwd !== undefined && record.header?.cwd !== cwd) continue
+      candidates.push({ record, sessionId })
+    }
+    const results = await mapBounded(candidates, COLD_SESSION_CONCURRENCY, async ({ record, sessionId }) => {
       if (record.session !== undefined) {
-        const summary = this.liveSummarySync(sessionId, {
+        const liveSummary = this.liveSummarySync(sessionId, {
           session: record.session,
           live: record.live,
         })
-        if (summary !== undefined) {
-          summaries.push(summary)
-          continue
-        }
+        if (liveSummary !== undefined) return { summary: liveSummary }
       }
       try {
-        summaries.push(await this.sessionSummaryFor(sessionId, archivedSet))
+        return {
+          summary: await this.coldSessionSummaryFor(sessionId, archivedSet, getRevisionInfo),
+        }
       } catch (error) {
-        if (skipMissing && error instanceof RpcError && error.rpcCode === ERRORS.NOT_FOUND) continue
+        if (skipMissing && error instanceof RpcError && error.rpcCode === ERRORS.NOT_FOUND) {
+          return { skip: true }
+        }
         // A corrupt/unreadable row still surfaces its immutable header facts.
         const events = []
         const titleSnapshot = undefined
-        summaries.push(buildSessionSummary({
-          ctx: this.ctx,
-          sessionId,
-          header: record.header,
-          events,
-          live: record.live === true,
-          agent: getAgent(this.ctx, sessionId),
-          running: getAgent(this.ctx, sessionId)?.status === 'running',
-          titleSnapshot,
-          archivedSet,
-        }))
+        const agent = getAgent(this.ctx, sessionId)
+        return {
+          summary: buildSessionSummary({
+            ctx: this.ctx,
+            sessionId,
+            header: record.header,
+            events,
+            live: record.live === true,
+            agent,
+            running: agent?.status === 'running',
+            titleSnapshot,
+            archivedSet,
+          }),
+        }
       }
+    })
+    for (const result of results) {
+      if (result.skip !== true) summaries.push(result.summary)
     }
     return sort
       ? summaries.sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt)
@@ -3510,6 +3715,7 @@ class Sideband {
       const agent = payload?.agent ?? payload
       const sessionId = sessionIdOf(agent)
       if (sessionId === undefined) return
+      this.invalidateSessionSummaryCache(sessionId)
       const session = agent?.session
       const header = sessionHeaderOf(session)
       const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
@@ -3549,6 +3755,7 @@ class Sideband {
       const agent = payload?.agent ?? payload
       const sessionId = sessionIdOf(agent)
       if (sessionId === undefined) return
+      this.invalidateSessionSummaryCache(sessionId)
       const session = agent?.session
       const header = sessionHeaderOf(session)
       const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
@@ -3585,6 +3792,7 @@ class Sideband {
       const status = typeof payload?.status === 'string' ? payload.status : agent?.status
       const sessionId = sessionIdOf(agent)
       if (sessionId === undefined) return
+      this.invalidateSessionSummaryCache(sessionId)
       const session = agent?.session
       const header = sessionHeaderOf(session)
       const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
@@ -3676,6 +3884,7 @@ class Sideband {
     try {
       const sessionId = sessionIdOf(session)
       if (sessionId === undefined) return
+      this.invalidateSessionSummaryCache(sessionId)
       if (kind === 'disposed') {
         this.titleSeqs.delete(sessionId)
         this.goalStates.delete(sessionId)
