@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,4 +37,24 @@ func TestModelDisplayNameFallbacks(t *testing.T) {
 		msg := &message.Message{Provider: "test-provider"}
 		require.Equal(t, "Unknown Model", newItem(msg).modelDisplayName())
 	})
+}
+
+func TestAssistantInfoFooterRendersACPMetadata(t *testing.T) {
+	sty := styles.CharmtonePantera()
+	finishTime := time.Unix(1700000000, 0)
+	msg := &message.Message{
+		ID:        "acp-turn",
+		Role:      message.Assistant,
+		Model:     "zcode/GLM-5.3-Flash",
+		ModelName: "GLM 5.3 Flash",
+		Provider:  "mockagent",
+		Parts: []message.ContentPart{
+			message.Finish{Reason: message.FinishReasonEndTurn, Time: finishTime.Unix()},
+		},
+	}
+	item := NewAssistantInfoItem(&sty, msg, &config.Config{}, finishTime.Add(-4*time.Second))
+	out := item.Render(100)
+	require.Contains(t, out, "GLM 5.3 Flash", "the advertised model label must render")
+	require.Contains(t, out, "via mockagent", "the ACP agent identity must render")
+	require.NotContains(t, out, "Unknown Model")
 }

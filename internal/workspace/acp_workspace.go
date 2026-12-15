@@ -1342,6 +1342,10 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 	active := &activeTurn{assistantID: assistant.ID, prompt: prompt}
 
 	w.mu.Lock()
+	meta := w.assistantMetadataLocked(sessionID)
+	assistant.Model = meta.Model
+	assistant.ModelName = meta.ModelName
+	assistant.Provider = meta.Provider
 	active.id = w.nextItemTurnIDLocked(sessionID)
 	delete(w.replayTurnIDs, sessionID)
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
@@ -1613,6 +1617,7 @@ func (w *ACPWorkspace) stampTurnFinish(sessionID, targetID string, reason messag
 		return message.Message{}, false
 	}
 	target := &msgs[idx]
+	w.fillAssistantMetadata(target, w.assistantMetadataLocked(sessionID))
 	target.AddFinish(reason, msg, details)
 	target.UpdatedAt = time.Now().Unix()
 	return *target, true
@@ -2004,8 +2009,15 @@ func (w *ACPWorkspace) AgentIsSessionBusy(sessionID string) bool {
 // UI is viewing, when the agent advertises one.
 func (w *ACPWorkspace) AgentModel() AgentModel {
 	w.mu.Lock()
-	options := w.options[w.sessionIDLocked()]
+	model := w.agentModelLocked(w.sessionIDLocked())
 	w.mu.Unlock()
+	return model
+}
+
+// agentModelLocked resolves the model for sessionID and reports the agent
+// identity. Callers must hold w.mu.
+func (w *ACPWorkspace) agentModelLocked(sessionID string) AgentModel {
+	options := w.options[sessionID]
 	agent := cmp.Or(w.agentName, "acp")
 	option, ok := modelOption(configOptionsFromACP(options))
 	if !ok {
@@ -2020,6 +2032,44 @@ func (w *ACPWorkspace) AgentModel() AgentModel {
 		ModelCfg: ModelCfg{
 			Model: value.Value,
 		},
+	}
+}
+
+// assistantMetadata is the agent/model metadata stamped on assistant messages
+// so the footer can name the model that served a turn. Callers must hold w.mu.
+type assistantMetadata struct {
+	Model     string
+	ModelName string
+	Provider  string
+}
+
+// assistantMetadataLocked snapshots the current agent/model metadata for
+// sessionID. When the agent advertises no model option the snapshot stays
+// empty so the footer falls back honestly instead of inventing a model.
+// Callers must hold w.mu.
+func (w *ACPWorkspace) assistantMetadataLocked(sessionID string) assistantMetadata {
+	model := w.agentModelLocked(sessionID)
+	if model.ModelCfg.Model == "" {
+		return assistantMetadata{}
+	}
+	return assistantMetadata{
+		Model:     model.ModelCfg.Model,
+		ModelName: cmp.Or(model.Name, model.ModelCfg.Model),
+		Provider:  model.Agent,
+	}
+}
+
+// fillAssistantMetadata fills only empty metadata fields so an existing
+// model/name/provider is never overwritten. Callers must hold w.mu.
+func (w *ACPWorkspace) fillAssistantMetadata(msg *message.Message, meta assistantMetadata) {
+	if msg.Model == "" {
+		msg.Model = meta.Model
+	}
+	if msg.ModelName == "" {
+		msg.ModelName = meta.ModelName
+	}
+	if msg.Provider == "" {
+		msg.Provider = meta.Provider
 	}
 }
 
@@ -3037,12 +3087,28 @@ func assistantHasToolActivity(msg *message.Message) bool {
 // post-tool conclusion keeps streaming into the right place. The caller must
 // hold w.mu.
 func (w *ACPWorkspace) newAssistantLocked(sessionID string) int {
-	w.messages[sessionID] = append(w.messages[sessionID], message.Message{
+	msg := message.Message{
 		ID:        w.nextID("msg"),
 		Role:      message.Assistant,
 		SessionID: sessionID,
 		CreatedAt: time.Now().Unix(),
-	})
+	}
+	// A post-tool split inherits the metadata of the turn's streaming
+	// assistant message so every assistant message in the turn carries the
+	// same model/agent identity.
+	if active := w.activeTurns[sessionID]; len(active) > 0 {
+		for i := range w.messages[sessionID] {
+			source := &w.messages[sessionID][i]
+			if source.Role != message.Assistant || source.ID != active[0].assistantID {
+				continue
+			}
+			msg.Model = source.Model
+			msg.ModelName = source.ModelName
+			msg.Provider = source.Provider
+			break
+		}
+	}
+	w.messages[sessionID] = append(w.messages[sessionID], msg)
 	idx := len(w.messages[sessionID]) - 1
 	if active := w.activeTurns[sessionID]; len(active) > 0 {
 		active[0].assistantID = w.messages[sessionID][idx].ID
