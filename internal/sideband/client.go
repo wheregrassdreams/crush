@@ -55,7 +55,12 @@ type Options struct {
 	DialTimeout      time.Duration
 	HandshakeTimeout time.Duration
 	WriteTimeout     time.Duration
-	RequestTimeout   time.Duration
+	// RequestTimeout is the default deadline for Call, Ping and Features when
+	// the caller's context has no deadline. A caller-supplied deadline is
+	// honored as-is, even when it is longer, so long-running RPCs (such as
+	// commands.execute awaiting compaction) can set their own bounded
+	// deadline. Context cancellation is always honored.
+	RequestTimeout time.Duration
 	// MaxMessageBytes bounds one inbound NDJSON line. Nil uses a large
 	// default (64 MiB) because durable events can exceed the plugin's 16 MiB
 	// inbound limit.
@@ -784,9 +789,18 @@ func (c *Client) SubscribeResult() SubscribeResult {
 	return res
 }
 
+// withRequestTimeout applies Options.RequestTimeout only when ctx has no
+// deadline. Caller-supplied deadlines are honored as-is and never shortened.
+func (c *Client) withRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, c.opts.RequestTimeout)
+}
+
 // Call sends a JSON-RPC request on the active connection and decodes its
-// result into result when non-nil. The request is bounded by the caller's
-// context and Options.RequestTimeout.
+// result into result when non-nil. A caller context with a deadline bounds the
+// request; otherwise Options.RequestTimeout is the default bound.
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
 	c.mu.Lock()
 	if c.closed {
@@ -801,7 +815,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	reqCtx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	return s.request(reqCtx, method, params, result)
 }
@@ -822,7 +836,7 @@ func (c *Client) Ping(ctx context.Context, echo *string) (PingResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	pingCtx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	params := map[string]any{}
 	if echo != nil {
@@ -853,7 +867,7 @@ func (c *Client) Features(ctx context.Context) (FeaturesResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	reqCtx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	var res FeaturesResult
 	if err := s.request(reqCtx, "features", nil, &res); err != nil {

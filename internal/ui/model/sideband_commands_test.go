@@ -5,6 +5,7 @@ import (
 	"image"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
@@ -24,12 +25,13 @@ import (
 
 type sidebandCommandWorkspace struct {
 	testWorkspace
-	merged       []workspace.AgentCommand
-	sideband     []workspace.AgentCommand
-	executeCalls []string
-	executeLines []string
-	executeRes   workspace.CommandResult
-	executeErr   error
+	merged          []workspace.AgentCommand
+	sideband        []workspace.AgentCommand
+	executeCalls    []string
+	executeLines    []string
+	executeRes      workspace.CommandResult
+	executeErr      error
+	executeDeadline time.Time
 }
 
 func (w *sidebandCommandWorkspace) AgentQueuedPrompts(string) int { return 0 }
@@ -47,8 +49,11 @@ func (w *sidebandCommandWorkspace) SidebandCommands(string) []workspace.AgentCom
 	return w.sideband
 }
 
-func (w *sidebandCommandWorkspace) ExecuteCommand(_ context.Context, _ string, line string) (workspace.CommandResult, error) {
+func (w *sidebandCommandWorkspace) ExecuteCommand(ctx context.Context, _ string, line string) (workspace.CommandResult, error) {
 	w.executeCalls = append(w.executeCalls, line)
+	if deadline, ok := ctx.Deadline(); ok {
+		w.executeDeadline = deadline
+	}
 	if w.executeErr != nil {
 		return workspace.CommandResult{}, w.executeErr
 	}
@@ -329,4 +334,56 @@ func TestCompactConversationExecutesSidebandCompact(t *testing.T) {
 	texts := collectNoticeTexts(u)
 	require.Len(t, texts, 1)
 	require.Contains(t, texts[0], "compacted")
+}
+
+func TestSidebandCommandUsesLongBoundedTimeout(t *testing.T) {
+	t.Parallel()
+
+	ws := &sidebandCommandWorkspace{
+		testWorkspace: testWorkspace{cfg: &config.Config{}, agentReady: true},
+		merged: []workspace.AgentCommand{
+			{Name: "compact", Description: "Compact the conversation"},
+		},
+		sideband: []workspace.AgentCommand{
+			{Name: "compact", Description: "Compact the conversation"},
+		},
+		executeRes: workspace.CommandResult{
+			Matched:   true,
+			CommandID: "cmd-compact",
+			Kind:      "success",
+			Text:      "compacted",
+		},
+	}
+	u := newSidebandCommandUI(ws)
+	infos := submitSidebandCommand(t, u, "/compact")
+	require.NotEmpty(t, infos)
+	require.Equal(t, []string{"/compact"}, ws.executeCalls)
+	require.False(t, ws.executeDeadline.IsZero(),
+		"commands.execute must use a bounded caller deadline")
+	require.WithinDuration(t, time.Now().Add(sidebandCommandTimeout), ws.executeDeadline, 5*time.Second)
+
+	compactWS := &sidebandCommandWorkspace{
+		testWorkspace: testWorkspace{cfg: &config.Config{}, agentReady: true},
+		merged: []workspace.AgentCommand{
+			{Name: "compact", Description: "Compact the conversation"},
+		},
+		sideband: []workspace.AgentCommand{
+			{Name: "compact", Description: "Compact the conversation"},
+		},
+		executeRes: workspace.CommandResult{
+			Matched:   true,
+			CommandID: "cmd-compact",
+			Kind:      "success",
+			Text:      "compacted",
+		},
+	}
+	compactUI := newSidebandCommandUI(compactWS)
+	cmd := compactUI.compactConversation()
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(sidebandCommandResultMsg)
+	require.True(t, ok, "Compact Conversation must execute through sideband, got %T", msg)
+	require.Equal(t, []string{"/compact"}, compactWS.executeCalls)
+	require.False(t, compactWS.executeDeadline.IsZero(),
+		"compact commands.execute must use a bounded caller deadline")
+	require.WithinDuration(t, time.Now().Add(sidebandCommandTimeout), compactWS.executeDeadline, 5*time.Second)
 }

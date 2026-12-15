@@ -432,6 +432,36 @@ Other than `initialize`, all require an authenticated connection.
   subscriber of its channel; session-scoped notifications match the
   subscription's `sessions` filter as before.
 
+### 3.6 Client request deadlines and long commands
+
+The plugin imposes no sideband request timeout of its own for
+`commands.execute`: the handler awaits `ctx.commands.execute` (and DSH
+`/compact` awaits its compaction summary) until the command completes, the
+client disconnects, or `$/cancel_request` aborts the signal. Clients must
+therefore keep the request pending for as long as a legitimate command can
+run and bound it with their own generous deadline.
+
+The Crush Go client (`internal/sideband`) treats `Options.RequestTimeout`
+(default 10s) as a default only when the caller's context has no deadline:
+
+- A caller-supplied context deadline is honored as-is, even when it is longer
+  than `RequestTimeout`.
+- A caller context without a deadline (for example `context.Background()`)
+  is bounded by `RequestTimeout`.
+- Context cancellation and connection close still fail the pending request
+  immediately (`context.Canceled`, `ErrClosed`, or `ErrDisconnected`), and a
+  deadline that expires returns `ErrRequestTimeout` wrapping the operation.
+
+Crush's TUI uses a bounded 10-minute context for `commands.execute` so
+`/compact` and other long agent slash commands can finish while a stuck call
+still surfaces a clear timeout error. Workspace `ExecuteCommand` is
+context-driven. Other TUI sideband calls pass explicit bounded deadlines
+(`permissions.set` and `plan.set` 15s; jobs/subagent/queue/goal actions 10s),
+and background workspace refreshes without a caller deadline use the 10s
+default. Session list/metadata/transcript refreshes keep their existing
+explicit 2s–15s bounds, which are now honored instead of being shortened to
+10s.
+
 ---
 
 ## 4. Event channels and subscription semantics
@@ -866,8 +896,12 @@ mounted.
   `{type:"image", mediaType, data, name?}` or staged file receipt
   `{type:"file", receiptId}`. DSH enforces `input.attachments` and returns a
   `kind:"error"` command result for rejected attachments.
-- The handler calls `ctx.commands.execute(agent, line, attachments ?? [], signal)`
-  and supports `$/cancel_request` (or connection close) by aborting `signal`.
+- The handler awaits `ctx.commands.execute(agent, line, attachments ?? [], signal)`
+  with no plugin-side request timeout and supports `$/cancel_request` (or
+  connection close) by aborting `signal`. Long commands such as `/compact`
+  return only after their work completes; clients should keep the request
+  pending under a generous bounded deadline (Crush uses 10 minutes; see
+  §3.6).
 
 Result:
 
@@ -2640,7 +2674,9 @@ idempotently:
    default), or use explicit env/config values. Validate `schemaVersion === 1`
    and `protocolVersion` supported by the client; check `transport`.
 2. **Connect:** open the Unix socket or TCP connection; set read/write
-   deadlines or heartbeat timeout appropriate to the client.
+   deadlines or heartbeat timeout appropriate to the client. Keep the
+   request deadline separate from `commands.execute` (see §3.6): compaction
+   can legitimately outlast short control/refresh timeouts.
 3. **Authenticate + negotiate:** send `initialize` with the bearer token,
    protocol version `1`, and `requestedFeatures`. On `-32001`/`-32002` the
    server closes; re-read discovery (token/socket can change on restart) and

@@ -199,8 +199,9 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 	}
 	for {
 		opts := sideband.Options{
-			ClientName:    "crush",
-			ClientVersion: "acp-frontend",
+			ClientName:     "crush",
+			ClientVersion:  "acp-frontend",
+			RequestTimeout: w.sidebandRequestTimeout,
 			RequestedFeatures: []string{
 				"streaming",
 				"session-events",

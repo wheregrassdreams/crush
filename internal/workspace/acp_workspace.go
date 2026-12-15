@@ -399,6 +399,9 @@ type ACPWorkspace struct {
 	// additive: ACP remains authoritative for sessions, tools, permissions
 	// and committed message content.
 	sideband sidebandRuntime
+	// sidebandRequestTimeout overrides sideband.Options.RequestTimeout in
+	// tests; zero uses the client default.
+	sidebandRequestTimeout time.Duration
 	// sideband job cache: owned jobs per session plus unowned jobs, kept in
 	// first-seen order. jobTracked remembers sessions the UI has refreshed so
 	// a reconnect can reload them; jobSeq orders display rows.

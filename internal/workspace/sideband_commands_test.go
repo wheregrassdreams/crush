@@ -278,3 +278,48 @@ func TestWorkspaceSidebandCommandsOptionalOnOlderServers(t *testing.T) {
 	_, err := host.ExecuteCommand(context.Background(), "sess", "/compact")
 	require.Error(t, err)
 }
+
+func TestWorkspaceSidebandCommandSlowExecutionHonorsCallerDeadline(t *testing.T) {
+	srv := startWSFakeSideband(t)
+	srv.setCommands("sess", []map[string]any{
+		{"name": "compact", "description": "Compact the conversation"},
+	})
+	srv.setCommandExecute(func(sessionID, line string) (map[string]any, *wsFakeSidebandRPCError) {
+		time.Sleep(120 * time.Millisecond)
+		return map[string]any{
+			"matched":   true,
+			"commandId": "cmd-slow",
+			"result":    map[string]any{"kind": "success", "text": "compacted"},
+		}, nil
+	})
+	w := newSidebandStreamWorkspace(t)
+	w.sidebandRequestTimeout = 50 * time.Millisecond
+	markSidebandSessionLoaded(w, "sess")
+	_ = connectWorkspaceSideband(t, w, srv)
+	waitHostCommands(t, w, "sess", func(cmds []AgentCommand) bool { return len(cmds) == 1 })
+
+	host, ok := any(w).(SidebandCommandHost)
+	require.True(t, ok)
+
+	// The command completes after the client's RequestTimeout default but
+	// within the caller's longer deadline, mimicking a long /compact.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	result, err := host.ExecuteCommand(ctx, "sess", "/compact")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
+	require.Equal(t, CommandResult{
+		Matched:   true,
+		CommandID: "cmd-slow",
+		Kind:      "success",
+		Text:      "compacted",
+	}, result)
+	require.Equal(t, "/compact", srv.waitCommandExecute(t).Line)
+
+	// A caller with no deadline still gets the default RequestTimeout bound
+	// and a clearly wrapped timeout error.
+	_, err = host.ExecuteCommand(context.Background(), "sess", "/compact")
+	require.ErrorIs(t, err, sideband.ErrRequestTimeout)
+	require.Contains(t, err.Error(), "sideband commands.execute")
+}

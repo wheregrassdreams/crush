@@ -4,12 +4,19 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
 )
+
+// sidebandCommandTimeout bounds one commands.execute round trip. Agent slash
+// commands may legitimately run long (for example /compact awaits the full
+// compaction summary before replying), so the bound is generous while still
+// surfacing a clear timeout error instead of waiting forever.
+const sidebandCommandTimeout = 10 * time.Minute
 
 // sidebandCommandResultMsg carries the outcome of a sideband commands.execute
 // call back into the UI event loop. The transcript renders a local notice and
@@ -68,7 +75,9 @@ func (m *UI) handleSidebandCommand(line string) (tea.Cmd, bool) {
 
 func (m *UI) executeSidebandCommand(host workspace.SidebandCommandHost, sessionID, line string) tea.Cmd {
 	return func() tea.Msg {
-		result, err := host.ExecuteCommand(context.Background(), sessionID, line)
+		ctx, cancel := context.WithTimeout(context.Background(), sidebandCommandTimeout)
+		defer cancel()
+		result, err := host.ExecuteCommand(ctx, sessionID, line)
 		return sidebandCommandResultMsg{
 			sessionID: sessionID,
 			line:      line,

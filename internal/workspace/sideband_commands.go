@@ -92,7 +92,9 @@ func (w *ACPWorkspace) sidebandCommandsSnapshotMap() map[string][]AgentCommand {
 }
 
 // ExecuteCommand implements [SidebandCommandHost] by calling
-// commands.execute on the active sideband connection.
+// commands.execute on the active sideband connection. The caller's context
+// bounds the request; commands.execute can legitimately run long (for example
+// /compact awaits compaction), so callers choose an appropriate deadline.
 func (w *ACPWorkspace) ExecuteCommand(ctx context.Context, sessionID, line string) (CommandResult, error) {
 	client := w.sidebandCommandClient()
 	if client == nil {
