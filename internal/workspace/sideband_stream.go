@@ -1,0 +1,742 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/crush/internal/capability"
+	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/sideband"
+)
+
+const (
+	sidebandInitialBackoff = 100 * time.Millisecond
+	sidebandMaxBackoff     = 2 * time.Second
+)
+
+// sidebandRuntime owns the optional sideband connection lifecycle. The
+// connection runs in its own goroutine so a missing or slow sideband never
+// blocks workspace startup or ACP update handling.
+type sidebandRuntime struct {
+	mu      sync.Mutex
+	client  *sideband.Client
+	started bool
+	wg      sync.WaitGroup
+}
+
+type sidebandCategory string
+
+const (
+	sidebandText      sidebandCategory = "text"
+	sidebandReasoning sidebandCategory = "reasoning"
+)
+
+// sidebandSessionState tracks live attempts and sideband drafts for one
+// session. Drafts remain queued after a committed end frame until an ACP
+// committed chunk reconciles them; abandoned/retried/disconnected drafts are
+// removed from the rendered transcript so ACP committed data can fill it.
+type sidebandSessionState struct {
+	current  *sidebandAttempt
+	attempts map[string]*sidebandAttempt
+	pending  map[sidebandCategory][]*sidebandDraft
+}
+
+type sidebandAttempt struct {
+	attemptID string
+	revision  int
+	turn      int
+	step      int
+	nextIndex int
+	desynced  bool
+	committed map[sidebandCategory]bool
+	drafts    map[sidebandCategory]*sidebandDraft
+}
+
+// sidebandDraft is the text one sideband attempt contributed to a rendered
+// assistant message. Its content is a contiguous suffix/last occurrence in
+// the matching reasoning or text part of messageID.
+type sidebandDraft struct {
+	attemptID string
+	category  sidebandCategory
+	messageID string
+	content   string
+	consumed  bool
+	attempt   *sidebandAttempt
+}
+
+// SidebandActive reports whether an authenticated sideband subscription is
+// currently connected.
+func (w *ACPWorkspace) SidebandActive() bool {
+	w.sideband.mu.Lock()
+	defer w.sideband.mu.Unlock()
+	return w.sideband.client != nil
+}
+
+// startSideband starts the asynchronous optional sideband connection loop.
+func (w *ACPWorkspace) startSideband() {
+	if w.ctx == nil {
+		return
+	}
+	w.sideband.mu.Lock()
+	if w.sideband.started {
+		w.sideband.mu.Unlock()
+		return
+	}
+	w.sideband.started = true
+	w.sideband.wg.Add(1)
+	w.sideband.mu.Unlock()
+	go w.runSideband()
+}
+
+// shutdownSideband stops the sideband loop and closes any live connection.
+// Callers cancel w.ctx first so the loop exits promptly.
+func (w *ACPWorkspace) shutdownSideband() {
+	w.sideband.mu.Lock()
+	c := w.sideband.client
+	w.sideband.client = nil
+	started := w.sideband.started
+	w.sideband.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+	if started {
+		w.sideband.wg.Wait()
+	}
+}
+
+func (w *ACPWorkspace) runSideband() {
+	defer w.sideband.wg.Done()
+	ctx := w.ctx
+	if ctx == nil {
+		return
+	}
+	backoff := sidebandInitialBackoff
+	missingLogged := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		opts := sideband.Options{
+			ClientName:     "crush",
+			ClientVersion:  "acp-frontend",
+			Sessions:       []string{"*"},
+			Channels:       []string{"stream", "session"},
+			OnStream:       w.handleSidebandStream,
+			OnSessionEvent: w.handleSidebandSessionEvent,
+		}
+		client, err := sideband.Connect(ctx, opts)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, sideband.ErrNotConfigured) {
+				if !missingLogged {
+					// Sideband is optional: absence is a debug detail,
+					// never a warning or user-facing error.
+					slog.Debug("Sideband not available", "error", err)
+					missingLogged = true
+				}
+			} else {
+				slog.Debug("Sideband connection failed", "error", err)
+			}
+			if !sidebandSleep(ctx, backoff) {
+				return
+			}
+			backoff = sidebandNextBackoff(backoff)
+			continue
+		}
+		missingLogged = false
+		backoff = sidebandInitialBackoff
+		w.attachSideband(client)
+		slog.Debug("Sideband connected",
+			"transport", client.Endpoint().Network,
+			"source", client.Endpoint().Source)
+
+		select {
+		case <-ctx.Done():
+			w.detachSideband(client, "sideband closed")
+			_ = client.Close()
+			return
+		case <-client.Done():
+			reason := "sideband disconnected"
+			if err := client.Err(); err != nil {
+				reason += ": " + err.Error()
+				slog.Debug("Sideband disconnected", "error", err)
+			}
+			w.detachSideband(client, reason)
+			_ = client.Close()
+			if !sidebandSleep(ctx, backoff) {
+				return
+			}
+			backoff = sidebandNextBackoff(backoff)
+		}
+	}
+}
+
+func sidebandNextBackoff(current time.Duration) time.Duration {
+	next := current * 2
+	if next > sidebandMaxBackoff {
+		return sidebandMaxBackoff
+	}
+	return next
+}
+
+func sidebandSleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
+	w.sideband.mu.Lock()
+	w.sideband.client = client
+	w.sideband.mu.Unlock()
+	info := client.InitializeResult()
+	reason := "sideband handshake negotiated"
+	if info.Server.Name != "" {
+		reason = "sideband " + info.Server.Name + " negotiated"
+	}
+	if len(info.NegotiatedFeatures) > 0 {
+		reason += " " + strings.Join(info.NegotiatedFeatures, ", ")
+	}
+	w.setRuntimeCapability(capability.LiveStreaming, capability.Observation{
+		State:  capability.Advertised,
+		Source: capability.SourceSideband,
+		Scope:  w.capabilityScope(),
+		Reason: reason,
+	})
+}
+
+func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
+	w.sideband.mu.Lock()
+	if w.sideband.client == client {
+		w.sideband.client = nil
+	}
+	w.sideband.mu.Unlock()
+	w.setRuntimeCapability(capability.LiveStreaming, capability.Observation{
+		State:  capability.Denied,
+		Source: capability.SourceSideband,
+		Scope:  w.capabilityScope(),
+		Reason: reason,
+	})
+	w.discardAllSidebandDrafts()
+}
+
+func (w *ACPWorkspace) handleSidebandSessionEvent(sideband.SessionEventNotification) {
+	// Durable state remains ACP-authoritative in this frontend. The callback
+	// accepts session/event frames without treating unknown event types as
+	// errors; live transcript streaming is folded from assistant/stream and
+	// reconciled when ACP commits the authoritative assistant chunks.
+}
+
+func (w *ACPWorkspace) handleSidebandStream(n sideband.StreamNotification) {
+	frame := n.Frame
+	sessionID := n.SessionID
+	if sessionID == "" {
+		sessionID = frame.SessionID
+	}
+	if sessionID == "" || frame.AttemptID == "" {
+		return
+	}
+	switch frame.Type {
+	case sideband.StreamFrameStart:
+		w.handleSidebandStart(sessionID, frame)
+	case sideband.StreamFrameChunk:
+		w.handleSidebandChunk(sessionID, frame)
+	case sideband.StreamFrameEnd:
+		w.handleSidebandEnd(sessionID, frame)
+	}
+}
+
+func (w *ACPWorkspace) sidebandSessionLocked(sessionID string) *sidebandSessionState {
+	if w.sidebandSessions == nil {
+		w.sidebandSessions = make(map[string]*sidebandSessionState)
+	}
+	st := w.sidebandSessions[sessionID]
+	if st == nil {
+		st = &sidebandSessionState{
+			attempts: make(map[string]*sidebandAttempt),
+			pending:  make(map[sidebandCategory][]*sidebandDraft),
+		}
+		w.sidebandSessions[sessionID] = st
+	}
+	if st.attempts == nil {
+		st.attempts = make(map[string]*sidebandAttempt)
+	}
+	if st.pending == nil {
+		st.pending = make(map[sidebandCategory][]*sidebandDraft)
+	}
+	return st
+}
+
+func newSidebandAttempt(frame sideband.StreamFrame) *sidebandAttempt {
+	return &sidebandAttempt{
+		attemptID: frame.AttemptID,
+		revision:  frame.Revision,
+		turn:      frame.Turn,
+		step:      frame.Step,
+		committed: make(map[sidebandCategory]bool),
+		drafts:    make(map[sidebandCategory]*sidebandDraft),
+	}
+}
+
+func (w *ACPWorkspace) handleSidebandStart(sessionID string, frame sideband.StreamFrame) {
+	w.mu.Lock()
+	st := w.sidebandSessionLocked(sessionID)
+	var discard []*sidebandDraft
+
+	if existing := st.attempts[frame.AttemptID]; existing != nil {
+		if frame.Revision < existing.revision || frame.Revision == existing.revision {
+			w.mu.Unlock()
+			return
+		}
+		discard = append(discard, sidebandAttemptDrafts(existing)...)
+		delete(st.attempts, frame.AttemptID)
+		if st.current == existing {
+			st.current = nil
+		}
+	}
+	if cur := st.current; cur != nil {
+		// A new attempt while the previous one never ended is a retry or
+		// replacement: drop the old live draft.
+		discard = append(discard, sidebandAttemptDrafts(cur)...)
+		delete(st.attempts, cur.attemptID)
+		st.current = nil
+	}
+	attempt := newSidebandAttempt(frame)
+	st.attempts[frame.AttemptID] = attempt
+	st.current = attempt
+	snapshots := w.discardSidebandDraftsLocked(sessionID, st, discard)
+	w.mu.Unlock()
+	w.emitSidebandSnapshots(sessionID, snapshots)
+}
+
+func sidebandAttemptDrafts(attempt *sidebandAttempt) []*sidebandDraft {
+	if attempt == nil {
+		return nil
+	}
+	out := make([]*sidebandDraft, 0, len(attempt.drafts))
+	for _, d := range attempt.drafts {
+		if d != nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func sidebandDelta(delta *sideband.StreamDelta) (sidebandCategory, string, bool) {
+	if delta == nil || delta.Text == "" {
+		return "", "", false
+	}
+	switch delta.Kind {
+	case sideband.DeltaText:
+		return sidebandText, delta.Text, true
+	case sideband.DeltaReasoning:
+		return sidebandReasoning, delta.Text, true
+	default:
+		return "", "", false
+	}
+}
+
+func (w *ACPWorkspace) handleSidebandChunk(sessionID string, frame sideband.StreamFrame) {
+	w.mu.Lock()
+	st := w.sidebandSessions[sessionID]
+	if st == nil {
+		w.mu.Unlock()
+		return
+	}
+	attempt := st.attempts[frame.AttemptID]
+	if attempt == nil {
+		w.mu.Unlock()
+		return
+	}
+	if frame.Revision < attempt.revision {
+		w.mu.Unlock()
+		return
+	}
+	if frame.Revision > attempt.revision {
+		attempt.revision = frame.Revision
+	}
+	if attempt.desynced {
+		w.mu.Unlock()
+		return
+	}
+	if frame.Index != attempt.nextIndex {
+		// A gap means the live draft can no longer be trusted. Drop it and
+		// wait for ACP committed chunks to supply the full content.
+		attempt.desynced = true
+		snapshots := w.discardSidebandDraftsLocked(sessionID, st, sidebandAttemptDrafts(attempt))
+		w.mu.Unlock()
+		w.emitSidebandSnapshots(sessionID, snapshots)
+		return
+	}
+	attempt.nextIndex++
+
+	category, text, ok := sidebandDelta(frame.Delta)
+	if !ok || attempt.committed[category] {
+		w.mu.Unlock()
+		return
+	}
+	msgID, snapshot, created, applied := w.appendSidebandTextLocked(sessionID, category == sidebandReasoning, text)
+	if !applied {
+		w.mu.Unlock()
+		return
+	}
+	draft := attempt.drafts[category]
+	if draft == nil || draft.consumed || draft.messageID != msgID {
+		draft = &sidebandDraft{
+			attemptID: attempt.attemptID,
+			category:  category,
+			messageID: msgID,
+			attempt:   attempt,
+		}
+		attempt.drafts[category] = draft
+		st.pending[category] = append(st.pending[category], draft)
+	}
+	draft.content += text
+	w.mu.Unlock()
+	if created || applied {
+		if created {
+			w.emitStreamedMessage(sessionID, snapshot, true, true)
+		} else {
+			w.emitStreamedMessage(sessionID, snapshot, false, true)
+		}
+	}
+}
+
+// appendSidebandTextLocked folds one live delta into the active assistant
+// message using the same ordering rules as ACP committed chunks: text after
+// tool activity splits into a new assistant message. Callers hold w.mu.
+func (w *ACPWorkspace) appendSidebandTextLocked(sessionID string, reasoning bool, text string) (string, message.Message, bool, bool) {
+	idx := w.lastAssistantLocked(sessionID)
+	created := false
+	if idx >= 0 && assistantHasToolActivity(&w.messages[sessionID][idx]) {
+		idx = w.newAssistantLocked(sessionID)
+		created = true
+	}
+	if idx < 0 && w.replay[sessionID] {
+		idx = w.newAssistantLocked(sessionID)
+		created = true
+	}
+	if idx < 0 {
+		return "", message.Message{}, false, false
+	}
+	msg := &w.messages[sessionID][idx]
+	if !reasoning {
+		msg.FinishThinking()
+	}
+	appendTextToMessage(msg, text, reasoning)
+	msg.UpdatedAt = time.Now().Unix()
+	return msg.ID, *msg, created, true
+}
+
+func (w *ACPWorkspace) handleSidebandEnd(sessionID string, frame sideband.StreamFrame) {
+	w.mu.Lock()
+	st := w.sidebandSessions[sessionID]
+	if st == nil {
+		w.mu.Unlock()
+		return
+	}
+	attempt := st.attempts[frame.AttemptID]
+	if attempt == nil {
+		w.mu.Unlock()
+		return
+	}
+	if frame.Revision < attempt.revision {
+		w.mu.Unlock()
+		return
+	}
+	delete(st.attempts, frame.AttemptID)
+	if st.current == attempt {
+		st.current = nil
+	}
+	var snapshots []message.Message
+	if frame.Outcome == nil || frame.Outcome.Kind != sideband.OutcomeCommitted {
+		// Abandoned attempts have no durable message: remove the live draft.
+		snapshots = w.discardSidebandDraftsLocked(sessionID, st, sidebandAttemptDrafts(attempt))
+	}
+	w.mu.Unlock()
+	w.emitSidebandSnapshots(sessionID, snapshots)
+}
+
+// reconcileSidebandText reconciles an ACP committed assistant or thought
+// chunk with a pending sideband draft. When a draft exists, the committed
+// chunk replaces it in place (so a live full draft is not duplicated and a
+// partial draft is completed by committed data). It returns false when no
+// draft applies and the caller should append the committed chunk normally.
+func (w *ACPWorkspace) reconcileSidebandText(sessionID string, reasoning bool, committed string, emit bool) bool {
+	category := sidebandText
+	if reasoning {
+		category = sidebandReasoning
+	}
+	w.mu.Lock()
+	st := w.sidebandSessions[sessionID]
+	if st == nil {
+		w.mu.Unlock()
+		return false
+	}
+	queue := st.pending[category]
+	var draft *sidebandDraft
+	for len(queue) > 0 {
+		candidate := queue[0]
+		queue = queue[1:]
+		if candidate == nil || candidate.consumed || candidate.content == "" {
+			continue
+		}
+		draft = candidate
+		break
+	}
+	if len(queue) == 0 {
+		delete(st.pending, category)
+	} else {
+		st.pending[category] = queue
+	}
+	if draft == nil {
+		w.mu.Unlock()
+		return false
+	}
+	draft.consumed = true
+	if draft.attempt != nil {
+		if draft.attempt.drafts[category] == draft {
+			delete(draft.attempt.drafts, category)
+		}
+		draft.attempt.committed[category] = true
+	}
+
+	idx, partIdx := w.findSidebandPartLocked(sessionID, draft.messageID, category, draft.content)
+	if idx < 0 || partIdx < 0 {
+		w.mu.Unlock()
+		return false
+	}
+	msg := &w.messages[sessionID][idx]
+	oldText := sidebandPartText(msg.Parts[partIdx], category)
+	newText := replaceSidebandDraft(oldText, draft.content, committed)
+	changed := newText != oldText
+	if changed {
+		msg.Parts[partIdx] = setSidebandPartText(msg.Parts[partIdx], category, newText)
+	}
+	if !reasoning && changed {
+		msg.FinishThinking()
+	}
+	if changed {
+		msg.UpdatedAt = time.Now().Unix()
+		snapshot := *msg
+		w.mu.Unlock()
+		if emit {
+			w.markTranscriptDirty(sessionID)
+			w.emitStreamedMessage(sessionID, snapshot, false, true)
+		}
+		return true
+	}
+	w.mu.Unlock()
+	return true
+}
+
+func sidebandPartText(part message.ContentPart, category sidebandCategory) string {
+	switch p := part.(type) {
+	case message.ReasoningContent:
+		if category == sidebandReasoning {
+			return p.Thinking
+		}
+	case message.TextContent:
+		if category == sidebandText {
+			return p.Text
+		}
+	}
+	return ""
+}
+
+func setSidebandPartText(part message.ContentPart, category sidebandCategory, text string) message.ContentPart {
+	switch p := part.(type) {
+	case message.ReasoningContent:
+		if category == sidebandReasoning {
+			p.Thinking = text
+			return p
+		}
+	case message.TextContent:
+		if category == sidebandText {
+			p.Text = text
+			return p
+		}
+	}
+	return part
+}
+
+func replaceSidebandDraft(partText, draft, committed string) string {
+	if draft == "" {
+		return partText + committed
+	}
+	if idx := strings.LastIndex(partText, draft); idx >= 0 {
+		return partText[:idx] + committed + partText[idx+len(draft):]
+	}
+	return partText + committed
+}
+
+func removeSidebandDraft(partText, draft string) string {
+	if draft == "" {
+		return partText
+	}
+	if idx := strings.LastIndex(partText, draft); idx >= 0 {
+		return partText[:idx] + partText[idx+len(draft):]
+	}
+	return partText
+}
+
+func (w *ACPWorkspace) findSidebandPartLocked(sessionID, messageID string, category sidebandCategory, content string) (int, int) {
+	if content == "" {
+		return -1, -1
+	}
+	msgs := w.messages[sessionID]
+	find := func(msg *message.Message) int {
+		for i, part := range msg.Parts {
+			text := sidebandPartText(part, category)
+			if text != "" && strings.Contains(text, content) {
+				return i
+			}
+		}
+		return -1
+	}
+	if messageID != "" {
+		for i := range msgs {
+			if msgs[i].Role == message.Assistant && msgs[i].ID == messageID {
+				if partIdx := find(&msgs[i]); partIdx >= 0 {
+					return i, partIdx
+				}
+			}
+		}
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != message.Assistant {
+			continue
+		}
+		if partIdx := find(&msgs[i]); partIdx >= 0 {
+			return i, partIdx
+		}
+	}
+	return -1, -1
+}
+
+// discardSidebandDraftsLocked removes drafts from pending queues and from the
+// rendered message parts, returning updated snapshots for emission. Callers
+// hold w.mu.
+func (w *ACPWorkspace) discardSidebandDraftsLocked(sessionID string, st *sidebandSessionState, drafts []*sidebandDraft) []message.Message {
+	if len(drafts) == 0 {
+		return nil
+	}
+	seen := make(map[*sidebandDraft]bool, len(drafts))
+	changed := make(map[int]bool)
+	for _, draft := range drafts {
+		if draft == nil || seen[draft] || draft.consumed {
+			continue
+		}
+		seen[draft] = true
+		draft.consumed = true
+		if draft.attempt != nil && draft.attempt.drafts[draft.category] == draft {
+			delete(draft.attempt.drafts, draft.category)
+		}
+		if st != nil {
+			queue := st.pending[draft.category]
+			filtered := queue[:0]
+			for _, entry := range queue {
+				if entry != draft {
+					filtered = append(filtered, entry)
+				}
+			}
+			if len(filtered) == 0 {
+				delete(st.pending, draft.category)
+			} else {
+				st.pending[draft.category] = filtered
+			}
+		}
+		idx, partIdx := w.findSidebandPartLocked(sessionID, draft.messageID, draft.category, draft.content)
+		if idx < 0 || partIdx < 0 {
+			continue
+		}
+		msg := &w.messages[sessionID][idx]
+		oldText := sidebandPartText(msg.Parts[partIdx], draft.category)
+		newText := removeSidebandDraft(oldText, draft.content)
+		if newText == "" {
+			msg.Parts = append(msg.Parts[:partIdx], msg.Parts[partIdx+1:]...)
+		} else {
+			msg.Parts[partIdx] = setSidebandPartText(msg.Parts[partIdx], draft.category, newText)
+		}
+		msg.UpdatedAt = time.Now().Unix()
+		changed[idx] = true
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(changed))
+	for idx := range changed {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	out := make([]message.Message, 0, len(indices))
+	for _, idx := range indices {
+		out = append(out, w.messages[sessionID][idx])
+	}
+	return out
+}
+
+func (w *ACPWorkspace) emitSidebandSnapshots(sessionID string, snapshots []message.Message) {
+	if len(snapshots) == 0 {
+		return
+	}
+	w.markTranscriptDirty(sessionID)
+	for _, snapshot := range snapshots {
+		w.emitStreamedMessage(sessionID, snapshot, false, true)
+	}
+}
+
+// discardAllSidebandDrafts drops every live or pending sideband draft after a
+// disconnect or reconnect. ACP committed chunks remain authoritative and can
+// rebuild the full message through the normal path.
+func (w *ACPWorkspace) discardAllSidebandDrafts() {
+	type sessionSnapshots struct {
+		sessionID string
+		snapshots []message.Message
+	}
+	var updates []sessionSnapshots
+	w.mu.Lock()
+	for sessionID, st := range w.sidebandSessions {
+		seen := make(map[*sidebandDraft]bool)
+		var drafts []*sidebandDraft
+		for _, queue := range st.pending {
+			for _, draft := range queue {
+				if draft != nil && !seen[draft] {
+					seen[draft] = true
+					drafts = append(drafts, draft)
+				}
+			}
+		}
+		for _, attempt := range st.attempts {
+			for _, draft := range attempt.drafts {
+				if draft != nil && !seen[draft] {
+					seen[draft] = true
+					drafts = append(drafts, draft)
+				}
+			}
+		}
+		snaps := w.discardSidebandDraftsLocked(sessionID, st, drafts)
+		if len(snaps) > 0 {
+			updates = append(updates, sessionSnapshots{sessionID: sessionID, snapshots: snaps})
+		}
+		st.attempts = make(map[string]*sidebandAttempt)
+		st.pending = make(map[sidebandCategory][]*sidebandDraft)
+		st.current = nil
+	}
+	w.mu.Unlock()
+	for _, update := range updates {
+		w.emitSidebandSnapshots(update.sessionID, update.snapshots)
+	}
+}

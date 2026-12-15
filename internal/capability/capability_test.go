@@ -64,8 +64,9 @@ func TestSourcesAndScope(t *testing.T) {
 	require.Equal(t, Source("probe"), SourceProbe)
 	require.Equal(t, Source("default"), SourceDefault)
 	require.Equal(t, Source("negotiation"), SourceNegotiation)
+	require.Equal(t, Source("sideband"), SourceSideband)
 	for _, source := range []Source{
-		SourceInitialize, SourceSession, SourceProbe, SourceDefault, SourceNegotiation,
+		SourceInitialize, SourceSession, SourceProbe, SourceDefault, SourceNegotiation, SourceSideband,
 	} {
 		require.True(t, source.Valid())
 	}

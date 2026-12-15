@@ -38,6 +38,7 @@ func capabilitiesFromSet(set capability.Set) Capabilities {
 		Subagents:     set.Bool(capability.Subagents),
 		Queue:         set.Bool(capability.Queue),
 		Steer:         set.Bool(capability.Steer),
+		LiveStreaming: set.Bool(capability.LiveStreaming),
 	}
 }
 
@@ -172,6 +173,7 @@ func capabilitySetFromLegacyCaps(caps Capabilities, scope capability.Scope) capa
 		observe(capability.Subagents, caps.Subagents),
 		observe(capability.Queue, caps.Queue),
 		observe(capability.Steer, caps.Steer),
+		observe(capability.LiveStreaming, caps.LiveStreaming),
 	)
 }
 
@@ -184,13 +186,30 @@ func (w *ACPWorkspace) capabilityScope() capability.Scope {
 // the legacy bool projection when a test constructed the workspace without a
 // handshake.
 func (w *ACPWorkspace) capabilitySet() capability.Set {
-	if w.capSet.Len() > 0 {
-		return w.capSet
+	var base capability.Set
+	switch {
+	case w.capSet.Len() > 0:
+		base = w.capSet
+	case w.caps.Set.Len() > 0:
+		base = w.caps.Set
+	default:
+		base = capabilitySetFromLegacyCaps(w.caps, w.capabilityScope())
 	}
-	if w.caps.Set.Len() > 0 {
-		return w.caps.Set
+	w.capRuntimeMu.RLock()
+	extra := w.runtimeCaps
+	w.capRuntimeMu.RUnlock()
+	if extra.Len() == 0 {
+		return base
 	}
-	return capabilitySetFromLegacyCaps(w.caps, w.capabilityScope())
+	return base.Merge(extra)
+}
+
+// setRuntimeCapability overlays one post-initialize observation (for example
+// a sideband handshake) on the workspace capability set.
+func (w *ACPWorkspace) setRuntimeCapability(name string, obs capability.Observation) {
+	w.capRuntimeMu.Lock()
+	w.runtimeCaps = w.runtimeCaps.Set(name, obs)
+	w.capRuntimeMu.Unlock()
 }
 
 // CapabilitySet implements [CapabilityHost].
@@ -205,10 +224,16 @@ func (w *ACPWorkspace) CapabilitySetForSession(sessionID string) capability.Set 
 	w.mu.Lock()
 	set, ok := w.sessionCaps[sessionID]
 	w.mu.Unlock()
-	if ok && set.Len() > 0 {
+	if !ok || set.Len() == 0 {
+		return w.capabilitySet()
+	}
+	w.capRuntimeMu.RLock()
+	extra := w.runtimeCaps
+	w.capRuntimeMu.RUnlock()
+	if extra.Len() == 0 {
 		return set
 	}
-	return w.capabilitySet()
+	return set.Merge(extra)
 }
 
 // recordSessionCapabilities layers observations made by session/new over the

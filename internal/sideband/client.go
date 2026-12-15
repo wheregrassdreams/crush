@@ -1,0 +1,700 @@
+package sideband
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultDialTimeout      = 5 * time.Second
+	defaultHandshakeTimeout = 10 * time.Second
+	defaultWriteTimeout     = 10 * time.Second
+	defaultRequestTimeout   = 10 * time.Second
+	defaultMaxMessageBytes  = 64 * 1024 * 1024
+	readerBufferBytes       = 64 * 1024
+)
+
+// Options configures a sideband client connection and its callbacks. Zero
+// values use the documented defaults and the process environment.
+type Options struct {
+	// DiscoveryFile overrides $DSH_SIDEBAND_DISCOVERY.
+	DiscoveryFile string
+	// SocketPath overrides $DSH_SIDEBAND_SOCKET. When set, discovery is not
+	// read.
+	SocketPath string
+	// Transport overrides $DSH_SIDEBAND_TRANSPORT when SocketPath is set.
+	Transport string
+	// Token overrides $DSH_SIDEBAND_TOKEN for a direct socket.
+	Token string
+
+	// RequestedFeatures is sent during initialize. Nil requests the ready
+	// streaming and session-events features.
+	RequestedFeatures []string
+	// RequiredFeatures defaults to RequestedFeatures and must be ready and
+	// negotiated during initialize.
+	RequiredFeatures []string
+	// Sessions is the subscribe session filter. Nil subscribes to "*".
+	Sessions []string
+	// Channels is the subscribe channel list. Nil subscribes to stream and
+	// session.
+	Channels []string
+
+	ClientName    string
+	ClientVersion string
+
+	DialTimeout      time.Duration
+	HandshakeTimeout time.Duration
+	WriteTimeout     time.Duration
+	RequestTimeout   time.Duration
+	// MaxMessageBytes bounds one inbound NDJSON line. Nil uses a large
+	// default (64 MiB) because durable events can exceed the plugin's 16 MiB
+	// inbound limit.
+	MaxMessageBytes int
+
+	// OnStream is called on the read loop for each assistant/stream
+	// notification.
+	OnStream func(StreamNotification)
+	// OnSessionEvent is called on the read loop for each session/event
+	// notification.
+	OnSessionEvent func(SessionEventNotification)
+	// OnDisconnect is called once when the active connection ends, including
+	// on Close.
+	OnDisconnect func(error)
+}
+
+func (o Options) withDefaults() Options {
+	if o.ClientName == "" {
+		o.ClientName = "crush"
+	}
+	if o.ClientVersion == "" {
+		o.ClientVersion = "acp-frontend"
+	}
+	if o.DialTimeout <= 0 {
+		o.DialTimeout = defaultDialTimeout
+	}
+	if o.HandshakeTimeout <= 0 {
+		o.HandshakeTimeout = defaultHandshakeTimeout
+	}
+	if o.WriteTimeout <= 0 {
+		o.WriteTimeout = defaultWriteTimeout
+	}
+	if o.RequestTimeout <= 0 {
+		o.RequestTimeout = defaultRequestTimeout
+	}
+	if o.MaxMessageBytes <= 0 {
+		o.MaxMessageBytes = defaultMaxMessageBytes
+	}
+	if o.RequestedFeatures == nil {
+		o.RequestedFeatures = []string{"streaming", "session-events"}
+	}
+	if o.RequiredFeatures == nil {
+		o.RequiredFeatures = append([]string(nil), o.RequestedFeatures...)
+	}
+	if o.Sessions == nil {
+		o.Sessions = []string{"*"}
+	}
+	if o.Channels == nil {
+		o.Channels = []string{"stream", "session"}
+	}
+	return o
+}
+
+func (o Options) endpointOptions() Options {
+	return Options{
+		DiscoveryFile: o.DiscoveryFile,
+		SocketPath:    o.SocketPath,
+		Transport:     o.Transport,
+		Token:         o.Token,
+	}
+}
+
+type rpcResponse struct {
+	result json.RawMessage
+	err    error
+}
+
+type connSession struct {
+	conn         net.Conn
+	reader       *bufio.Reader
+	writeMu      sync.Mutex
+	mu           sync.Mutex
+	pending      map[uint64]chan rpcResponse
+	closed       bool
+	err          error
+	done         chan struct{}
+	closeOnce    sync.Once
+	nextID       atomic.Uint64
+	writeTimeout time.Duration
+	maxLineBytes int
+}
+
+func newConnSession(conn net.Conn, opts Options) *connSession {
+	return &connSession{
+		conn:         conn,
+		reader:       bufio.NewReaderSize(conn, readerBufferBytes),
+		pending:      make(map[uint64]chan rpcResponse),
+		done:         make(chan struct{}),
+		writeTimeout: opts.WriteTimeout,
+		maxLineBytes: opts.MaxMessageBytes,
+	}
+}
+
+// Err returns the reason the connection ended, if any.
+func (s *connSession) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+func (s *connSession) close(err error) {
+	s.closeOnce.Do(func() {
+		if err == nil {
+			err = ErrClosed
+		}
+		s.mu.Lock()
+		s.closed = true
+		s.err = err
+		pending := s.pending
+		s.pending = nil
+		s.mu.Unlock()
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+		for _, ch := range pending {
+			select {
+			case ch <- rpcResponse{err: err}:
+			default:
+			}
+		}
+		close(s.done)
+	})
+}
+
+func (s *connSession) removePending(id uint64) {
+	s.mu.Lock()
+	delete(s.pending, id)
+	s.mu.Unlock()
+}
+
+func (s *connSession) writeLine(line []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.writeTimeout > 0 && s.conn != nil {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+		defer func() { _ = s.conn.SetWriteDeadline(time.Time{}) }()
+	}
+	_, err := s.conn.Write(append(line, '\n'))
+	return err
+}
+
+func (s *connSession) request(ctx context.Context, method string, params any, result any) error {
+	id := s.nextID.Add(1)
+	ch := make(chan rpcResponse, 1)
+	s.mu.Lock()
+	if s.closed {
+		err := s.err
+		s.mu.Unlock()
+		if err == nil {
+			err = ErrClosed
+		}
+		return err
+	}
+	s.pending[id] = ch
+	s.mu.Unlock()
+
+	line, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		s.removePending(id)
+		return fmt.Errorf("sideband: encode %s request: %w", method, err)
+	}
+	if err := s.writeLine(line); err != nil {
+		s.removePending(id)
+		return fmt.Errorf("%w: write %s: %w", ErrDisconnected, method, err)
+	}
+
+	select {
+	case resp := <-ch:
+		if resp.err != nil {
+			return resp.err
+		}
+		if result != nil && len(resp.result) > 0 {
+			if err := json.Unmarshal(resp.result, result); err != nil {
+				return fmt.Errorf("sideband: decode %s result: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		s.removePending(id)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %s: %w", ErrRequestTimeout, method, ctx.Err())
+		}
+		return ctx.Err()
+	case <-s.done:
+		s.removePending(id)
+		if err := s.Err(); err != nil {
+			return err
+		}
+		return ErrDisconnected
+	}
+}
+
+func (s *connSession) readLine() (string, error) {
+	line, err := s.reader.ReadBytes('\n')
+	if len(line) > s.maxLineBytes {
+		return "", fmt.Errorf("%w: message exceeds %d bytes", ErrProtocol, s.maxLineBytes)
+	}
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return strings.TrimRight(string(line), "\r"), nil
+		}
+		return "", err
+	}
+	return strings.TrimRight(string(line), "\r\n"), nil
+}
+
+// Client is one sideband connection: authenticated, initialized and
+// subscribed. Callbacks run on the connection's read goroutine; Close or
+// Reconnect stops that goroutine and fails pending requests.
+type Client struct {
+	opts Options
+
+	mu        sync.Mutex
+	sess      *connSession
+	closed    bool
+	manifest  InitializeResult
+	subscribe SubscribeResult
+	endpoint  Endpoint
+	lastErr   error
+}
+
+// Connect resolves the endpoint (using Options, environment variables and the
+// discovery file), dials it, performs the authenticated initialize handshake,
+// validates the protocol and required ready features, and subscribes to the
+// configured sessions and channels. Missing discovery returns an error
+// wrapping ErrNotConfigured.
+func Connect(ctx context.Context, opts Options) (*Client, error) {
+	c := &Client{opts: opts.withDefaults()}
+	if err := c.connect(ctx); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Client) connect(ctx context.Context) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	c.mu.Unlock()
+
+	ep, err := ResolveEndpoint(c.opts.endpointOptions())
+	if err != nil {
+		c.setLastErr(err)
+		return err
+	}
+	s, manifest, sub, err := c.dialAndHandshake(ctx, ep)
+	if err != nil {
+		c.setLastErr(err)
+		return err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		s.close(ErrClosed)
+		return ErrClosed
+	}
+	select {
+	case <-s.done:
+		c.mu.Unlock()
+		err := s.Err()
+		if err == nil {
+			err = ErrDisconnected
+		}
+		c.setLastErr(err)
+		return err
+	default:
+	}
+	c.sess = s
+	c.manifest = manifest
+	c.subscribe = sub
+	c.endpoint = ep
+	c.lastErr = nil
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) setLastErr(err error) {
+	c.mu.Lock()
+	c.lastErr = err
+	c.mu.Unlock()
+}
+
+func (c *Client) dialAndHandshake(ctx context.Context, ep Endpoint) (*connSession, InitializeResult, SubscribeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+	dialer := &net.Dialer{Timeout: c.opts.DialTimeout}
+	conn, err := dialer.DialContext(ctx, ep.Network, ep.Address)
+	if err != nil {
+		return nil, InitializeResult{}, SubscribeResult{}, fmt.Errorf("sideband: dial %s %s: %w", ep.Network, ep.Address, err)
+	}
+	s := newConnSession(conn, c.opts)
+	if c.opts.HandshakeTimeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(c.opts.HandshakeTimeout))
+	}
+	go c.readLoop(s)
+
+	hsCtx, cancel := context.WithTimeout(ctx, c.opts.HandshakeTimeout)
+	defer cancel()
+
+	var initResult InitializeResult
+	initParams := InitializeParams{
+		ProtocolVersion:   ProtocolVersion,
+		Auth:              Auth{Scheme: "bearer", Token: ep.Token},
+		Client:            ClientInfo{Name: c.opts.ClientName, Version: c.opts.ClientVersion},
+		RequestedFeatures: c.opts.RequestedFeatures,
+	}
+	if err := s.request(hsCtx, "initialize", initParams, &initResult); err != nil {
+		s.close(err)
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+	if initResult.ProtocolVersion != ProtocolVersion {
+		err := fmt.Errorf("%w: server reported protocolVersion %d, want %d",
+			ErrUnsupportedProtocol, initResult.ProtocolVersion, ProtocolVersion)
+		s.close(err)
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+	if !initResult.Authenticated {
+		err := fmt.Errorf("%w: server reported authenticated=false", ErrAuthentication)
+		s.close(err)
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+	if err := validateReadyFeatures(initResult, c.opts.RequiredFeatures, c.opts.RequestedFeatures); err != nil {
+		s.close(err)
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+
+	var subResult SubscribeResult
+	subParams := SubscribeParams{Sessions: c.opts.Sessions, Channels: c.opts.Channels}
+	if err := s.request(hsCtx, "subscribe", subParams, &subResult); err != nil {
+		s.close(err)
+		return nil, InitializeResult{}, SubscribeResult{}, err
+	}
+	// Clear the handshake deadline so the long-lived notification stream does
+	// not time out while idle. Writes still set their own deadline.
+	_ = conn.SetDeadline(time.Time{})
+	return s, initResult, subResult, nil
+}
+
+func (c *Client) readLoop(s *connSession) {
+	err := s.readLoop(c.dispatchNotification)
+	if err == nil {
+		err = ErrDisconnected
+	} else if !errors.Is(err, ErrClosed) && !errors.Is(err, ErrDisconnected) {
+		err = fmt.Errorf("%w: %v", ErrDisconnected, err)
+	}
+	s.close(err)
+
+	c.mu.Lock()
+	active := c.sess == s
+	if active {
+		c.sess = nil
+		c.lastErr = s.Err()
+	}
+	cb := c.opts.OnDisconnect
+	c.mu.Unlock()
+	if active && cb != nil {
+		safeDisconnect(cb, s.Err())
+	}
+}
+
+func (s *connSession) readLoop(dispatch func(method string, params json.RawMessage)) error {
+	for {
+		line, err := s.readLine()
+		if err != nil {
+			if s.isClosed() {
+				return nil
+			}
+			if errors.Is(err, io.EOF) {
+				return ErrDisconnected
+			}
+			return err
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var envelope rpcEnvelope
+		if err := json.Unmarshal([]byte(line), &envelope); err != nil {
+			return fmt.Errorf("%w: invalid JSON line: %w", ErrProtocol, err)
+		}
+		if envelope.Method != "" {
+			if len(envelope.ID) > 0 && string(envelope.ID) != "null" {
+				// The plugin sends no server-initiated requests. Answer with
+				// method-not-found instead of dropping the reply silently.
+				s.writeErrorResponse(envelope.ID, CodeMethodNotFound, "Method not found: "+envelope.Method)
+				continue
+			}
+			if dispatch != nil {
+				dispatch(envelope.Method, envelope.Params)
+			}
+			continue
+		}
+		id, ok := parseRPCID(envelope.ID)
+		if !ok {
+			continue
+		}
+		s.mu.Lock()
+		ch := s.pending[id]
+		delete(s.pending, id)
+		s.mu.Unlock()
+		if ch == nil {
+			continue
+		}
+		if envelope.Error != nil {
+			ch <- rpcResponse{err: envelope.Error}
+			continue
+		}
+		ch <- rpcResponse{result: envelope.Result}
+	}
+}
+
+func (s *connSession) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *connSession) writeErrorResponse(id json.RawMessage, code int, message string) {
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": code, "message": message},
+	}
+	line, err := json.Marshal(payload)
+	if err == nil {
+		_ = s.writeLine(line)
+	}
+}
+
+func (c *Client) dispatchNotification(method string, params json.RawMessage) {
+	switch method {
+	case "assistant/stream":
+		notification, err := DecodeStreamNotification(params)
+		if err != nil {
+			slog.Debug("Sideband: ignoring malformed assistant/stream notification", "error", err)
+			return
+		}
+		if notification.SessionID == "" {
+			notification.SessionID = notification.Frame.SessionID
+		}
+		if c.opts.OnStream != nil {
+			callStream(c.opts.OnStream, notification)
+		}
+	case "session/event":
+		var notification SessionEventNotification
+		if err := json.Unmarshal(params, &notification); err != nil || notification.SessionID == "" {
+			slog.Debug("Sideband: ignoring malformed session/event notification", "error", err)
+			return
+		}
+		if c.opts.OnSessionEvent != nil {
+			callSessionEvent(c.opts.OnSessionEvent, notification)
+		}
+	default:
+		// Unknown notification methods are ignored for forward compatibility.
+	}
+}
+
+func callStream(fn func(StreamNotification), n StreamNotification) {
+	defer func() { _ = recover() }()
+	fn(n)
+}
+
+func callSessionEvent(fn func(SessionEventNotification), n SessionEventNotification) {
+	defer func() { _ = recover() }()
+	fn(n)
+}
+
+func safeDisconnect(fn func(error), err error) {
+	defer func() { _ = recover() }()
+	fn(err)
+}
+
+// Close closes the connection, fails pending requests and invokes
+// OnDisconnect with ErrClosed. It is safe to call more than once.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	s := c.sess
+	c.sess = nil
+	c.lastErr = ErrClosed
+	cb := c.opts.OnDisconnect
+	c.mu.Unlock()
+	if s != nil {
+		s.close(ErrClosed)
+		if cb != nil {
+			safeDisconnect(cb, ErrClosed)
+		}
+	}
+	return nil
+}
+
+// Reconnect closes the current transport and establishes a fresh connection
+// by re-resolving the endpoint (re-reading the discovery file, which may carry
+// a new socket path and token after a server restart), re-running initialize
+// and re-subscribing.
+func (c *Client) Reconnect(ctx context.Context) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	old := c.sess
+	c.sess = nil
+	c.mu.Unlock()
+	if old != nil {
+		old.close(ErrDisconnected)
+	}
+	return c.connect(ctx)
+}
+
+// Done returns a channel closed when the current connection ends.
+func (c *Client) Done() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return c.sess.done
+}
+
+// Err returns the last connection/request error, or nil while connected.
+func (c *Client) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess != nil {
+		return c.sess.Err()
+	}
+	return c.lastErr
+}
+
+// Endpoint returns the endpoint the client connected to.
+func (c *Client) Endpoint() Endpoint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.endpoint
+}
+
+// InitializeResult returns the handshake manifest from the current
+// connection.
+func (c *Client) InitializeResult() InitializeResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res := c.manifest
+	res.NegotiatedFeatures = append([]string(nil), res.NegotiatedFeatures...)
+	if res.Features != nil {
+		features := make(map[string]Feature, len(res.Features))
+		for name, feat := range res.Features {
+			feat.Methods = append([]string(nil), feat.Methods...)
+			feat.Services = append([]string(nil), feat.Services...)
+			features[name] = feat
+		}
+		res.Features = features
+	}
+	return res
+}
+
+// SubscribeResult returns the active subscription acknowledgement.
+func (c *Client) SubscribeResult() SubscribeResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res := c.subscribe
+	res.Sessions = append([]string(nil), res.Sessions...)
+	res.Channels = append([]string(nil), res.Channels...)
+	if res.Cursors != nil {
+		cursors := make(map[string]int64, len(res.Cursors))
+		for id, seq := range res.Cursors {
+			cursors[id] = seq
+		}
+		res.Cursors = cursors
+	}
+	return res
+}
+
+// Ping sends a ping request and validates the pong. An optional echo value is
+// echoed back by the server.
+func (c *Client) Ping(ctx context.Context, echo *string) (PingResult, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return PingResult{}, ErrClosed
+	}
+	s := c.sess
+	c.mu.Unlock()
+	if s == nil {
+		return PingResult{}, ErrDisconnected
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	defer cancel()
+	params := map[string]any{}
+	if echo != nil {
+		params["echo"] = *echo
+	}
+	var res PingResult
+	if err := s.request(pingCtx, "ping", params, &res); err != nil {
+		return PingResult{}, err
+	}
+	if !res.Pong {
+		return PingResult{}, fmt.Errorf("%w: ping returned pong=false", ErrProtocol)
+	}
+	return res, nil
+}
+
+// Features fetches the live feature manifest.
+func (c *Client) Features(ctx context.Context) (FeaturesResult, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return FeaturesResult{}, ErrClosed
+	}
+	s := c.sess
+	c.mu.Unlock()
+	if s == nil {
+		return FeaturesResult{}, ErrDisconnected
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.opts.RequestTimeout)
+	defer cancel()
+	var res FeaturesResult
+	if err := s.request(reqCtx, "features", nil, &res); err != nil {
+		return FeaturesResult{}, err
+	}
+	return res, nil
+}

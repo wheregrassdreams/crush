@@ -76,12 +76,15 @@ const (
 	// SourceNegotiation is an extension echoed under _meta after the client
 	// declared it.
 	SourceNegotiation Source = "negotiation"
+	// SourceSideband is a live sideband handshake: the local sideband server
+	// advertised a ready streaming feature for this workspace.
+	SourceSideband Source = "sideband"
 )
 
 // Valid reports whether s is one of the known sources.
 func (s Source) Valid() bool {
 	switch s {
-	case SourceInitialize, SourceSession, SourceProbe, SourceDefault, SourceNegotiation:
+	case SourceInitialize, SourceSession, SourceProbe, SourceDefault, SourceNegotiation, SourceSideband:
 		return true
 	}
 	return false
@@ -174,6 +177,10 @@ const (
 	Queue                 = "queue"
 	Steer                 = "steer"
 	Subagents             = "subagents"
+	// LiveStreaming reports that the sideband handshake negotiated the
+	// ready streaming feature. It is observed only from the sideband
+	// connection, never inferred from the agent name.
+	LiveStreaming = "streaming.live"
 )
 
 // Entry pairs a capability name with one observation for [Set.With].

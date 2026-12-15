@@ -87,6 +87,10 @@ type Capabilities struct {
 	Queue bool
 	// Steer reports whether the agent negotiated the _meta steer extension.
 	Steer bool
+	// LiveStreaming reports whether the sideband connection negotiated the
+	// ready live-streaming feature. It comes from the sideband capability
+	// observation, never from the agent name.
+	LiveStreaming bool
 }
 
 // promptCall is the session/prompt transport used by finishTurn and
@@ -189,6 +193,11 @@ type ACPWorkspace struct {
 	// capSet is the provenance-carrying capability table. It is immutable
 	// after initialize and safe to read without w.mu.
 	capSet capability.Set
+	// runtimeCaps overlays post-initialize observations, currently the
+	// optional sideband handshake. capRuntimeMu guards it independently of
+	// w.mu because capabilitySet is also called while w.mu is held.
+	capRuntimeMu sync.RWMutex
+	runtimeCaps  capability.Set
 	// sessionCaps holds per-session observations layered over capSet (for
 	// example systemPrompt accepted on session/new). Guarded by mu. Negative
 	// observations here are runtime-only and never persisted.
@@ -353,6 +362,15 @@ type ACPWorkspace struct {
 	agentExit   *acp.ProcessExit
 	agentExitCh chan struct{}
 
+	// sideband is the optional live DSH streaming connection. It is
+	// additive: ACP remains authoritative for sessions, tools, permissions
+	// and committed message content.
+	sideband sidebandRuntime
+	// sidebandSessions holds live stream attempt state and drafts awaiting
+	// reconciliation with ACP committed chunks, keyed by session ID.
+	// Guarded by mu.
+	sidebandSessions map[string]*sidebandSessionState
+
 	closeOnce sync.Once
 }
 
@@ -496,6 +514,10 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 	// dialog retries and reports the error when the user opens it.
 	_ = w.mergeAgentSessions(w.ctx)
 
+	// The live sideband is optional and connects asynchronously so a missing
+	// or slow sideband never delays the ACP handshake or Update loop.
+	w.startSideband()
+
 	return w, nil
 }
 
@@ -567,10 +589,8 @@ func (w *ACPWorkspace) agentExitChan() <-chan struct{} {
 // carries the provenance set for new code; existing callers keep reading the
 // bool fields.
 func (w *ACPWorkspace) Capabilities() Capabilities {
-	caps := w.caps
-	if caps.Set.Len() == 0 {
-		caps.Set = w.capabilitySet()
-	}
+	set := w.capabilitySet()
+	caps := capabilitiesFromSet(set)
 	return caps
 }
 
@@ -1018,6 +1038,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.sessionCaps, sessionID)
 	delete(w.activeTurns, sessionID)
 	delete(w.loadLocks, sessionID)
+	delete(w.sidebandSessions, sessionID)
 	for i, id := range w.order {
 		if id == sessionID {
 			w.order = append(w.order[:i], w.order[i+1:]...)
@@ -2755,6 +2776,7 @@ func (w *ACPWorkspace) Shutdown() {
 	w.closeOnce.Do(func() {
 		w.cancel()
 		w.cancelAllElicitations()
+		w.shutdownSideband()
 		_ = w.client.Close()
 		if w.cacheDone != nil {
 			// The cache goroutine flushes dirty sessions on cancellation.
@@ -2973,7 +2995,12 @@ func (w *ACPWorkspace) contentImage(sessionID string, block acpsdk.ContentBlock,
 // that sends an image before its explanation keeps both.
 func (w *ACPWorkspace) applyAgentChunk(sessionID string, block acpsdk.ContentBlock, reasoning bool, emit bool) {
 	if text := contentText(block); text != "" {
-		w.appendText(sessionID, message.Assistant, text, reasoning, emit)
+		// A live sideband draft for this block is reconciled with the
+		// committed ACP chunk instead of appending a second copy. Replay
+		// updates (emit=false) never reconcile live state.
+		if !emit || !w.reconcileSidebandText(sessionID, reasoning, text, emit) {
+			w.appendText(sessionID, message.Assistant, text, reasoning, emit)
+		}
 	}
 	if reasoning {
 		// Reasoning is text-only; an image in a thought chunk has no
@@ -3161,6 +3188,29 @@ func (w *ACPWorkspace) assistantWithToolCallLocked(sessionID, toolCallID string)
 	return -1
 }
 
+// appendTextToMessage appends text to the message's reasoning or answer
+// part, creating the part when absent. Callers hold w.mu.
+func appendTextToMessage(msg *message.Message, text string, reasoning bool) {
+	for i, part := range msg.Parts {
+		if reasoning {
+			if rc, ok := part.(message.ReasoningContent); ok {
+				rc.Thinking += text
+				msg.Parts[i] = rc
+				return
+			}
+		} else if tc, ok := part.(message.TextContent); ok {
+			tc.Text += text
+			msg.Parts[i] = tc
+			return
+		}
+	}
+	if reasoning {
+		msg.Parts = append(msg.Parts, message.ReasoningContent{Thinking: text, StartedAt: time.Now().Unix()})
+	} else {
+		msg.Parts = append(msg.Parts, message.TextContent{Text: text})
+	}
+}
+
 func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, text string, reasoning bool, emit bool) {
 	w.mu.Lock()
 	var idx int
@@ -3191,27 +3241,7 @@ func (w *ACPWorkspace) appendText(sessionID string, role message.MessageRole, te
 		// time.Now() on every render.
 		msg.FinishThinking()
 	}
-	updated := false
-	for i, part := range msg.Parts {
-		if reasoning {
-			if rc, ok := part.(message.ReasoningContent); ok {
-				rc.Thinking += text
-				msg.Parts[i] = rc
-				updated = true
-			}
-		} else if tc, ok := part.(message.TextContent); ok {
-			tc.Text += text
-			msg.Parts[i] = tc
-			updated = true
-		}
-	}
-	if !updated {
-		if reasoning {
-			msg.Parts = append(msg.Parts, message.ReasoningContent{Thinking: text, StartedAt: time.Now().Unix()})
-		} else {
-			msg.Parts = append(msg.Parts, message.TextContent{Text: text})
-		}
-	}
+	appendTextToMessage(msg, text, reasoning)
 	msg.UpdatedAt = time.Now().Unix()
 	snapshot := *msg
 	w.mu.Unlock()

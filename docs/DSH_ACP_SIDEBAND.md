@@ -1,8 +1,10 @@
 # DSH ACP-completion sideband
 
-Status: **protocol contract + plugin scaffold**. This slice delivers the
-DSH-side plugin scaffold and the protocol contract; the Crush (Go) sideband
-client is a later slice. All Go code is unchanged.
+Status: **protocol contract + plugin scaffold + Crush client**. This branch
+delivers the DSH-side plugin scaffold and protocol contract plus the Crush
+(Go) sideband client (`internal/sideband`) and its ACP workspace integration.
+ACP remains authoritative for sessions, tools, permissions, config and
+committed assistant content.
 
 Installed DSH basis: **0.2.2-rc.5** (`@deepseek-ai/dsh`), profile `acp`
 bundles `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-acp-app`. Facts below were
@@ -473,6 +475,36 @@ matching `end`:
    durable message exists for that attempt.
 5. If a reconnect or gap loses frames, discard drafts and use `session/resync`
    (planned) or a fresh durable transcript read.
+
+#### 5.3.1 Crush frontend reconciliation rule (implemented)
+
+The Crush client (`internal/sideband` and `internal/workspace`) renders live
+`assistant/stream` deltas incrementally into the active ACP session's
+assistant message (text-delta -> `TextContent`, reasoning-delta ->
+`ReasoningContent`, tool-call deltas ignored while ACP owns tool display).
+Drafts follow the same MessageOrder rules as ACP chunks, including splitting
+after tool activity, and emit `pubsub` Created/Updated events so the TUI
+streams. ACP committed chunks remain authoritative and are reconciled as
+follows:
+
+- Each live attempt contributes pending per-category drafts keyed by
+  session/attempt and target message. A committed `end` keeps the draft
+  pending; an `abandoned` end, a replacing/retried attempt, an index gap, a
+  revision-stale or desynced stream, disconnect/reconnect, session delete and
+  shutdown discard the draft and its rendered contribution.
+- When an ACP committed thought/message chunk arrives for a session with a
+  pending sideband draft of the same category, the chunk replaces that draft
+  in place in the message: an equal draft is not duplicated, a partial draft
+  is completed to the committed text, and a mismatched draft is replaced by
+  the committed text. The draft is consumed and that attempt/category ignores
+  any late sideband frames.
+- With no sideband or no pending draft (missing discovery, absent server,
+  disconnected, abandoned, or ended early), ACP committed chunks append
+  normally and always yield the full message. Sideband absence produces no
+  warnings or errors beyond a debug log.
+- Sideband availability is observed from the authenticated sideband
+  handshake as capability `streaming.live` with source `sideband`; it is never
+  inferred from the ACP agent name.
 
 ### 5.4 Resync baseline and cursor (`resync`, planned)
 
