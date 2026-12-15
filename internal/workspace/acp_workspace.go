@@ -379,6 +379,14 @@ type ACPWorkspace struct {
 	// additive: ACP remains authoritative for sessions, tools, permissions
 	// and committed message content.
 	sideband sidebandRuntime
+	// sideband job cache: owned jobs per session plus unowned jobs, kept in
+	// first-seen order. jobTracked remembers sessions the UI has refreshed so
+	// a reconnect can reload them; jobSeq orders display rows.
+	jobsMu     sync.Mutex
+	jobOwned   map[string]map[string]backgroundJobEntry
+	jobUnowned map[string]backgroundJobEntry
+	jobTracked map[string]bool
+	jobSeq     uint64
 	// sidebandSessions holds live stream attempt state and drafts awaiting
 	// reconciliation with ACP committed chunks, keyed by session ID.
 	// Guarded by mu.
@@ -1081,6 +1089,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.deleteCachedTranscript(sessionID)
 	w.cancelSidebandQuestionsForSession(sessionID, "session closed")
 	w.forgetSidebandCommands(sessionID)
+	w.forgetSidebandJobs(sessionID)
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
 	switch {
 	case deleteErr != nil:

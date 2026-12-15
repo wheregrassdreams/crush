@@ -56,6 +56,9 @@ func (m *UI) updateSidebarScrollState() {
 	if m.sidebarHoverSubagent > len(m.sessionSubagents) {
 		m.sidebarHoverSubagent = 0
 	}
+	if m.sidebarHoverJob > len(m.sessionJobs) {
+		m.sidebarHoverJob = 0
+	}
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(session.DisplayTitle(*m.session))
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
@@ -75,9 +78,9 @@ func (m *UI) updateSidebarScrollState() {
 	// Render all items without truncation; virtual scrolling handles overflow.
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), contentWidth, fileChangeCount(m.sessionFiles), true, m.sidebarHoverFile-1)
 
-	// Build the scrollable content. The subagent section renders empty
-	// until something is dispatched, so it takes no space in a session
-	// that never uses them. It must stay before the files section: the
+	// Build the scrollable content. The subagent and job sections render
+	// empty until something is announced, so they take no space in a session
+	// that never uses them. They must stay before the files section: the
 	// file-hover row math assumes files is last.
 	sections := []string{
 		title,
@@ -95,6 +98,16 @@ func (m *UI) updateSidebarScrollState() {
 			agentsStart = sectionsHeight(sections)
 			agentSpans = spans
 			sections = append(sections, agentsSection, "")
+		}
+	}
+	jobsStart := -1
+	var jobSpans []sidebarJobRow
+	if len(m.sessionJobs) > 0 {
+		jobsSection, spans := m.jobsSection(contentWidth, sidebarJobMaxItems)
+		if jobsSection != "" {
+			jobsStart = sectionsHeight(sections)
+			jobSpans = spans
+			sections = append(sections, jobsSection, "")
 		}
 	}
 	sections = append(sections, filesSection)
@@ -128,6 +141,16 @@ func (m *UI) updateSidebarScrollState() {
 			})
 		}
 	}
+	m.sidebarJobRows = m.sidebarJobRows[:0]
+	if jobsStart >= 0 {
+		for _, span := range jobSpans {
+			m.sidebarJobRows = append(m.sidebarJobRows, sidebarJobRow{
+				index:  span.index,
+				line:   jobsStart + span.line,
+				height: span.height,
+			})
+		}
+	}
 
 	totalLines := strings.Count(content, "\n") + 1
 	m.sidebarContent = content
@@ -156,6 +179,7 @@ func (m *UI) updateSidebarScrollState() {
 // sidebar is focused, the scrollbar stays visible.
 func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	m.sidebarSubagentAreas = m.sidebarSubagentAreas[:0]
+	m.sidebarJobAreas = m.sidebarJobAreas[:0]
 	if m.session == nil {
 		return
 	}
@@ -191,6 +215,19 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 		y0 := contentRect.Min.Y + (top - visibleTop)
 		y1 := contentRect.Min.Y + (bottom - visibleTop)
 		m.sidebarSubagentAreas = append(m.sidebarSubagentAreas, sidebarSubagentArea{
+			index: row.index,
+			rect:  image.Rect(contentRect.Min.X, y0, contentRect.Max.X, y1),
+		})
+	}
+	for _, row := range m.sidebarJobRows {
+		top := max(row.line, visibleTop)
+		bottom := min(row.line+row.height, visibleBottom)
+		if top >= bottom {
+			continue
+		}
+		y0 := contentRect.Min.Y + (top - visibleTop)
+		y1 := contentRect.Min.Y + (bottom - visibleTop)
+		m.sidebarJobAreas = append(m.sidebarJobAreas, sidebarJobArea{
 			index: row.index,
 			rect:  image.Rect(contentRect.Min.X, y0, contentRect.Max.X, y1),
 		})

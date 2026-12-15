@@ -211,6 +211,7 @@ type UI struct {
 	session          *session.Session
 	sessionFiles     []SessionFile
 	sessionSubagents []workspace.Subagent
+	sessionJobs      []workspace.BackgroundJob
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -427,6 +428,12 @@ type UI struct {
 	sidebarHoverSubagent int
 	sidebarSubagentRows  []sidebarSubagentRow
 	sidebarSubagentAreas []sidebarSubagentArea
+
+	// Sidebar background-job row hover/click geometry. sidebarHoverJob is
+	// 1-based into sessionJobs; zero means "none".
+	sidebarHoverJob int
+	sidebarJobRows  []sidebarJobRow
+	sidebarJobAreas []sidebarJobArea
 
 	// Notification state
 	notifyBackend       notification.Backend
@@ -1067,6 +1074,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		m.sessionSubagents = msg.subagents
+		m.sessionJobs = msg.jobs
+		if cmd := m.refreshSessionJobs(msg.session.ID); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		// Session switch: the memoized busy state and queued prompts
 		// belong to the previous session. Drop them and re-fetch
 		// off-thread so the queue pill and esc behavior track the new
@@ -1141,6 +1152,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			break
 		}
 		m.sessionFiles = msg.sessionFiles
+
+	case jobsRefreshedMsg:
+		m.applyJobsRefreshed(msg)
 
 	case modeSwitchedMsg:
 		m.modeSwitching = false
@@ -1288,6 +1302,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.handleFileChanges(msg))
 	case workspace.SubagentsUpdate:
 		m.handleSubagentsUpdate(msg)
+	case workspace.JobsUpdate:
+		m.handleJobsUpdate(msg)
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
 	case workspace.CompactionUpdate:
@@ -1444,6 +1460,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if index := m.sidebarSubagentAt(msg.X, msg.Y); index >= 0 {
 				if cmd := m.clickSidebarSubagent(index); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return m, tea.Batch(cmds...)
+			}
+			if index := m.sidebarJobAt(msg.X, msg.Y); index >= 0 {
+				if cmd := m.clickSidebarJob(index); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 				return m, tea.Batch(cmds...)
@@ -3545,6 +3567,12 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			case key.Matches(msg, m.keyMap.Chat.End):
 				m.sidebarOffset = m.sidebarMaxOffsetVal
 				m.sidebarScrollbarSeq++
+			case key.Matches(msg, m.keyMap.Chat.Activate):
+				if index := m.defaultKeyboardJobIndex(); index >= 0 {
+					if cmd := m.clickSidebarJob(index); cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+				}
 			case key.Matches(msg, m.keyMap.Chat.FocusChat):
 				m.focus = uiFocusMain
 				m.sidebarScrollbarVisible = false
@@ -4063,6 +4091,22 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 		}
 		r.Push(region)
 	}
+	for _, area := range m.sidebarJobAreas {
+		if area.index < 0 || area.index >= len(m.sessionJobs) || area.rect.Empty() {
+			continue
+		}
+		index := area.index
+		r.Push(mouse.Region{
+			ID:   "sidebar-job-" + strconv.Itoa(index),
+			Rect: area.rect,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setSidebarJobHover(index, e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				return m.clickSidebarJob(index)
+			},
+		})
+	}
 	for i, row := range m.sidebarFileRows {
 		if i >= len(m.sessionFiles) {
 			break
@@ -4106,6 +4150,10 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 				}
 				if m.sidebarHoverSubagent != 0 {
 					m.sidebarHoverSubagent = 0
+					changed = true
+				}
+				if m.sidebarHoverJob != 0 {
+					m.sidebarHoverJob = 0
 					changed = true
 				}
 				m.lastHover = time.Time{}
@@ -4160,6 +4208,10 @@ func (m *UI) registerChatScrollbarRegion(r *mouse.Router) {
 			}
 			if m.sidebarHoverSubagent != 0 {
 				m.sidebarHoverSubagent = 0
+				changed = true
+			}
+			if m.sidebarHoverJob != 0 {
+				m.sidebarHoverJob = 0
 				changed = true
 			}
 			if m.backToBottomHovered {
@@ -4228,6 +4280,10 @@ func (m *UI) setSidebarFileHover(index int, leave bool) bool {
 		m.sidebarHoverSubagent = 0
 		changed = true
 	}
+	if m.sidebarHoverJob != 0 {
+		m.sidebarHoverJob = 0
+		changed = true
+	}
 	if changed {
 		m.invalidateFrames()
 	}
@@ -4253,6 +4309,10 @@ func (m *UI) setSidebarSubagentHover(index int, leave bool) bool {
 	}
 	if m.sidebarHoverFile != 0 {
 		m.sidebarHoverFile = 0
+		changed = true
+	}
+	if m.sidebarHoverJob != 0 {
+		m.sidebarHoverJob = 0
 		changed = true
 	}
 	if hover != m.sidebarHoverSubagent {
@@ -4490,6 +4550,10 @@ func (m *UI) clearChatHover() {
 		m.sidebarHoverSubagent = 0
 		changed = true
 	}
+	if m.sidebarHoverJob != 0 {
+		m.sidebarHoverJob = 0
+		changed = true
+	}
 	if m.backToBottomHovered {
 		m.backToBottomHovered = false
 		changed = true
@@ -4528,11 +4592,16 @@ func (m *UI) handleSidebarHover(pt image.Point) {
 		m.subagentOpenBlockReason(m.sessionSubagents[index]) == "" {
 		subagentHover = index + 1
 	}
-	// A file row wins if the two ever overlap, matching the router's
-	// registration order.
+	jobHover := m.sidebarJobAt(pt.X, pt.Y) + 1
+	// A file row wins if regions ever overlap, then a child row, matching
+	// the router's registration order.
 	if fileHover > 0 {
 		subagentHover = 0
+		jobHover = 0
 	} else if subagentHover > 0 {
+		fileHover = 0
+		jobHover = 0
+	} else if jobHover > 0 {
 		fileHover = 0
 	}
 	if fileHover != m.sidebarHoverFile {
@@ -4541,6 +4610,10 @@ func (m *UI) handleSidebarHover(pt image.Point) {
 	}
 	if subagentHover != m.sidebarHoverSubagent {
 		m.sidebarHoverSubagent = subagentHover
+		m.invalidateFrames()
+	}
+	if jobHover != m.sidebarHoverJob {
+		m.sidebarHoverJob = jobHover
 		m.invalidateFrames()
 	}
 	m.markScrollOnly()
@@ -4765,6 +4838,11 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Models,
 				k.ShiftTab,
 			)
+			if len(m.sessionJobs) > 0 {
+				openJob := k.Chat.Activate
+				openJob.SetHelp("enter", "open job")
+				binds = append(binds, openJob)
+			}
 			if m.canToggleSidebar() {
 				binds = append(binds, k.Chat.ToggleSidebar)
 			}
@@ -4954,6 +5032,11 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.Chat.End,
 				},
 			)
+			if len(m.sessionJobs) > 0 {
+				openJob := k.Chat.Activate
+				openJob.SetHelp("enter", "open job")
+				binds = append(binds, []key.Binding{openJob})
+			}
 		case uiFocusMain:
 			binds = append(
 				binds,
@@ -7059,7 +7142,12 @@ func (m *UI) newSession() tea.Cmd {
 	m.sidebarOffset = 0
 	m.sessionFiles = nil
 	m.sessionSubagents = nil
+	m.sessionJobs = nil
 	m.sessionFileReads = nil
+	m.sidebarHoverJob = 0
+	if m.dialog != nil {
+		m.dialog.CloseDialog(dialog.JobOutputID)
+	}
 	m.setState(uiLanding, uiFocusEditor)
 	m.textarea.Focus()
 	m.chat.Blur()

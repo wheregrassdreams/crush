@@ -37,8 +37,11 @@ type wsFakeSideband struct {
 	commandLists      chan string
 	commandExecutes   chan wsFakeCommandExecute
 
-	mu     sync.Mutex
-	closed bool
+	mu         sync.Mutex
+	closed     bool
+	jobsList   func(sessionID string) []any
+	jobsOutput func(sessionID, jobID string, offset int64) (any, *wsFakeSidebandRPCError)
+	jobsKill   func(sessionID, jobID string) (any, *wsFakeSidebandRPCError)
 
 	permissionMu            sync.Mutex
 	permissionOptions       []map[string]any
@@ -254,6 +257,18 @@ func (s *wsFakeSideband) close() {
 	s.mu.Unlock()
 	_ = s.listener.Close()
 	<-s.acceptDone
+}
+
+func (s *wsFakeSideband) setJobsHandlers(
+	list func(sessionID string) []any,
+	output func(sessionID, jobID string, offset int64) (any, *wsFakeSidebandRPCError),
+	kill func(sessionID, jobID string) (any, *wsFakeSidebandRPCError),
+) {
+	s.mu.Lock()
+	s.jobsList = list
+	s.jobsOutput = output
+	s.jobsKill = kill
+	s.mu.Unlock()
 }
 
 func (s *wsFakeSideband) waitConn(t *testing.T) *wsFakeSidebandConn {
@@ -788,6 +803,69 @@ func (c *wsFakeSidebandConn) serve() {
 				"id":      env.ID,
 				"result":  result,
 			})
+		case "jobs.list":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.mu.Lock()
+			fn := c.server.jobsList
+			c.server.mu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": map[string]any{"code": -32601, "message": "Method not found: jobs.list"}})
+				continue
+			}
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{"jobs": fn(p.SessionID)},
+			})
+		case "jobs.output":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				JobID     string `json:"jobId"`
+				Offset    *int64 `json:"offset"`
+				From      *int64 `json:"from"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			var offset int64
+			if p.Offset != nil {
+				offset = *p.Offset
+			} else if p.From != nil {
+				offset = *p.From
+			}
+			c.server.mu.Lock()
+			fn := c.server.jobsOutput
+			c.server.mu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": map[string]any{"code": -32601, "message": "Method not found: jobs.output"}})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID, p.JobID, offset)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "jobs.kill":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				JobID     string `json:"jobId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.mu.Lock()
+			fn := c.server.jobsKill
+			c.server.mu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": map[string]any{"code": -32601, "message": "Method not found: jobs.kill"}})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID, p.JobID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {
 				if c.server.handlePermissionRequest(c, env.ID, env.Method, env.Params) {

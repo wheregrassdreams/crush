@@ -103,6 +103,7 @@ func (w *ACPWorkspace) shutdownSideband() {
 	w.sideband.client = nil
 	started := w.sideband.started
 	w.sideband.mu.Unlock()
+	w.clearSidebandJobs()
 	if c != nil {
 		_ = c.Close()
 	}
@@ -182,6 +183,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 		sidebandCommandsChannel,
 		sidebandUserQuestionsChannel,
 		sidebandPermissionsChannel,
+		sidebandJobsChannel,
 	}
 	for {
 		opts := sideband.Options{
@@ -193,6 +195,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 				sidebandCommandsFeature,
 				sidebandUserQuestionsFeature,
 				sidebandPermissionsFeature,
+				sidebandJobsFeature,
 			},
 			RequiredFeatures:           []string{"streaming", "session-events"},
 			Sessions:                   []string{"*"},
@@ -301,6 +304,7 @@ func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
 		w.clearSidebandCommands()
 	}
 	w.observeSidebandPermissions(client, "")
+	w.refreshSidebandJobsOnAttach()
 }
 
 func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
@@ -328,6 +332,7 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 	}
 	w.cancelAllSidebandQuestions(reason)
 	w.discardAllSidebandDrafts()
+	w.clearSidebandJobs()
 }
 
 func (w *ACPWorkspace) handleSidebandSessionEvent(sideband.SessionEventNotification) {
