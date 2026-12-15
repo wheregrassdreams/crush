@@ -215,6 +215,10 @@ func (m *UI) clearComposerDraftFor(prompt string) tea.Cmd {
 // command that fetches it. The generation lets a late result from an older
 // choice be ignored instead of clobbering the newer one.
 func (m *UI) beginSessionLoad(sessionID string) tea.Cmd {
+	// A load for another session supersedes any pending rewind prompt.
+	if m.pendingRewindSessionID != "" && m.pendingRewindSessionID != sessionID {
+		m.clearPendingRewindPrompt()
+	}
 	m.loadGen++
 	m.loadingSession = true
 	m.loadingSessionID = sessionID

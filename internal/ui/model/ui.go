@@ -316,6 +316,13 @@ type UI struct {
 	// stable, eliminating races between session load and shell output.
 	pendingBangCommand string
 
+	// pendingRewindPrompt is the selected user prompt to restore into the
+	// composer after a Rewind here branch session finishes loading.
+	// pendingRewindSessionID scopes it to that branch so a later unrelated
+	// session load never receives the prompt.
+	pendingRewindPrompt    string
+	pendingRewindSessionID string
+
 	// bangCancel cancels a running bang-mode shell command. Nil when no
 	// bang command is in progress. Set by runShellCommand, cleared by
 	// shellResultMsg. Checked by isAgentBusy and cancelAgent so that
@@ -1017,6 +1024,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loadingSessionID = ""
 		m.sessionLoadErr = msg.err
 		m.sessionLoadErrID = msg.sessionID
+		if m.pendingRewindSessionID != "" && m.pendingRewindSessionID == msg.sessionID {
+			m.clearPendingRewindPrompt()
+		}
 		if msg.err != nil {
 			cmds = append(cmds, util.ReportError(fmt.Errorf("Could not load session: %w", msg.err)))
 		}
@@ -1093,6 +1103,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the navigation cursor.
 		m.historyReset()
 		m.updateLayoutAndSize()
+		// A rewind restores the selected prompt only after the new branch
+		// is actually active. If this load failed instead, the original
+		// session stays active and the pending prompt is cleared above.
+		if m.pendingRewindSessionID == msg.session.ID {
+			prompt := m.pendingRewindPrompt
+			m.clearPendingRewindPrompt()
+			if cmd := m.restoreRewindPrompt(prompt); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 
 	case forkSessionMsg:
 		if msg.err != nil {
@@ -1106,6 +1126,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Land in the fork: loading it also reports it as the current
 		// session and refreshes the transcript the workspace copied.
 		cmds = append(cmds, m.beginSessionLoad(msg.session.ID))
+
+	case sessionCutMsg:
+		cmds = append(cmds, m.handleSessionCut(msg)...)
 
 	case sessionFilesUpdatesMsg:
 		// A refresh for a session the user already left must not clobber
@@ -2432,6 +2455,11 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	// Generic dialog messages
 	case dialog.ActionMessageAction:
 		if cmd := m.handleMessageAction(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionConfirmRewind:
+		m.dialog.CloseDialog(dialog.RewindConfirmID)
+		if cmd := m.rewindSessionTo(msg); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.ActionClose:
@@ -7003,6 +7031,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.loadingSessionID = ""
 	m.sessionLoadErr = nil
 	m.sessionLoadErrID = ""
+	m.clearPendingRewindPrompt()
 	m.turnRetry = nil
 	m.clearTurnStalled("")
 	m.pillsView = ""

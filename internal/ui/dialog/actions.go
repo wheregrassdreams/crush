@@ -161,13 +161,22 @@ type (
 	ActionShowAgentIdentity struct{}
 	// ActionMessageAction carries a choice from the transcript block action
 	// menu. ItemID identifies the block for actions that re-read its state
-	// (Expand/Collapse). Text is the snapshot captured when the menu opened;
-	// Copy, Copy to prompt and Maximize act on that snapshot rather than
-	// re-reading a live-changing stream.
+	// (Expand/Collapse), and is the anchor user message ID for Fork here
+	// and Rewind here. Text is the snapshot captured when the menu opened;
+	// Copy, Copy to prompt, Maximize, Fork here and Rewind here act on
+	// that snapshot rather than re-reading a live-changing stream.
 	ActionMessageAction struct {
 		ItemID string
 		Kind   MessageActionKind
 		Text   string
+	}
+	// ActionConfirmRewind carries the user's confirmation of a Rewind here
+	// action. The dialog snapshots the source session, anchor message ID
+	// and prompt text when it opens so a late change cannot retarget it.
+	ActionConfirmRewind struct {
+		SessionID string
+		MessageID string
+		Prompt    string
 	}
 )
 

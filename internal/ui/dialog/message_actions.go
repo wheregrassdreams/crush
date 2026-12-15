@@ -27,6 +27,12 @@ const (
 	MessageActionMaximize
 	// MessageActionToggleExpand expands or collapses the block.
 	MessageActionToggleExpand
+	// MessageActionForkHere creates a new session containing history
+	// through the selected user message inclusive.
+	MessageActionForkHere
+	// MessageActionRewindHere creates a new branch with history before the
+	// selected user message, dropping its turn, after confirmation.
+	MessageActionRewindHere
 	// MessageActionClose dismisses the menu without doing anything.
 	MessageActionClose
 )
@@ -35,8 +41,9 @@ const (
 type MessageAction struct {
 	Kind  MessageActionKind
 	Label string
-	// Text is the block text a copy or maximize action should use. It is
-	// a snapshot captured when the menu opened, not a live reference to a
+	// Text is the block text a copy or maximize action should use, and the
+	// selected user prompt snapshot for Fork here and Rewind here. It is a
+	// snapshot captured when the menu opened, not a live reference to a
 	// streaming item, so the chosen action operates on what the user saw.
 	// It is empty for actions that do not use text.
 	Text string

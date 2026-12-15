@@ -80,14 +80,18 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 	u := newTestUI()
 	sty := u.com.Styles
 
-	t.Run("user message copies but does not expand", func(t *testing.T) {
+	t.Run("user message copies and offers fork/rewind but does not expand", func(t *testing.T) {
 		t.Parallel()
 		actions, ok := blockMenuActions(blockTestUser(sty, "user-1", "hello"))
 		require.True(t, ok)
-		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Fork here", "Rewind here", "Close"}, menuLabels(actions))
 		require.Equal(t, "hello", actions[0].Text)
 		require.Equal(t, "hello", actions[1].Text)
-		require.Equal(t, dialog.MessageActionClose, actions[2].Kind)
+		require.Equal(t, dialog.MessageActionForkHere, actions[2].Kind)
+		require.Equal(t, "hello", actions[2].Text)
+		require.Equal(t, dialog.MessageActionRewindHere, actions[3].Kind)
+		require.Equal(t, "hello", actions[3].Text)
+		require.Equal(t, dialog.MessageActionClose, actions[4].Kind)
 	})
 
 	t.Run("long plain message adds maximize without expand", func(t *testing.T) {
@@ -95,8 +99,10 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		item := blockTestUser(sty, "user-long", strings.Repeat("long line\n", 12))
 		actions, ok := blockMenuActions(item)
 		require.True(t, ok)
-		require.Equal(t, []string{"Copy", "Copy to prompt", "Maximize", "Close"}, menuLabels(actions))
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Maximize", "Fork here", "Rewind here", "Close"}, menuLabels(actions))
 		require.Equal(t, dialog.MessageActionMaximize, actions[2].Kind)
+		require.Equal(t, dialog.MessageActionForkHere, actions[3].Kind)
+		require.Equal(t, dialog.MessageActionRewindHere, actions[4].Kind)
 	})
 
 	t.Run("assistant with long thinking adds expand", func(t *testing.T) {
@@ -200,7 +206,17 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 			}},
 		}, nil)
 		_, ok := blockMenuActions(item)
-		require.False(t, ok, "there is no text to copy and nothing to expand")
+		require.False(t, ok, "attachment-only prompts have no text to restore and no copy action")
+	})
+
+	t.Run("pending user echo has no fork or rewind", func(t *testing.T) {
+		t.Parallel()
+		item := chat.NewPendingUserItem(sty, "not saved yet", nil)
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Copy", "Copy to prompt", "Close"}, menuLabels(actions))
+		require.NotContains(t, menuLabels(actions), "Fork here")
+		require.NotContains(t, menuLabels(actions), "Rewind here")
 	})
 
 	t.Run("pending spinner has no menu", func(t *testing.T) {
@@ -208,6 +224,49 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		_, ok := blockMenuActions(chat.NewPendingAssistantItem(sty, "session-1"))
 		require.False(t, ok)
 	})
+}
+
+// TestBlockMenuCutActionsOnlyForUserPrompts pins that Fork here and Rewind
+// here are present for saved user prompt messages and absent from every other
+// transcript block type.
+func TestBlockMenuCutActionsOnlyForUserPrompts(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	sty := u.com.Styles
+
+	userActions, ok := blockMenuActions(blockTestUser(sty, "user-1", "prompt"))
+	require.True(t, ok)
+	require.Contains(t, menuLabels(userActions), "Fork here")
+	require.Contains(t, menuLabels(userActions), "Rewind here")
+
+	nonUser := map[string]chat.MessageItem{
+		"assistant":     blockTestAssistant(sty, "thinking"),
+		"tool":          blockTestTool(sty),
+		"shell":         chat.NewShellItem(sty, "echo hi", "hi", 0),
+		"notice":        chat.NewNoticeItem(sty, "local note"),
+		"image-only":    blockTestUserWithParts(sty, "user-image", message.BinaryContent{Path: "cat.png", MIMEType: "image/png", Data: []byte("x")}),
+		"pending echo":  chat.NewPendingUserItem(sty, "pending", nil),
+		"shell storage": blockTestUserWithParts(sty, "user-shell", message.ShellCommand{Command: "echo hi", Output: "hi"}),
+	}
+	for name, item := range nonUser {
+		actions, ok := blockMenuActions(item)
+		if !ok {
+			continue
+		}
+		labels := menuLabels(actions)
+		require.NotContains(t, labels, "Fork here", "%s must not offer Fork here", name)
+		require.NotContains(t, labels, "Rewind here", "%s must not offer Rewind here", name)
+	}
+}
+
+// blockTestUserWithParts builds a user message item with the given parts.
+func blockTestUserWithParts(sty *styles.Styles, id string, parts ...message.ContentPart) chat.MessageItem {
+	return chat.NewUserMessageItem(sty, &message.Message{
+		ID:    id,
+		Role:  message.User,
+		Parts: parts,
+	}, nil)
 }
 
 func TestMessageActionsKeyTrigger(t *testing.T) {
@@ -263,6 +322,51 @@ func TestMessageActionsRightClickOpensAtPointer(t *testing.T) {
 		Button: tea.MouseLeft,
 	}))
 	require.False(t, u.dialog.ContainsDialog(dialog.MessageActionsID))
+}
+
+// TestMessageActionsCutSnapshotCapturesAnchorAndPrompt pins that opening
+// the menu snapshots the user message ID and prompt text: editing the live
+// message after the menu opens must not change what Fork here or Rewind here
+// act on.
+func TestMessageActionsCutSnapshotCapturesAnchorAndPrompt(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		downs    int
+		wantKind dialog.MessageActionKind
+	}{
+		{"fork", 2, dialog.MessageActionForkHere},
+		{"rewind", 3, dialog.MessageActionRewindHere},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			u := newFrameTestUI(t)
+			msg := &message.Message{
+				ID:    "user-1",
+				Role:  message.User,
+				Parts: []message.ContentPart{message.TextContent{Text: "original prompt"}},
+			}
+			item := chat.NewUserMessageItem(u.com.Styles, msg, nil)
+			require.True(t, u.openMessageActionsAt(item, image.Pt(5, 5)))
+			d := u.dialog.Dialog(dialog.MessageActionsID)
+			require.NotNil(t, d)
+
+			// Mutate the live message after the menu opened; the menu's
+			// action must still carry the open-time snapshot.
+			msg.Parts[0] = message.TextContent{Text: "changed after menu opened"}
+
+			for range tc.downs {
+				require.Nil(t, d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyDown}))
+			}
+			action := d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyEnter})
+			got, ok := action.(dialog.ActionMessageAction)
+			require.True(t, ok, "enter must activate the menu row, got %T", action)
+			require.Equal(t, "user-1", got.ItemID, "the user message ID anchors the cut")
+			require.Equal(t, tc.wantKind, got.Kind)
+			require.Equal(t, "original prompt", got.Text, "the menu captures the prompt snapshot")
+		})
+	}
 }
 
 func TestMessageActionsCopyToPrompt(t *testing.T) {

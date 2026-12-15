@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
@@ -52,6 +53,25 @@ func blockMenuActions(item chat.MessageItem) ([]dialog.MessageAction, bool) {
 			Text:  text,
 		})
 	}
+	// Fork here and Rewind here apply only to saved user prompt messages
+	// with text. Shell commands share the user role in storage but render
+	// as ShellItem, and attachment-only prompts have no prompt text to
+	// restore into the composer, so both are excluded. The pending echo is
+	// not a history message yet and has no real message ID to anchor on.
+	if prompt, ok := userPromptSnapshot(item); ok {
+		actions = append(actions,
+			dialog.MessageAction{
+				Kind:  dialog.MessageActionForkHere,
+				Label: "Fork here",
+				Text:  prompt,
+			},
+			dialog.MessageAction{
+				Kind:  dialog.MessageActionRewindHere,
+				Label: "Rewind here",
+				Text:  prompt,
+			},
+		)
+	}
 	if len(actions) == 0 {
 		return nil, false
 	}
@@ -60,6 +80,32 @@ func blockMenuActions(item chat.MessageItem) ([]dialog.MessageAction, bool) {
 		Label: "Close",
 	})
 	return actions, true
+}
+
+// userPromptSnapshot returns the prompt text of a saved user message item.
+// It rejects assistant/tool/shell items, the pending echo, hidden generated
+// prompts, and attachment-only messages so Fork here and Rewind here only
+// appear where the anchored turn has a real user message ID and prompt text.
+func userPromptSnapshot(item chat.MessageItem) (string, bool) {
+	userItem, ok := item.(*chat.UserMessageItem)
+	if !ok {
+		return "", false
+	}
+	msg := userItem.Message()
+	if msg == nil || msg.Role != message.User {
+		return "", false
+	}
+	if msg.ID == "" || msg.ID == chat.PendingUserID {
+		return "", false
+	}
+	if msg.HasShellCommand() {
+		return "", false
+	}
+	prompt := msg.Content()
+	if prompt.Hidden || strings.TrimSpace(prompt.Text) == "" {
+		return "", false
+	}
+	return prompt.Text, true
 }
 
 // openMessageActionsAt opens the block menu for item at anchor. It reports
@@ -122,8 +168,9 @@ func (m *UI) handleMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 
 // applyMessageAction runs a block menu choice. The text and item ID were
 // captured when the menu opened, so a streaming item cannot change what the
-// user selected after the fact: Copy, Copy to prompt and Maximize operate
-// on that snapshot, while Expand/Collapse re-reads the block state by ID.
+// user selected after the fact: Copy, Copy to prompt, Maximize, Fork here
+// and Rewind here operate on that snapshot, while Expand/Collapse re-reads
+// the block state by ID.
 func (m *UI) applyMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 	switch action.Kind {
 	case dialog.MessageActionCopy:
@@ -144,6 +191,10 @@ func (m *UI) applyMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 	case dialog.MessageActionToggleExpand:
 		m.chat.ToggleExpandedMessage(action.ItemID)
 		m.invalidateFrames()
+	case dialog.MessageActionForkHere:
+		return m.forkSessionFromMessage(action.ItemID, action.Text)
+	case dialog.MessageActionRewindHere:
+		return m.requestRewindSessionTo(action.ItemID, action.Text)
 	}
 	return nil
 }
