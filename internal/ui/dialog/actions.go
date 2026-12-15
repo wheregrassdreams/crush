@@ -173,6 +173,32 @@ type (
 	// ActionClearQueue clears all pending queued prompts through the native
 	// queue host or the client queue fallback.
 	ActionClearQueue struct{}
+	// ActionOpenSubagentPrompt opens the follow-up prompt dialog for one
+	// sideband child session, on top of its transcript.
+	ActionOpenSubagentPrompt struct {
+		ParentSessionID string
+		Subagent        workspace.Subagent
+	}
+	// ActionSubagentPrompt submits a follow-up prompt to a sideband child.
+	ActionSubagentPrompt struct {
+		ParentSessionID string
+		ChildSessionID  string
+		ChildLabel      string
+		Text            string
+		Delivery        string
+	}
+	// ActionOpenBackgroundJobs opens the session's background job picker.
+	ActionOpenBackgroundJobs struct{}
+	// ActionOpenAgents opens the session's subagent picker.
+	ActionOpenAgents struct{}
+	// ActionOpenBackgroundJob opens one background job's output dialog.
+	ActionOpenBackgroundJob struct {
+		JobID string
+	}
+	// ActionOpenSubagent opens one subagent transcript or child session.
+	ActionOpenSubagent struct {
+		SessionID string
+	}
 	// ActionQueueEdit carries the edited content of one queued item.
 	ActionQueueEdit struct {
 		ItemID  string

@@ -1,7 +1,33 @@
 # DSH command nativization audit
 
 Status: read-only audit for `docs/command-nativization` (base `d69228b5b`).
-No production code was changed.
+No production code was changed by the audit itself.
+
+## Implementation status (updated 2026-12-15)
+
+The proposed sequence in §6 has landed on `acp-frontend`:
+
+- **S1 Plan single entry** — native DSH plan via `commands.execute` and the
+  durable plan state (`1c4118481`).
+- **S1b Permission dedupe / S5 Palette cleanup and escape hatches** — one
+  canonical entry per nativized capability, descriptor identity preserved,
+  typed slash aliases still execute (`5e9e697dc`).
+- **S2 Goal workspace + native UI** — `goals.get`/`goals.control`, goal strip
+  and dialog (`d9d2fa0ed`).
+- **S3 Queue/steer native controls** — sideband queue host, per-item
+  edit/remove/steer/clear, internal-item filtering
+  (`e16ee4458`, `eb2f09fc5`, `cb051b230`, `9e50b0c9a`).
+- **S4 Subagent follow-up + discoverability** — the transcript dialog prompts
+  a child through `SubagentControlHost` (`p`, queue/steer delivery, inline
+  errors with preserved draft), and the palette reaches Background Jobs and
+  Agents through keyboard/mouse pickers with honest empty/unavailable
+  warnings.
+- **S6 remains open as a product decision** — client-side Export Transcript
+  already covers the local export use case; DSH registry-only `/export` and
+  sideband `skills/list` discovery are intentionally not added.
+
+The snapshot sections below describe the pre-implementation gaps at base
+`d69228b5b`; keep them as audit evidence, not as a live gap list.
 
 Scope: the commands returned by the live `acp` sideband for the project
 session, the DSH 0.2.2-rc.5 command registry, the `dsh-acp-completion`

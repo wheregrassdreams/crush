@@ -533,6 +533,12 @@ func (c *Commands) defaultCommands() []ListItem {
 			NewCommandItem(c.com.Styles, "steer_prompt", "Steer Prompt", "", ActionSteerPrompt{}).
 				WithAliases("steer", "queue").
 				WithDescription("Send the composer prompt as steer into the running turn"),
+			NewCommandItem(c.com.Styles, "background_jobs", "Background Jobs", "", ActionOpenBackgroundJobs{}).
+				WithAliases("jobs", "job", "background").
+				WithDescription("View output or stop a running background job"),
+			NewCommandItem(c.com.Styles, "agents", "Agents", "", ActionOpenAgents{}).
+				WithAliases("subagent", "subagents", "children").
+				WithDescription("Open a subagent transcript"),
 		)
 	}
 	if c.hasQueue {

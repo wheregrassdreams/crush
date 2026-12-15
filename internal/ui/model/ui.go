@@ -1231,6 +1231,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case jobsRefreshedMsg:
 		m.applyJobsRefreshed(msg)
 
+	case jobsPickerLoadedMsg:
+		cmds = append(cmds, m.handleJobsPickerLoaded(msg))
+
+	case subagentPromptResultMsg:
+		cmds = append(cmds, m.handleSubagentPromptResult(msg))
+
 	case modeSwitchedMsg:
 		m.modeSwitching = false
 		cmds = append(cmds, m.applyModeSwitch(msg)...)
@@ -3059,6 +3065,32 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.dialog.CloseDialog(dialog.CommandsID)
 		m.dialog.CloseDialog(dialog.GoalID)
 		if cmd := m.controlGoal(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenSubagentPrompt:
+		m.openSubagentPrompt(msg.ParentSessionID, msg.Subagent)
+	case dialog.ActionSubagentPrompt:
+		if cmd := m.submitSubagentPrompt(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenBackgroundJobs:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.startBackgroundJobsPicker(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenAgents:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.startAgentsPicker(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenBackgroundJob:
+		m.dialog.CloseDialog(dialog.PickerID)
+		if cmd := m.openBackgroundJobByID(msg.JobID); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionOpenSubagent:
+		m.dialog.CloseDialog(dialog.PickerID)
+		if cmd := m.openSubagentByID(msg.SessionID); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.ActionOpenRenameSession:

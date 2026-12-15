@@ -64,6 +64,7 @@ func newSubagentTranscriptDialog(t *testing.T) (*SubagentTranscript, *subagentTr
 		Title:             "Explore parser",
 		State:             workspace.SubagentWorking,
 		CanReadTranscript: true,
+		CanPrompt:         true,
 		CanInterrupt:      true,
 	}
 	return NewSubagentTranscript(com, "parent-1", subagent), ws
@@ -107,7 +108,7 @@ func TestSubagentTranscriptDialogLoadsDisplaysScrollsInterruptsAndCloses(t *test
 	require.Contains(t, text, "Subagent Transcript")
 	require.Contains(t, text, "Explore parser")
 	require.Contains(t, text, "working")
-	require.Contains(t, text, "read-only")
+	require.NotContains(t, text, "read-only")
 	require.Contains(t, text, "Find the parser")
 	require.NotContains(t, text, "detail line 29", "long transcript must start at the top")
 
@@ -125,8 +126,16 @@ func TestSubagentTranscriptDialogLoadsDisplaysScrollsInterruptsAndCloses(t *test
 	d.HandleMsg(tea.KeyPressMsg{Code: tea.KeyPgUp})
 	require.Less(t, d.scroll, d.maxScroll)
 
+	// Prompting opens the follow-up dialog action without calling the
+	// workspace from the transcript dialog itself.
+	action := d.HandleMsg(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	open, ok := action.(ActionOpenSubagentPrompt)
+	require.True(t, ok)
+	require.Equal(t, "parent-1", open.ParentSessionID)
+	require.Equal(t, "child-1", open.Subagent.SessionID)
+
 	// Interrupt requests the child interrupt and reports success.
-	action := d.HandleMsg(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	action = d.HandleMsg(tea.KeyPressMsg{Code: 'x', Text: "x"})
 	cmd, ok := action.(ActionCmd)
 	require.True(t, ok)
 	info, ok := d.HandleMsg(cmd.Cmd()).(ActionCmd)
@@ -198,4 +207,22 @@ func TestSubagentTranscriptDialogWithoutInterruptCapabilityHidesControl(t *testi
 	ws.mu.Lock()
 	require.Empty(t, ws.interrupts)
 	ws.mu.Unlock()
+}
+
+func TestSubagentTranscriptDialogWithoutPromptCapabilityHidesPromptAndMarksReadOnly(t *testing.T) {
+	t.Parallel()
+
+	d, _ := newSubagentTranscriptDialog(t)
+	d.subagent.CanPrompt = false
+	d.subagent.CanInterrupt = false
+	var helpText strings.Builder
+	for _, binding := range d.ShortHelp() {
+		helpText.WriteString(binding.Help().Desc)
+		helpText.WriteString(" ")
+	}
+	require.NotContains(t, helpText.String(), "prompt")
+	require.Nil(t, d.HandleMsg(tea.KeyPressMsg{Code: 'p', Text: "p"}))
+	scr := uv.NewScreenBuffer(90, 26)
+	d.Draw(scr, image.Rect(0, 0, 90, 26))
+	require.Contains(t, screenText(scr), "read-only")
 }

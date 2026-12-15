@@ -18,8 +18,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// SubagentTranscriptID is the identifier for the read-only child transcript
-// dialog.
+// SubagentTranscriptID is the identifier for the child transcript dialog.
 const SubagentTranscriptID = "subagent-transcript"
 
 const (
@@ -40,10 +39,11 @@ type subagentInterruptedMsg struct {
 	err     error
 }
 
-// SubagentTranscript is a read-only scrollable overlay for one sideband child
-// session transcript. It loads subagents.transcript on open and refresh, shows
-// loading and inline errors, and can request an interrupt when the child
-// advertises that capability.
+// SubagentTranscript is a scrollable overlay for one sideband child
+// session transcript. It loads subagents.transcript on open and refresh,
+// shows loading and inline errors, opens a follow-up prompt when the child
+// accepts prompts, and can request an interrupt when the child advertises that
+// capability.
 type SubagentTranscript struct {
 	com *common.Common
 
@@ -63,6 +63,7 @@ type SubagentTranscript struct {
 		Close,
 		Refresh,
 		Interrupt,
+		Prompt,
 		Up,
 		Down,
 		PageUp,
@@ -101,6 +102,10 @@ func NewSubagentTranscript(com *common.Common, parentSessionID string, subagent 
 	d.keyMap.Interrupt = key.NewBinding(
 		key.WithKeys("x"),
 		key.WithHelp("x", "interrupt"),
+	)
+	d.keyMap.Prompt = key.NewBinding(
+		key.WithKeys("p"),
+		key.WithHelp("p", "prompt"),
 	)
 	d.keyMap.Up = key.NewBinding(
 		key.WithKeys("up", "k"),
@@ -201,6 +206,20 @@ func (d *SubagentTranscript) interruptCmd() tea.Cmd {
 	}
 }
 
+func (d *SubagentTranscript) canPrompt() bool {
+	if !d.subagent.CanPrompt {
+		return false
+	}
+	if strings.TrimSpace(d.subagent.SessionID) == "" {
+		return false
+	}
+	if d.com == nil || d.com.Workspace == nil {
+		return false
+	}
+	_, ok := d.com.Workspace.(workspace.SubagentControlHost)
+	return ok
+}
+
 func (d *SubagentTranscript) canInterrupt() bool {
 	if !d.subagent.CanInterrupt {
 		return false
@@ -269,6 +288,13 @@ func (d *SubagentTranscript) HandleMsg(msg tea.Msg) Action {
 				d.errText = ""
 				return ActionCmd{Cmd: d.interruptCmd()}
 			}
+		case key.Matches(msg, d.keyMap.Prompt):
+			if d.canPrompt() {
+				return ActionOpenSubagentPrompt{
+					ParentSessionID: d.parentSessionID,
+					Subagent:        d.subagent,
+				}
+			}
 		case key.Matches(msg, d.keyMap.Up):
 			d.setScroll(-1)
 		case key.Matches(msg, d.keyMap.Down):
@@ -312,7 +338,10 @@ func subagentTranscriptStateLabel(state workspace.SubagentState) string {
 }
 
 func (d *SubagentTranscript) statusText() string {
-	status := subagentTranscriptStateLabel(d.subagent.State) + " · read-only"
+	status := subagentTranscriptStateLabel(d.subagent.State)
+	if !d.canPrompt() && !d.canInterrupt() {
+		status += " · read-only"
+	}
 	if d.transcript.HasMore {
 		status += " · more messages available"
 	}
@@ -422,6 +451,9 @@ func wrapSubagentTranscript(t *styles.Styles, text string, width int) []string {
 // ShortHelp implements help.KeyMap.
 func (d *SubagentTranscript) ShortHelp() []key.Binding {
 	bindings := []key.Binding{d.keyMap.Up, d.keyMap.Down, d.keyMap.Refresh}
+	if d.canPrompt() {
+		bindings = append(bindings, d.keyMap.Prompt)
+	}
 	if d.canInterrupt() && !d.interrupting {
 		bindings = append(bindings, d.keyMap.Interrupt)
 	}
@@ -434,6 +466,9 @@ func (d *SubagentTranscript) FullHelp() [][]key.Binding {
 	bindings := []key.Binding{
 		d.keyMap.Up, d.keyMap.Down, d.keyMap.PageUp, d.keyMap.PageDown,
 		d.keyMap.Home, d.keyMap.End, d.keyMap.Refresh,
+	}
+	if d.canPrompt() {
+		bindings = append(bindings, d.keyMap.Prompt)
 	}
 	if d.canInterrupt() && !d.interrupting {
 		bindings = append(bindings, d.keyMap.Interrupt)
