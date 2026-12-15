@@ -1,8 +1,10 @@
 package dialog
 
 import (
+	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
 )
 
@@ -43,5 +45,14 @@ func (c *CommandSectionItem) SetMatch(fuzzy.Match) {}
 
 // Render implements [list.Item].
 func (c *CommandSectionItem) Render(width int) string {
-	return c.t.Dialog.SecondaryText.Width(width).Render(c.title)
+	return renderCommandSection(c.t, c.title, width)
+}
+
+// renderCommandSection renders a heading with the same eyebrow style as the
+// Models dialog groups: a tinted title between spaces followed by a rule
+// filling the rest of the row.
+func renderCommandSection(t *styles.Styles, title string, width int) string {
+	title = " " + title + " "
+	title = ansi.Truncate(title, max(0, width-1), "…")
+	return common.Section(t, title, width, "")
 }

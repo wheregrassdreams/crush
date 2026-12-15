@@ -6,8 +6,11 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,6 +106,69 @@ func TestCommandsPaletteGroupsAgentCommands(t *testing.T) {
 	d.moveSelection(-1)
 	_, ok = d.list.SelectedItem().(*CommandItem)
 	require.True(t, ok, "reverse navigation must skip non-actionable rows too")
+}
+
+// TestCommandsPaletteEyebrowHeadings proves both palette heading kinds render
+// with the same eyebrow section style as the Models dialog groups.
+func TestCommandsPaletteEyebrowHeadings(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	width := 48
+
+	section := NewCommandSectionItem(&sty, "section_agent", "Agent Commands")
+	group := NewModelGroup(&sty, "Agent Commands")
+	require.Equal(t, group.Render(width), section.Render(width),
+		"command section must match the Models group eyebrow")
+	require.Equal(t, common.Section(&sty, " Agent Commands ", width, ""), section.Render(width))
+
+	visible := ansi.Strip(section.Render(width))
+	require.Contains(t, visible, " Agent Commands ")
+	require.Contains(t, visible, strings.Repeat(styles.SectionSeparator, 10))
+	require.Equal(t, width, ansi.StringWidth(visible))
+	require.NotEqual(t, sty.Dialog.SecondaryText.Width(width).Render("Agent Commands"), section.Render(width),
+		"the heading must not fall back to plain secondary text")
+
+	item := NewCommandItem(&sty, "agent_review", "/review", "", ActionInsertCommand{Text: "/review "}).
+		WithGroup("Skills")
+	rendered := item.Render(width)
+	heading, _, _ := strings.Cut(rendered, "\n")
+	skillsGroup := NewModelGroup(&sty, "Skills")
+	require.Equal(t, skillsGroup.Render(width), heading,
+		"the item group heading must match the Models group eyebrow")
+	require.Equal(t, width, ansi.StringWidth(ansi.Strip(heading)))
+	require.Equal(t, 2, strings.Count(rendered, "\n")+1,
+		"a group heading must not add wrapped lines")
+}
+
+// TestCommandsPaletteHeadingsStayBounded proves headings never wrap or exceed
+// the row width, including when the title must truncate.
+func TestCommandsPaletteHeadingsStayBounded(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	for width := 1; width <= 80; width++ {
+		section := NewCommandSectionItem(&sty, "section_agent", "Agent Commands")
+		rendered := section.Render(width)
+		require.NotContains(t, rendered, "\n", "heading wrapped at width %d", width)
+		for _, line := range strings.Split(rendered, "\n") {
+			require.LessOrEqual(t, ansi.StringWidth(ansi.Strip(line)), width,
+				"heading overflowed width %d", width)
+		}
+
+		// The item row has a two-column minimum (its style's padding), so
+		// widths below that are not meaningful for the combined row.
+		item := NewCommandItem(&sty, "agent_review", "/review", "", ActionInsertCommand{Text: "/review "}).
+			WithGroup("Skills")
+		if width < 2 {
+			continue
+		}
+		itemRendered := item.Render(width)
+		for _, line := range strings.Split(itemRendered, "\n") {
+			require.LessOrEqual(t, ansi.StringWidth(ansi.Strip(line)), width,
+				"grouped row overflowed width %d", width)
+		}
+	}
 }
 
 // TestCommandsPaletteSlashSurfacesAgentCommands proves pressing "/" in the

@@ -203,7 +203,7 @@ func (c *CommandItem) Render(width int) string {
 		rendered = lipgloss.JoinVertical(lipgloss.Left, rendered, descStyle.Render(description+gap))
 	}
 	if c.group != "" {
-		heading := c.t.Dialog.SecondaryText.Bold(true).Render(c.group)
+		heading := renderCommandSection(c.t, c.group, width)
 		rendered = lipgloss.JoinVertical(lipgloss.Left, heading, rendered)
 	}
 	return rendered
