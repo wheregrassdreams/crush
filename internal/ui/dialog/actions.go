@@ -163,6 +163,17 @@ type (
 	// entry visible when the agent does not support session/fork; the
 	// action reports a warning instead of failing silently.
 	ActionForkSession struct{}
+	// ActionSteerPrompt sends the current composer prompt as a steer into
+	// the running turn through the native queue or negotiated steer host.
+	ActionSteerPrompt struct{}
+	// ActionClearQueue clears all pending queued prompts through the native
+	// queue host or the client queue fallback.
+	ActionClearQueue struct{}
+	// ActionQueueEdit carries the edited content of one queued item.
+	ActionQueueEdit struct {
+		ItemID  string
+		Content string
+	}
 	// ActionShowAgentIdentity asks the frontend to show the connected
 	// agent's negotiated identity as a local, non-destructive note.
 	ActionShowAgentIdentity struct{}

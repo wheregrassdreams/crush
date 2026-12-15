@@ -407,6 +407,13 @@ type ACPWorkspace struct {
 	jobUnowned map[string]backgroundJobEntry
 	jobTracked map[string]bool
 	jobSeq     uint64
+	// sidebandQueue holds the cached native queue snapshot per session.
+	// sidebandQueueTracked remembers sessions to refresh on reconnect, and
+	// sidebandQueueGen invalidates stale in-flight queue.list results.
+	sidebandQueueMu      sync.Mutex
+	sidebandQueues       map[string]QueueSnapshot
+	sidebandQueueTracked map[string]bool
+	sidebandQueueGen     map[string]uint64
 	// sidebandSessions holds live stream attempt state and drafts awaiting
 	// reconciliation with ACP committed chunks, keyed by session ID.
 	// Guarded by mu.
@@ -874,6 +881,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.requestSidebandCommandsRefresh(id)
 	w.requestSidebandSubagentsRefresh(id)
 	w.requestSidebandCompactionRefresh(id)
+	w.requestSidebandQueueRefresh(id)
 	return sess, nil
 }
 
@@ -1182,6 +1190,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.cancelSidebandQuestionsForSession(sessionID, "session closed")
 	w.forgetSidebandCommands(sessionID)
 	w.forgetSidebandJobs(sessionID)
+	w.forgetSidebandQueue(sessionID)
 	w.forgetSidebandSubagents(sessionID)
 	w.forgetSidebandCompaction(sessionID)
 	w.forgetSidebandSession(sessionID)
@@ -1220,6 +1229,7 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.requestSidebandCommandsRefresh(sessionID)
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
+	w.requestSidebandQueueRefresh(sessionID)
 	w.requestPermissionStateRefresh(sessionID)
 	return nil
 }
@@ -1383,6 +1393,28 @@ func (w *ACPWorkspace) run(ctx context.Context, sessionID, prompt string, attach
 
 	w.mu.Lock()
 	if w.busy[sessionID] {
+		// A ready sideband queue owns busy-prompt admission: submit it as a
+		// native queue item so it appears in (and is editable from) the
+		// queue panel. Hidden continuations stay out of the visible queue and
+		// fall through to the existing local/extension path. When the
+		// sideband queue is absent, the negotiated ACP queue extension and
+		// client queue fallback are unchanged.
+		hidden := ctx != nil && message.HiddenUserMessage(ctx)
+		if w.SidebandQueueAvailable() && !hidden {
+			w.mu.Unlock()
+			w.rememberPromptTitle(sessionID, prompt)
+			images, imageErr := w.resolveAction(ActionPromptImages, sessionID)
+			if imageErr != nil {
+				images = Strategy{Kind: StrategyPromptImagePaths}
+			}
+			submitCtx := ctx
+			if submitCtx == nil {
+				submitCtx = context.Background()
+			}
+			content := queueContentFromPrompt(prompt, attachments, images.Kind == StrategyPromptImages)
+			_, err := w.SubmitQueueItem(submitCtx, sessionID, content, QueueModeQueue)
+			return err
+		}
 		// Resolve the queue action through the strategy table. When the
 		// agent negotiated the queue extension it owns queueing, so submit
 		// directly; otherwise hold the prompt in the client queue until the
@@ -3823,6 +3855,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandCommandsRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
+		w.requestSidebandQueueRefresh(sessionID)
 		return nil
 	}
 	if io == nil {
@@ -3831,6 +3864,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandCommandsRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
+		w.requestSidebandQueueRefresh(sessionID)
 		return nil
 	}
 	w.replay[sessionID] = false
@@ -3914,6 +3948,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.requestSidebandCommandsRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
+		w.requestSidebandQueueRefresh(sessionID)
 		return nil
 	}
 
@@ -3965,6 +4000,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	w.requestSidebandCommandsRefresh(sessionID)
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
+	w.requestSidebandQueueRefresh(sessionID)
 	return nil
 }
 

@@ -43,6 +43,16 @@ type wsFakeSideband struct {
 	jobsOutput func(sessionID, jobID string, offset int64) (any, *wsFakeSidebandRPCError)
 	jobsKill   func(sessionID, jobID string) (any, *wsFakeSidebandRPCError)
 
+	queueMu          sync.Mutex
+	queueListFn      func(sessionID string) (any, *wsFakeSidebandRPCError)
+	queueSubmitFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	queueUpdateFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	queueClearFn     func(sessionID string) (any, *wsFakeSidebandRPCError)
+	queueListCalls   []string
+	queueSubmitCalls []map[string]any
+	queueUpdateCalls []map[string]any
+	queueClearCalls  []string
+
 	permissionMu            sync.Mutex
 	permissionOptions       []map[string]any
 	permissionDefaultPreset string
@@ -307,6 +317,52 @@ func (s *wsFakeSideband) setJobsHandlers(
 	s.mu.Unlock()
 }
 
+func (s *wsFakeSideband) setQueueHandlers(
+	list func(sessionID string) (any, *wsFakeSidebandRPCError),
+	submit func(params map[string]any) (any, *wsFakeSidebandRPCError),
+	update func(params map[string]any) (any, *wsFakeSidebandRPCError),
+	clear func(sessionID string) (any, *wsFakeSidebandRPCError),
+) {
+	s.queueMu.Lock()
+	s.queueListFn = list
+	s.queueSubmitFn = submit
+	s.queueUpdateFn = update
+	s.queueClearFn = clear
+	s.queueMu.Unlock()
+}
+
+func (s *wsFakeSideband) queueListRequests() []string {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return append([]string(nil), s.queueListCalls...)
+}
+
+func (s *wsFakeSideband) queueSubmitRequests() []map[string]any {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	out := make([]map[string]any, len(s.queueSubmitCalls))
+	for i, call := range s.queueSubmitCalls {
+		out[i] = cloneFakeMap(call)
+	}
+	return out
+}
+
+func (s *wsFakeSideband) queueUpdateRequests() []map[string]any {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	out := make([]map[string]any, len(s.queueUpdateCalls))
+	for i, call := range s.queueUpdateCalls {
+		out[i] = cloneFakeMap(call)
+	}
+	return out
+}
+
+func (s *wsFakeSideband) queueClearRequests() []string {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return append([]string(nil), s.queueClearCalls...)
+}
+
 func (s *wsFakeSideband) setSubagentHandlers(
 	list func(parentSessionID string) ([]any, *wsFakeSidebandRPCError),
 	transcript func(params map[string]any) (any, *wsFakeSidebandRPCError),
@@ -389,8 +445,9 @@ func (s *wsFakeSideband) supportedChannels() []string {
 		"subagents":      "subagents",
 		"compaction":     "compaction",
 		"session-meta":   "sessions",
+		"queue":          "queue",
 	}
-	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta"}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta", "queue"}
 	var supported []string
 	for _, channel := range order {
 		feature, ok := s.features[featuresForChannel[channel]]
@@ -1094,6 +1151,135 @@ func (c *wsFakeSidebandConn) serve() {
 				"id":      env.ID,
 				"result":  map[string]any{"jobs": fn(p.SessionID)},
 			})
+		case "queue.list", "queue/list":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.queueMu.Lock()
+			c.server.queueListCalls = append(c.server.queueListCalls, p.SessionID)
+			fn := c.server.queueListFn
+			c.server.queueMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"sessionId": p.SessionID,
+						"running":   false,
+						"nextTurn":  []any{},
+						"nextStep":  []any{},
+						"items":     []any{},
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "queue.submit", "queue/submit":
+			var params map[string]any
+			_ = json.Unmarshal(env.Params, &params)
+			c.server.queueMu.Lock()
+			c.server.queueSubmitCalls = append(c.server.queueSubmitCalls, params)
+			fn := c.server.queueSubmitFn
+			c.server.queueMu.Unlock()
+			if fn == nil {
+				sessionID, _ := params["sessionId"].(string)
+				mode, _ := params["mode"].(string)
+				if mode == "" {
+					mode = "queue"
+				}
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"accepted":  true,
+						"sessionId": sessionID,
+						"requestId": "req-fake",
+						"itemId":    "queued-item",
+						"mode":      mode,
+						"queue": map[string]any{
+							"sessionId": sessionID,
+							"running":   true,
+							"nextTurn":  []any{},
+							"nextStep":  []any{},
+							"items":     []any{},
+						},
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(params)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "queue.update", "queue/update":
+			var params map[string]any
+			_ = json.Unmarshal(env.Params, &params)
+			c.server.queueMu.Lock()
+			c.server.queueUpdateCalls = append(c.server.queueUpdateCalls, params)
+			fn := c.server.queueUpdateFn
+			c.server.queueMu.Unlock()
+			if fn == nil {
+				sessionID, _ := params["sessionId"].(string)
+				itemID, _ := params["itemId"].(string)
+				action := "edit"
+				if raw, ok := params["action"].(map[string]any); ok {
+					if kind, ok := raw["kind"].(string); ok {
+						action = kind
+					}
+				}
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"accepted":  true,
+						"sessionId": sessionID,
+						"itemId":    itemID,
+						"action":    action,
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(params)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "queue.clear", "queue/clear", "queue.cancel", "queue/cancel":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.queueMu.Lock()
+			c.server.queueClearCalls = append(c.server.queueClearCalls, p.SessionID)
+			fn := c.server.queueClearFn
+			c.server.queueMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result": map[string]any{
+						"accepted":  true,
+						"sessionId": p.SessionID,
+						"cleared":   0,
+					},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
 		case "jobs.output":
 			var p struct {
 				SessionID string `json:"sessionId"`
@@ -1386,4 +1572,8 @@ func (c *wsFakeSidebandConn) pushApprovalRequest(params map[string]any) error {
 
 func (c *wsFakeSidebandConn) pushSessionUpdated(params map[string]any) error {
 	return c.notify("sessions/updated", params)
+}
+
+func (c *wsFakeSidebandConn) pushQueueUpdated(snapshot map[string]any) error {
+	return c.notify("queue/updated", snapshot)
 }

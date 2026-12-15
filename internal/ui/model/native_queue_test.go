@@ -1,0 +1,713 @@
+package model
+
+import (
+	"context"
+	"errors"
+	"image"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/stretchr/testify/require"
+
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/ui/dialog"
+	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/workspace"
+	"github.com/charmbracelet/x/ansi"
+)
+
+type fakeQueueUpdateCall struct {
+	sessionID string
+	itemID    string
+	action    string
+	content   []workspace.QueueContentPart
+}
+
+type fakeQueueSubmitCall struct {
+	sessionID string
+	mode      string
+	content   []workspace.QueueContentPart
+}
+
+type fakeQueueWorkspace struct {
+	*testWorkspace
+
+	mu            sync.Mutex
+	available     bool
+	items         []workspace.QueueItem
+	updateCalls   []fakeQueueUpdateCall
+	submitCalls   []fakeQueueSubmitCall
+	clearCalls    []string
+	clientClears  []string
+	updateErr     error
+	submitErr     error
+	clearErr      error
+	steerErr      error
+	steerCalls    []string
+	refreshCalls  []string
+	queueNextItem int
+}
+
+func (w *fakeQueueWorkspace) QueueAvailable() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.available
+}
+
+func (w *fakeQueueWorkspace) QueueItems(sessionID string) []workspace.QueueItem {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.available {
+		return nil
+	}
+	out := make([]workspace.QueueItem, len(w.items))
+	copy(out, w.items)
+	for i := range out {
+		out[i].SessionID = sessionID
+		out[i].Content = append([]workspace.QueueContentPart(nil), out[i].Content...)
+	}
+	return out
+}
+
+func (w *fakeQueueWorkspace) RefreshQueue(_ context.Context, sessionID string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.refreshCalls = append(w.refreshCalls, sessionID)
+	return nil
+}
+
+func (w *fakeQueueWorkspace) SubmitQueueItem(_ context.Context, sessionID string, content []workspace.QueueContentPart, mode string) (workspace.QueueSubmitResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.submitCalls = append(w.submitCalls, fakeQueueSubmitCall{
+		sessionID: sessionID,
+		mode:      mode,
+		content:   append([]workspace.QueueContentPart(nil), content...),
+	})
+	if w.submitErr != nil {
+		return workspace.QueueSubmitResult{}, w.submitErr
+	}
+	text := ""
+	if len(content) > 0 {
+		text = content[0].Text
+	}
+	placement := workspace.QueuePlacementQueued
+	if mode == workspace.QueueModeSteer {
+		placement = workspace.QueuePlacementSteering
+	}
+	w.queueNextItem++
+	item := workspace.QueueItem{
+		ID:        "new-item",
+		SessionID: sessionID,
+		Placement: placement,
+		Mode:      mode,
+		Summary:   workspace.QueueItemSummary{Text: text},
+	}
+	w.items = append(w.items, item)
+	return workspace.QueueSubmitResult{Accepted: true, ItemID: item.ID, Mode: mode}, nil
+}
+
+func (w *fakeQueueWorkspace) UpdateQueueItem(_ context.Context, sessionID, itemID, action string, content []workspace.QueueContentPart) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.updateCalls = append(w.updateCalls, fakeQueueUpdateCall{
+		sessionID: sessionID,
+		itemID:    itemID,
+		action:    action,
+		content:   append([]workspace.QueueContentPart(nil), content...),
+	})
+	if w.updateErr != nil {
+		return w.updateErr
+	}
+	for i := range w.items {
+		if w.items[i].ID != itemID {
+			continue
+		}
+		switch action {
+		case workspace.QueueActionEdit:
+			text := ""
+			if len(content) > 0 {
+				text = content[0].Text
+			}
+			w.items[i].Summary.Text = text
+			w.items[i].Content = append([]workspace.QueueContentPart(nil), content...)
+		case workspace.QueueActionRemove:
+			w.items = append(w.items[:i], w.items[i+1:]...)
+		case workspace.QueueActionSteer:
+			w.items[i].Placement = workspace.QueuePlacementSteering
+			w.items[i].Mode = workspace.QueueModeSteer
+		}
+		break
+	}
+	return nil
+}
+
+func (w *fakeQueueWorkspace) ClearQueue(_ context.Context, sessionID string) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.clearCalls = append(w.clearCalls, sessionID)
+	if w.clearErr != nil {
+		return 0, w.clearErr
+	}
+	cleared := len(w.items)
+	w.items = nil
+	return cleared, nil
+}
+
+func (w *fakeQueueWorkspace) AgentClearQueue(string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.clientClears = append(w.clientClears, "sess")
+}
+
+func (w *fakeQueueWorkspace) AgentQueuedPrompts(string) int { return 0 }
+
+func (w *fakeQueueWorkspace) AgentQueuedPromptsList(string) []string { return nil }
+
+func (w *fakeQueueWorkspace) AgentIsBusy() bool { return w.agentBusy }
+
+func (w *fakeQueueWorkspace) AgentIsSessionBusy(string) bool { return w.agentBusy }
+
+func (w *fakeQueueWorkspace) AgentSteer(_ context.Context, _ string, prompt string, _ ...message.Attachment) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.steerCalls = append(w.steerCalls, prompt)
+	return w.steerErr
+}
+
+var (
+	_ workspace.QueueHost = (*fakeQueueWorkspace)(nil)
+	_ workspace.SteerHost = (*fakeQueueWorkspace)(nil)
+)
+
+func queueTestItem(id, placement, text string) workspace.QueueItem {
+	return workspace.QueueItem{
+		ID:        id,
+		SessionID: "sess",
+		Placement: placement,
+		Mode:      workspace.QueueModeQueue,
+		Ordinal:   0,
+		CreatedAt: time.Now(),
+		Content:   workspace.QueueTextContent(text),
+		Summary: workspace.QueueItemSummary{
+			Text:       text,
+			BlockTypes: []string{"text"},
+		},
+	}
+}
+
+func newNativeQueueUI(t *testing.T, items ...workspace.QueueItem) (*UI, *fakeQueueWorkspace) {
+	t.Helper()
+	pinTTLs(t)
+	u := newFrameTestUI(t)
+	ws := &fakeQueueWorkspace{
+		testWorkspace: &testWorkspace{cfg: &config.Config{}, agentReady: true, agentBusy: true},
+		available:     true,
+		items:         items,
+	}
+	u.com.Workspace = ws
+	u.header = newHeader(u.com)
+	u.session = &session.Session{ID: "sess", Title: "Queue"}
+	u.nativeQueue, u.nativeQueueActive = u.loadNativeQueue("sess")
+	u.pillsExpanded = true
+	u.focusedPillSection = pillSectionQueue
+	u.focus = uiFocusMain
+	u.mouseHover = true
+	u.agentReady = true
+	u.agentBusyCache.set(true)
+	u.permModeCache.at = time.Now()
+	u.promptQueueCheckedAt = time.Now()
+	u.updateLayoutAndSize()
+	return u, ws
+}
+
+func executeCmdMessages(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	var out []tea.Msg
+	var walk func(tea.Msg)
+	walk = func(msg tea.Msg) {
+		switch msg := msg.(type) {
+		case nil:
+		case tea.BatchMsg:
+			for _, sub := range msg {
+				if sub != nil {
+					walk(sub())
+				}
+			}
+		default:
+			out = append(out, msg)
+		}
+	}
+	walk(cmd())
+	return out
+}
+
+func TestNativeQueuePanelShowsItemsPlacementsAndActions(t *testing.T) {
+	u, _ := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first queued prompt"),
+		queueTestItem("q2", workspace.QueuePlacementSteering, "steer this now"),
+		queueTestItem("q3", workspace.QueuePlacementContext, "injected context block"),
+	)
+
+	u.pillsExpanded = false
+	u.updateLayoutAndSize()
+	view := ansi.Strip(u.View().Content)
+	require.Contains(t, view, "3 Queued")
+	require.NotContains(t, ansi.Strip(u.pillsView), "queued")
+
+	u.pillsExpanded = true
+	u.focusedPillSection = pillSectionQueue
+	u.updateLayoutAndSize()
+	_ = u.View()
+
+	panel := ansi.Strip(u.pillsView)
+	require.Contains(t, panel, "3 Queued")
+	require.Contains(t, panel, "queued")
+	require.Contains(t, panel, "steering")
+	require.Contains(t, panel, "context")
+	require.Contains(t, panel, "first queued prompt")
+	require.Contains(t, panel, "steer this now")
+	require.Contains(t, panel, "injected context block")
+	require.Contains(t, panel, "steer")
+	require.Contains(t, panel, "edit")
+	require.Contains(t, panel, "remove")
+	require.Contains(t, panel, "clear all")
+	require.Equal(t, u.pillsAreaHeight(), strings.Count(u.pillsView, "\n")+1)
+	for _, line := range strings.Split(panel, "\n") {
+		require.LessOrEqual(t, ansi.StringWidth(strings.TrimRight(line, " ")), u.layout.pills.Dx())
+	}
+
+	// Geometry publishes one row rect per item plus the clear row, and
+	// per-item actions; steering items do not advertise steer.
+	require.False(t, u.pillsListArea.Empty())
+	require.Len(t, u.queueRowRects, 4)
+	var steerRows, editRows, removeRows []int
+	var clearHits int
+	for _, hit := range u.queueActionHits {
+		require.False(t, hit.rect.Empty())
+		require.True(t, hit.rect.In(u.pillsListArea))
+		switch hit.action {
+		case workspace.QueueActionSteer:
+			steerRows = append(steerRows, hit.row)
+		case workspace.QueueActionEdit:
+			editRows = append(editRows, hit.row)
+		case workspace.QueueActionRemove:
+			removeRows = append(removeRows, hit.row)
+		case queuePanelClear:
+			clearHits++
+		}
+	}
+	require.Equal(t, []int{0}, steerRows, "only queued items offer steer")
+	require.Len(t, editRows, 3)
+	require.Len(t, removeRows, 3)
+	require.Equal(t, 1, clearHits)
+}
+
+func TestNativeQueuePanelNarrowWidthTruncates(t *testing.T) {
+	u, _ := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, strings.Repeat("a long queued prompt ", 8)),
+		queueTestItem("q2", workspace.QueuePlacementSteering, strings.Repeat("a long steering prompt ", 8)),
+	)
+	for _, width := range []int{20, 30, 46, 80} {
+		u.width = width
+		u.height = 30
+		u.updateLayoutAndSize()
+		_ = u.View()
+		panel := ansi.Strip(u.pillsView)
+		require.NotEmpty(t, panel, "width %d", width)
+		for _, line := range strings.Split(panel, "\n") {
+			require.LessOrEqual(t, ansi.StringWidth(strings.TrimRight(line, " ")), u.layout.pills.Dx(),
+				"width %d line overflow: %q", width, line)
+		}
+		require.Equal(t, u.pillsAreaHeight(), strings.Count(u.pillsView, "\n")+1, "width %d", width)
+	}
+}
+
+func TestNativeQueueKeyboardSteerEditRemoveClear(t *testing.T) {
+	u, ws := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first"),
+	)
+	u.session = &session.Session{ID: "sess", Title: "Queue"}
+	_ = u.View()
+
+	// Steer the selected queued item with 's'.
+	_, cmd := u.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, infoCmd := u.Update(result)
+	require.Contains(t, ansi.Strip(cmdText(infoCmd)), "Steered queued prompt")
+	ws.mu.Lock()
+	require.Len(t, ws.updateCalls, 1)
+	require.Equal(t, workspace.QueueActionSteer, ws.updateCalls[0].action)
+	require.Equal(t, "q1", ws.updateCalls[0].itemID)
+	ws.mu.Unlock()
+	require.Len(t, u.nativeQueue, 1)
+	require.Equal(t, workspace.QueuePlacementSteering, u.nativeQueue[0].Placement)
+
+	// Editing opens the edit dialog; confirming sends the edited text.
+	u.queueSelected = 0
+	_, cmd = u.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	require.Nil(t, cmd)
+	require.NotNil(t, u.dialog.Dialog(dialog.QueueEditID), "edit action opens the edit dialog")
+
+	// Clear the prefilled text and type a replacement.
+	for range len("first") {
+		_, _ = u.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	for _, r := range "edited" {
+		_, _ = u.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, cmd = u.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	msgs = executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok = msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	ws.mu.Lock()
+	require.Len(t, ws.updateCalls, 2)
+	require.Equal(t, workspace.QueueActionEdit, ws.updateCalls[1].action)
+	require.Equal(t, "q1", ws.updateCalls[1].itemID)
+	require.Equal(t, []workspace.QueueContentPart{{Type: "text", Text: "edited"}}, ws.updateCalls[1].content)
+	ws.mu.Unlock()
+	require.Nil(t, u.dialog.Dialog(dialog.QueueEditID))
+	require.Equal(t, "edited", u.nativeQueue[0].Summary.Text)
+
+	// Remove the item with 'x'.
+	_, cmd = u.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	msgs = executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok = msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	ws.mu.Lock()
+	require.Len(t, ws.updateCalls, 3)
+	require.Equal(t, workspace.QueueActionRemove, ws.updateCalls[2].action)
+	ws.mu.Unlock()
+	require.Empty(t, u.nativeQueue)
+	require.Zero(t, u.queueCount())
+}
+
+func TestNativeQueueKeyboardNavigationAndClear(t *testing.T) {
+	u, ws := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first"),
+		queueTestItem("q2", workspace.QueuePlacementQueued, "second"),
+	)
+	require.Equal(t, 0, u.queueSelected)
+	_, _ = u.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	require.Equal(t, 1, u.queueSelected)
+	_, _ = u.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	require.Equal(t, 0, u.queueSelected)
+
+	// Clear all with 'c'.
+	_, cmd := u.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, infoCmd := u.Update(result)
+	require.Contains(t, ansi.Strip(cmdText(infoCmd)), "Cleared 2 queued prompts")
+	ws.mu.Lock()
+	require.Equal(t, []string{"sess"}, ws.clearCalls)
+	ws.mu.Unlock()
+	require.Empty(t, u.nativeQueue)
+}
+
+func cmdText(cmd tea.Cmd) string {
+	if cmd == nil {
+		return ""
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if text := cmdText(sub); text != "" {
+				return text
+			}
+		}
+		return ""
+	}
+	if info, ok := msg.(util.InfoMsg); ok {
+		return info.Msg
+	}
+	return ""
+}
+
+func TestNativeQueueMouseHoverAndActions(t *testing.T) {
+	u, ws := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first"),
+		queueTestItem("q2", workspace.QueuePlacementSteering, "second"),
+	)
+	_ = u.View()
+	require.False(t, u.pillsListArea.Empty())
+	require.Len(t, u.queueRowRects, 3)
+
+	rowPoint := image.Pt(u.queueRowRects[0].Min.X+2, u.queueRowRects[0].Min.Y)
+	u.Update(tea.MouseMotionMsg(tea.Mouse{X: rowPoint.X, Y: rowPoint.Y}))
+	require.Equal(t, "queue-list", u.router().Hovered())
+	require.Equal(t, 1, u.queueHoverRow)
+
+	// Clicking a row selects it.
+	row1Point := image.Pt(u.queueRowRects[1].Min.X+2, u.queueRowRects[1].Min.Y)
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: row1Point.X, Y: row1Point.Y, Button: tea.MouseLeft}))
+	require.Equal(t, 1, u.queueSelected)
+
+	// Clicking the steer action of row 0 submits the steer action.
+	_ = u.View()
+	var steerHit *queueActionHit
+	for i := range u.queueActionHits {
+		if u.queueActionHits[i].row == 0 && u.queueActionHits[i].action == workspace.QueueActionSteer {
+			steerHit = &u.queueActionHits[i]
+			break
+		}
+	}
+	require.NotNil(t, steerHit, "row 0 must publish a steer action")
+	pt := image.Pt(steerHit.rect.Min.X, steerHit.rect.Min.Y)
+	_, cmd := u.Update(tea.MouseClickMsg(tea.Mouse{X: pt.X, Y: pt.Y, Button: tea.MouseLeft}))
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	ws.mu.Lock()
+	require.Len(t, ws.updateCalls, 1)
+	require.Equal(t, workspace.QueueActionSteer, ws.updateCalls[0].action)
+	ws.mu.Unlock()
+
+	// Clicking clear-all clears the queue.
+	_ = u.View()
+	var clearHit *queueActionHit
+	for i := range u.queueActionHits {
+		if u.queueActionHits[i].action == queuePanelClear {
+			clearHit = &u.queueActionHits[i]
+			break
+		}
+	}
+	require.NotNil(t, clearHit)
+	pt = image.Pt(clearHit.rect.Min.X, clearHit.rect.Min.Y)
+	_, cmd = u.Update(tea.MouseClickMsg(tea.Mouse{X: pt.X, Y: pt.Y, Button: tea.MouseLeft}))
+	msgs = executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok = msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	ws.mu.Lock()
+	require.Equal(t, []string{"sess"}, ws.clearCalls)
+	ws.mu.Unlock()
+	require.Empty(t, u.nativeQueue)
+}
+
+func TestNativeQueueEscClearsOnlyNativeQueue(t *testing.T) {
+	u, ws := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "native one"),
+		queueTestItem("q2", workspace.QueuePlacementQueued, "native two"),
+	)
+	u.agentReady = true
+	u.agentBusyCache.set(true)
+	u.promptQueue.SetFetched([]string{"legacy prompt"})
+	u.updateLayoutAndSize()
+
+	cmd := u.cancelAgent()
+	require.NotNil(t, cmd)
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, infoCmd := u.Update(result)
+	require.Contains(t, ansi.Strip(cmdText(infoCmd)), "Cleared 2 queued prompts")
+	require.False(t, u.isCanceling, "clearing the native queue does not arm cancel")
+	ws.mu.Lock()
+	require.Equal(t, []string{"sess"}, ws.clearCalls)
+	require.Empty(t, ws.clientClears, "Esc must not clear the client fallback queue when native queue is active")
+	ws.mu.Unlock()
+	require.Empty(t, u.nativeQueue)
+	require.Equal(t, 1, u.promptQueue.Shown(), "the client fallback queue is untouched")
+
+	// With an empty native queue, Esc never falls through to clearing the
+	// client fallback queue; it arms cancel instead.
+	u.agentBusyCache.set(true)
+	cmd = u.cancelAgent()
+	require.NotNil(t, cmd)
+	require.True(t, u.isCanceling, "empty native queue esc arms cancel")
+	ws.mu.Lock()
+	require.Len(t, ws.clearCalls, 1)
+	require.Empty(t, ws.clientClears)
+	ws.mu.Unlock()
+	require.Equal(t, 1, u.promptQueue.Shown())
+}
+
+func TestNativeQueueSessionLoadAndWorkspaceUpdates(t *testing.T) {
+	u := newFrameTestUI(t)
+	ws := &fakeQueueWorkspace{
+		testWorkspace: &testWorkspace{cfg: &config.Config{}, agentReady: true},
+		available:     true,
+		items:         []workspace.QueueItem{queueTestItem("q1", workspace.QueuePlacementQueued, "new session item")},
+	}
+	u.com.Workspace = ws
+	_, _ = u.Update(loadSessionMsg{session: &session.Session{ID: "sess"}})
+	require.True(t, u.nativeQueueActive)
+	require.Len(t, u.nativeQueue, 1)
+	require.Equal(t, "new session item", u.nativeQueue[0].Summary.Text)
+	require.Zero(t, u.promptQueue.Shown())
+
+	// Workspace QueueUpdate refreshes from the host cache.
+	ws.mu.Lock()
+	ws.items = []workspace.QueueItem{
+		queueTestItem("q2", workspace.QueuePlacementSteering, "steered"),
+		queueTestItem("q3", workspace.QueuePlacementContext, "context"),
+	}
+	ws.mu.Unlock()
+	_, _ = u.Update(workspace.QueueUpdate{SessionID: "sess"})
+	require.Len(t, u.nativeQueue, 2)
+	require.Equal(t, workspace.QueuePlacementSteering, u.nativeQueue[0].Placement)
+
+	// Updates for another session do not clobber the current view.
+	ws.mu.Lock()
+	ws.items = nil
+	ws.mu.Unlock()
+	_, _ = u.Update(workspace.QueueUpdate{SessionID: "other"})
+	require.Len(t, u.nativeQueue, 2)
+
+	// Disconnect marks the native queue inactive and clears it.
+	ws.mu.Lock()
+	ws.available = false
+	ws.mu.Unlock()
+	_, _ = u.Update(workspace.QueueUpdate{SessionID: ""})
+	require.False(t, u.nativeQueueActive)
+	require.Empty(t, u.nativeQueue)
+}
+
+func TestSteerComposerPrefersNativeQueueThenSteerHost(t *testing.T) {
+	u, ws := newNativeQueueUI(t)
+	u.probedSession = "sess"
+	u.probedSessionBusy = true
+	u.textarea.SetValue("steer me")
+
+	cmd := u.steerComposerPrompt()
+	msgs := executeCmdMessages(cmd)
+	var steerMsg *steerPromptResultMsg
+	for _, raw := range msgs {
+		if msg, ok := raw.(steerPromptResultMsg); ok {
+			steerMsg = &msg
+		}
+	}
+	require.NotNil(t, steerMsg)
+	require.True(t, steerMsg.usedQueue)
+	require.NoError(t, steerMsg.err)
+	require.Empty(t, u.textarea.Value(), "the composer draft is cleared on submission")
+	ws.mu.Lock()
+	require.Len(t, ws.submitCalls, 1)
+	require.Equal(t, workspace.QueueModeSteer, ws.submitCalls[0].mode)
+	require.Equal(t, "sess", ws.submitCalls[0].sessionID)
+	require.Equal(t, []workspace.QueueContentPart{{Type: "text", Text: "steer me"}}, ws.submitCalls[0].content)
+	require.Empty(t, ws.steerCalls, "native queue steer must not use the ACP steer extension")
+	ws.mu.Unlock()
+	_, infoCmd := u.Update(*steerMsg)
+	require.Contains(t, ansi.Strip(cmdText(infoCmd)), "Steered prompt")
+
+	// Falls back to SteerHost when the native queue is unavailable.
+	u2 := newFrameTestUI(t)
+	ws.available = false
+	u2.com.Workspace = ws
+	u2.session = &session.Session{ID: "sess"}
+	u2.agentReady = true
+	u2.probedSession = "sess"
+	u2.probedSessionBusy = true
+	u2.textarea.SetValue("steer via acp")
+	msgs = executeCmdMessages(u2.steerComposerPrompt())
+	steerMsg = nil
+	for _, raw := range msgs {
+		if msg, ok := raw.(steerPromptResultMsg); ok {
+			steerMsg = &msg
+		}
+	}
+	require.NotNil(t, steerMsg)
+	require.False(t, steerMsg.usedQueue)
+	require.NoError(t, steerMsg.err)
+	ws.mu.Lock()
+	require.Equal(t, []string{"steer via acp"}, ws.steerCalls)
+	require.Len(t, ws.submitCalls, 1, "no native submit when the queue is unavailable")
+	ws.mu.Unlock()
+
+	// Reports an honest error when no steer path is available.
+	u3 := newFrameTestUI(t)
+	u3.com.Workspace = &testWorkspace{cfg: &config.Config{}, agentReady: true}
+	u3.session = &session.Session{ID: "sess"}
+	u3.agentReady = true
+	u3.probedSession = "sess"
+	u3.probedSessionBusy = true
+	u3.textarea.SetValue("nowhere to steer")
+	msgs = executeCmdMessages(u3.steerComposerPrompt())
+	var foundErr error
+	for _, raw := range msgs {
+		if msg, ok := raw.(steerPromptResultMsg); ok {
+			foundErr = msg.err
+		}
+	}
+	require.Error(t, foundErr)
+	require.Contains(t, foundErr.Error(), "not supported")
+}
+
+func TestSteerComposerRequiresTurnInFlight(t *testing.T) {
+	u, ws := newNativeQueueUI(t)
+	u.probedSession = "sess"
+	u.probedSessionBusy = false
+	u.textarea.SetValue("steer me")
+	cmd := u.steerComposerPrompt()
+	require.NotNil(t, cmd)
+	info, ok := cmd().(util.InfoMsg)
+	require.True(t, ok)
+	require.Contains(t, info.Msg, "No turn is in flight")
+	ws.mu.Lock()
+	require.Empty(t, ws.submitCalls)
+	require.Empty(t, ws.steerCalls)
+	ws.mu.Unlock()
+	require.Equal(t, "steer me", u.textarea.Value(), "an unavailable steer keeps the draft")
+}
+
+func TestSteerComposerErrorShown(t *testing.T) {
+	u, ws := newNativeQueueUI(t)
+	u.probedSession = "sess"
+	u.probedSessionBusy = true
+	u.textarea.SetValue("bad steer")
+	ws.submitErr = errors.New("steer rejected")
+	msgs := executeCmdMessages(u.steerComposerPrompt())
+	var steerMsg *steerPromptResultMsg
+	for _, raw := range msgs {
+		if msg, ok := raw.(steerPromptResultMsg); ok {
+			steerMsg = &msg
+		}
+	}
+	require.NotNil(t, steerMsg)
+	require.Error(t, steerMsg.err)
+	_, cmd := u.Update(*steerMsg)
+	result := executeCmdMessages(cmd)
+	require.NotEmpty(t, result)
+	require.Contains(t, result[0].(util.InfoMsg).Msg, "steer rejected")
+}
+
+func TestNativeQueueHiddenButLegacyFallbackStillShows(t *testing.T) {
+	u, _ := newNativeQueueUI(t) // no native items
+	u.nativeQueueActive = false
+	u.promptQueue.SetFetched([]string{"legacy queued prompt"})
+	u.updateLayoutAndSize()
+	_ = u.View()
+	panel := ansi.Strip(u.pillsView)
+	require.Contains(t, panel, "1 Queued")
+	require.Contains(t, panel, "legacy queued prompt")
+	require.NotContains(t, panel, "clear all")
+}

@@ -2,6 +2,9 @@ package workspace
 
 import (
 	"context"
+	"encoding/base64"
+	"strings"
+	"time"
 
 	"github.com/charmbracelet/crush/internal/message"
 )
@@ -138,12 +141,173 @@ func (w *ACPWorkspace) AgentClearQueue(sessionID string) {
 	w.mu.Unlock()
 }
 
-// SteerHost is the optional capability for workspaces whose agent negotiated
-// the steering extension. A frontend type-asserts for it; an unavailable
+// SteerHost is the optional capability for workspaces whose agent can accept
+// a steering message while a turn is running. ACPWorkspace routes it through
+// the sideband queue feature when ready (queue.submit mode steer) and falls
+// back to the negotiated ACP _meta steer extension otherwise. An unavailable
 // steer is never emulated with a client-queued prompt.
 type SteerHost interface {
 	// AgentSteer injects a message into the session's running turn. It
-	// returns a capability.UnavailableError with provenance when the agent
-	// did not negotiate "steer", and does not enqueue or emulate a prompt.
+	// returns a capability.UnavailableError with provenance when neither the
+	// sideband queue nor the negotiated "steer" extension is available, and
+	// does not enqueue or emulate a prompt.
 	AgentSteer(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error
+}
+
+// Queue placement values reported by the sideband queue feature.
+const (
+	QueuePlacementQueued   = "queued"
+	QueuePlacementSteering = "steering"
+	QueuePlacementContext  = "context"
+)
+
+// Queue submission modes accepted by queue.submit.
+const (
+	QueueModeQueue = "queue"
+	QueueModeSteer = "steer"
+)
+
+// Queue item mutation actions accepted by queue.update.
+const (
+	QueueActionEdit   = "edit"
+	QueueActionRemove = "remove"
+	QueueActionSteer  = "steer"
+)
+
+// QueueContentPart is one prompt content part. Text parts carry Text; image
+// parts carry MediaType, base64 Data and Name when submitted, or an admitted
+// AttachmentID when read back from a snapshot.
+type QueueContentPart struct {
+	Type         string `json:"type"`
+	Text         string `json:"text,omitempty"`
+	MediaType    string `json:"mediaType,omitempty"`
+	Data         string `json:"data,omitempty"`
+	Name         string `json:"name,omitempty"`
+	AttachmentID string `json:"attachmentId,omitempty"`
+}
+
+// QueueAttachmentSummary describes one non-text part without its bytes.
+type QueueAttachmentSummary struct {
+	Type         string `json:"type"`
+	AttachmentID string `json:"attachmentId,omitempty"`
+	MediaType    string `json:"mediaType,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Bytes        int64  `json:"bytes,omitempty"`
+	Width        int    `json:"width,omitempty"`
+	Height       int    `json:"height,omitempty"`
+}
+
+// QueueItemSummary is the display summary of a queued item.
+type QueueItemSummary struct {
+	Text        string
+	Attachments []QueueAttachmentSummary
+	BlockTypes  []string
+}
+
+// QueueItem is one pending item in an agent's native queue/inbox. It is a
+// snapshot projection; the agent remains authoritative for its state.
+type QueueItem struct {
+	ID        string
+	SessionID string
+	Placement string
+	Mode      string
+	RPCID     string
+	Ordinal   int
+	CreatedAt time.Time
+	// Seq is the sideband notification sequence that last carried the
+	// snapshot holding this item, when reported.
+	Seq     int64
+	Content []QueueContentPart
+	Summary QueueItemSummary
+}
+
+// QueueSnapshot is the complete queue state for one session.
+type QueueSnapshot struct {
+	SessionID string
+	Running   bool
+	Items     []QueueItem
+	Seq       int64
+}
+
+// QueueSubmitResult reports the outcome of queue.submit.
+type QueueSubmitResult struct {
+	Accepted  bool
+	RequestID string
+	ItemID    string
+	Mode      string
+	Duplicate bool
+}
+
+// QueueUpdate announces that the cached native queue changed. An empty
+// SessionID means a global change (disconnect) that can affect every session.
+type QueueUpdate struct {
+	SessionID string
+}
+
+// QueueHost is the optional native queue capability a workspace implements
+// when the sideband queue feature is available. A frontend type-asserts for
+// it and falls back to the client prompt queue when the host is absent or
+// unavailable. When a workspace has both the sideband queue and the ACP
+// queue extension, busy queue submissions and steers prefer the sideband
+// queue so items are visible and editable natively; there is no double
+// enqueue into the client queue.
+type QueueHost interface {
+	// QueueAvailable reports whether the active connection negotiated the
+	// ready queue feature and subscribed to its channel.
+	QueueAvailable() bool
+	// QueueItems returns the cached native queue items for sessionID in
+	// delivery order. It performs no IO.
+	QueueItems(sessionID string) []QueueItem
+	// RefreshQueue fetches the queue snapshot through queue.list and updates
+	// the cache.
+	RefreshQueue(ctx context.Context, sessionID string) error
+	// SubmitQueueItem enqueues content with mode "queue" or "steer" through
+	// queue.submit.
+	SubmitQueueItem(ctx context.Context, sessionID string, content []QueueContentPart, mode string) (QueueSubmitResult, error)
+	// UpdateQueueItem edits, removes or steers one pending item through
+	// queue.update. content is required only for the edit action.
+	UpdateQueueItem(ctx context.Context, sessionID, itemID, action string, content []QueueContentPart) error
+	// ClearQueue clears all pending items through queue.clear and returns
+	// the server-reported cleared count.
+	ClearQueue(ctx context.Context, sessionID string) (int, error)
+}
+
+// NativeQueueHost is an alias for [QueueHost].
+type NativeQueueHost = QueueHost
+
+// QueueTextContent wraps text as a single text content part.
+func QueueTextContent(text string) []QueueContentPart {
+	return []QueueContentPart{{Type: "text", Text: text}}
+}
+
+// QueueContentFromPrompt converts a prompt and its attachments into sideband
+// queue content parts. Image attachments are sent as base64 image parts and
+// other attachments fall back to @path text lines.
+func QueueContentFromPrompt(prompt string, attachments ...message.Attachment) []QueueContentPart {
+	return queueContentFromPrompt(prompt, attachments, true)
+}
+
+func queueContentFromPrompt(prompt string, attachments []message.Attachment, imagesSupported bool) []QueueContentPart {
+	text := prompt
+	parts := make([]QueueContentPart, 0, 1+len(attachments))
+	var images []QueueContentPart
+	for _, att := range attachments {
+		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
+			images = append(images, QueueContentPart{
+				Type:      "image",
+				MediaType: att.MimeType,
+				Data:      base64.StdEncoding.EncodeToString(att.Content),
+				Name:      att.FileName,
+			})
+			continue
+		}
+		if att.FilePath != "" {
+			text += "\n\n@" + att.FilePath
+		}
+	}
+	if strings.TrimSpace(text) != "" {
+		parts = append(parts, QueueContentPart{Type: "text", Text: text})
+	}
+	parts = append(parts, images...)
+	return parts
 }

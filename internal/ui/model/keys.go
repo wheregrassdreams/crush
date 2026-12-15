@@ -47,6 +47,12 @@ type KeyMap struct {
 		ToggleSidebar  key.Binding
 		PillLeft       key.Binding
 		PillRight      key.Binding
+		PillUp         key.Binding
+		PillDown       key.Binding
+		QueueSteer     key.Binding
+		QueueEdit      key.Binding
+		QueueRemove    key.Binding
+		QueueClear     key.Binding
 		Down           key.Binding
 		Up             key.Binding
 		UpDown         key.Binding
@@ -238,6 +244,30 @@ func DefaultKeyMap() KeyMap {
 	km.Chat.PillRight = key.NewBinding(
 		key.WithKeys("right"),
 		key.WithHelp("←/→", "switch section"),
+	)
+	km.Chat.PillUp = key.NewBinding(
+		key.WithKeys("up"),
+		key.WithHelp("↑/↓", "select queue item"),
+	)
+	km.Chat.PillDown = key.NewBinding(
+		key.WithKeys("down"),
+		key.WithHelp("↑/↓", "select queue item"),
+	)
+	km.Chat.QueueSteer = key.NewBinding(
+		key.WithKeys("s"),
+		key.WithHelp("s", "steer"),
+	)
+	km.Chat.QueueEdit = key.NewBinding(
+		key.WithKeys("e"),
+		key.WithHelp("e", "edit"),
+	)
+	km.Chat.QueueRemove = key.NewBinding(
+		key.WithKeys("x", "delete"),
+		key.WithHelp("x", "remove"),
+	)
+	km.Chat.QueueClear = key.NewBinding(
+		key.WithKeys("c"),
+		key.WithHelp("c", "clear all"),
 	)
 
 	km.Chat.Down = key.NewBinding(

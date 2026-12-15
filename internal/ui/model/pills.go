@@ -192,7 +192,7 @@ func (m *UI) autoExpandPillsIfReasonable() tea.Cmd {
 	if m.height < pillsHeightReasonableTerminalHeight {
 		return nil
 	}
-	hasPills := hasIncompleteTodos(m.session.Todos) || m.promptQueue.Shown() > 0
+	hasPills := hasIncompleteTodos(m.session.Todos) || m.queueCount() > 0
 	if !hasPills {
 		return nil
 	}
@@ -221,7 +221,7 @@ func (m *UI) togglePillsExpanded() tea.Cmd {
 	if !m.hasSession() {
 		return nil
 	}
-	hasPills := hasIncompleteTodos(m.session.Todos) || m.promptQueue.Shown() > 0
+	hasPills := hasIncompleteTodos(m.session.Todos) || m.queueCount() > 0
 	if !hasPills {
 		return nil
 	}
@@ -251,6 +251,9 @@ func (m *UI) clearPillGeometry() {
 	m.pillsRowArea = image.Rectangle{}
 	m.pillsHintArea = image.Rectangle{}
 	m.pillRects = m.pillRects[:0]
+	m.pillsListArea = image.Rectangle{}
+	m.queueRowRects = m.queueRowRects[:0]
+	m.queueActionHits = m.queueActionHits[:0]
 }
 
 // pillSectionAt maps a screen cell onto the pill painted there.
@@ -331,7 +334,7 @@ func (m *UI) togglePillSection(section pillSection) tea.Cmd {
 			return nil
 		}
 	case pillSectionQueue:
-		if m.promptQueue.Shown() <= 0 {
+		if m.queueCount() <= 0 {
 			return nil
 		}
 	default:
@@ -356,7 +359,7 @@ func (m *UI) switchPillSection(dir int) tea.Cmd {
 		return nil
 	}
 	hasIncompleteTodos := hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue.Shown() > 0
+	hasQueue := m.queueCount() > 0
 
 	if dir < 0 && m.focusedPillSection == pillSectionQueue && hasIncompleteTodos {
 		m.focusedPillSection = pillSectionTodos
@@ -378,7 +381,7 @@ func (m *UI) switchPillSection(dir int) tea.Cmd {
 // to whichever section still has content so the expanded list stays populated.
 func (m *UI) effectiveFocusedSection() pillSection {
 	hasIncomplete := hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue.Shown() > 0
+	hasQueue := m.queueCount() > 0
 	switch m.focusedPillSection {
 	case pillSectionQueue:
 		if hasQueue {
@@ -432,7 +435,7 @@ func (m *UI) pillsAreaHeight() int {
 		return 0
 	}
 	hasIncomplete := hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue.Shown() > 0
+	hasQueue := m.queueCount() > 0
 	hasPills := hasIncomplete || hasQueue
 	if !hasPills {
 		return 0
@@ -447,7 +450,12 @@ func (m *UI) pillsAreaHeight() int {
 			}
 		case pillSectionQueue:
 			if hasQueue {
-				pillsAreaHeight += m.promptQueue.Shown()
+				if m.nativeQueueActive && len(m.nativeQueue) > 0 {
+					// One line per native item plus the clear-all row.
+					pillsAreaHeight += len(m.nativeQueue) + 1
+				} else {
+					pillsAreaHeight += m.promptQueue.Shown()
+				}
 			}
 		}
 		if m.pillsAttachmentGap() {
@@ -485,7 +493,7 @@ func (m *UI) renderPills() {
 	contentWidth := max(width-paddingLeft, 0)
 
 	hasIncomplete := hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue.Shown() > 0
+	hasQueue := m.queueCount() > 0
 
 	if !hasIncomplete && !hasQueue {
 		m.pillsHovered = false
@@ -521,7 +529,7 @@ func (m *UI) renderPills() {
 		hovered := m.pillsHoverPill == int(pillSectionQueue)+1
 		pills = append(pills, pillRowItem{
 			section: pillSectionQueue,
-			view:    queuePill(m.promptQueue.Shown(), t, hovered),
+			view:    queuePill(m.queueCount(), t, hovered),
 		})
 	} else if m.pillsHoverPill == int(pillSectionQueue)+1 {
 		m.pillsHoverPill = 0
@@ -535,7 +543,11 @@ func (m *UI) renderPills() {
 			// Render from the memoized queue (fetched off-thread, see
 			// workspace_cache.go): renderPills runs on the Update/View
 			// path and must never block on a workspace round-trip.
-			if items := m.promptQueue.Items(); len(items) > 0 {
+			if m.nativeQueueActive && len(m.nativeQueue) > 0 {
+				list, layouts := nativeQueueList(m.nativeQueue, m.queueSelected, m.queueHoverRow, contentWidth, t)
+				expandedList = list
+				m.recordNativeQueueGeometry(layouts, paddingLeft)
+			} else if items := m.promptQueue.Items(); len(items) > 0 {
 				expandedList = queueList(items, t)
 			}
 		}

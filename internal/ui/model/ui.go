@@ -477,6 +477,17 @@ type UI struct {
 	pillsExpanded      bool
 	pillsAutoExpanded  bool
 	focusedPillSection pillSection
+	// Native queue panel state. nativeQueue is the cached workspace queue
+	// for the current session; nativeQueueActive gates whether the pill and
+	// Esc controls show it instead of the client promptQueue fallback.
+	nativeQueue       []workspace.QueueItem
+	nativeQueueActive bool
+	queueSelected     int
+	queueHoverRow     int
+	// Painted geometry of the expanded native queue list for pointer hits.
+	pillsListArea   image.Rectangle
+	queueRowRects   []image.Rectangle
+	queueActionHits []queueActionHit
 	// promptQueue is what the queue pill shows. Its server side is
 	// event-driven with a TTL backstop, fetched off-thread by
 	// dispatchPromptQueueRefresh (see workspace_cache.go).
@@ -995,6 +1006,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.applyBusyState(msg)...)
 	case promptQueueMsg:
 		cmds = append(cmds, m.applyPromptQueue(msg)...)
+	case queueActionResultMsg:
+		cmds = append(cmds, m.applyQueueActionResult(msg))
+	case steerPromptResultMsg:
+		cmds = append(cmds, m.applySteerPromptResult(msg))
 	case agentModelChangedMsg:
 		// The coordinator model changed (selection, thinking, reasoning):
 		// re-fetch the memoized ready/model state off-thread.
@@ -1086,6 +1101,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.invalidatePromptQueue()
 		m.promptQueue.Reset()
 		m.promptQueueCheckedAt = time.Time{}
+		m.nativeQueue, m.nativeQueueActive = m.loadNativeQueue(msg.session.ID)
+		m.queueSelected = 0
+		m.queueHoverRow = 0
 		if cmd := m.dispatchBusyRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1309,6 +1327,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshAgentCommands(msg.SessionID)
 	case workspace.CompactionUpdate:
 		m.syncCompactions(msg.SessionID)
+	case workspace.QueueUpdate:
+		cmds = append(cmds, m.handleQueueUpdate(msg)...)
 	case pubsub.Event[permission.PermissionRequest]:
 		payload := msg.Payload
 		if meta, ok := m.approvalMetadataForRequest(payload); ok {
@@ -2582,6 +2602,15 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionForkSession:
 		cmds = append(cmds, m.forkSession())
 		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionSteerPrompt:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.steerComposerPrompt())
+	case dialog.ActionClearQueue:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		cmds = append(cmds, m.clearQueueActionCmd())
+	case dialog.ActionQueueEdit:
+		m.dialog.CloseDialog(dialog.QueueEditID)
+		cmds = append(cmds, m.queueItemUpdateCmd(msg.ItemID, workspace.QueueActionEdit, msg.Content))
 	case dialog.ActionToggleHelp:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		if cmd := m.openHelpDialog(); cmd != nil {
@@ -3148,6 +3177,14 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return tea.Batch(cmds...)
 		}
+	}
+
+	// Keyboard controls for the expanded native queue panel.
+	if cmd, handled := m.handleQueuePanelKey(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
 	}
 
 	switch m.state {
@@ -3892,6 +3929,18 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 			},
 			Press: func(e mouse.Event) tea.Cmd {
 				return m.clickPillsAt(e.Mouse.X, e.Mouse.Y)
+			},
+		})
+	}
+	if !m.pillsListArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "queue-list",
+			Rect: m.pillsListArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setQueueListHoverAt(e.Mouse.X, e.Mouse.Y, e.Leave)
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				return m.clickQueueListAt(e.Mouse.X, e.Mouse.Y)
 			},
 		})
 	}
@@ -4800,7 +4849,7 @@ func (m *UI) ShortHelp() []key.Binding {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue.Shown() > 0 {
+			} else if m.queueCount() > 0 {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, cancelBinding)
@@ -4863,7 +4912,7 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.Activate,
 				k.Chat.Actions,
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
+			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.queueCount() > 0 {
 				binds = append(binds, k.Chat.PillLeft)
 			}
 			binds = append(
@@ -4958,7 +5007,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue.Shown() > 0 {
+			} else if m.queueCount() > 0 {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, []key.Binding{cancelBinding})
@@ -5063,7 +5112,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.Chat.ClearHighlight,
 				},
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
+			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.queueCount() > 0 {
 				binds = append(binds, []key.Binding{k.Chat.PillLeft})
 			}
 		}
@@ -6291,7 +6340,7 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	// rather than once the agent has built its run and enqueued it. Hidden
 	// prompts never show, matching the server's list.
 	var pendingID uint64
-	if queued && !hidden {
+	if queued && !hidden && !m.nativeQueueActive {
 		pendingID = m.promptQueue.Add(content)
 		m.updateLayoutAndSize()
 	}
@@ -6447,21 +6496,15 @@ func (m *UI) cancelAgent() tea.Cmd {
 	}
 
 	// Queued prompts pending: esc clears the queue, decided from the cached
-	// queue (fetched plus optimistic pending) rather than a synchronous
-	// workspace probe.
-	if cleared := m.promptQueue.Shown(); cleared > 0 {
-		m.com.Workspace.AgentClearQueue(m.session.ID)
-		m.promptQueue.ClearAll()
-		m.promptQueueCheckedAt = time.Now()
-		// Bump the queue generation so a fetch started before this clear
-		// cannot land and repopulate the pill we just emptied.
-		m.invalidatePromptQueue()
-		m.updateLayoutAndSize()
-		noun := "prompts"
-		if cleared == 1 {
-			noun = "prompt"
+	// queue rather than a synchronous workspace probe. When the native queue
+	// is active, only native items count: an empty native queue never falls
+	// through to clearing the client fallback queue.
+	if m.nativeQueueActive {
+		if len(m.nativeQueue) > 0 {
+			return m.clearNativeQueueCmd()
 		}
-		return util.ReportInfo(fmt.Sprintf("Cleared %d queued %s", cleared, noun))
+	} else if m.queueCount() > 0 {
+		return m.clearLegacyQueueNow()
 	}
 
 	// First escape press - set canceling state and start timer.
@@ -6698,7 +6741,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 		sessionID = m.session.ID
 	}
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue.Shown() > 0
+	hasQueue := m.queueCount() > 0
 
 	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands)
 	if err != nil {
@@ -7174,6 +7217,10 @@ func (m *UI) newSession() tea.Cmd {
 	m.pillsAutoExpanded = false
 	m.promptQueue.Reset()
 	m.promptQueueCheckedAt = time.Now()
+	m.nativeQueue = nil
+	m.nativeQueueActive = false
+	m.queueSelected = 0
+	m.queueHoverRow = 0
 	m.invalidateBusyCaches()
 	m.invalidatePromptQueue()
 	m.loadGen++

@@ -480,6 +480,20 @@ func (c *Commands) defaultCommands() []ListItem {
 			WithAliases("fork", "branch", "duplicate").
 			WithDescription("Copy this session's context into a new session"),
 	)
+	if c.hasSession {
+		commands = append(commands,
+			NewCommandItem(c.com.Styles, "steer_prompt", "Steer Prompt", "", ActionSteerPrompt{}).
+				WithAliases("steer", "queue").
+				WithDescription("Send the composer prompt as steer into the running turn"),
+		)
+	}
+	if c.hasQueue {
+		commands = append(commands,
+			NewCommandItem(c.com.Styles, "clear_queue", "Clear Queue", "", ActionClearQueue{}).
+				WithAliases("clearqueue", "drop queue").
+				WithDescription("Clear all queued prompts"),
+		)
+	}
 
 	// The agent owns authentication, so the entry only appears when it
 	// advertised at least one method.
