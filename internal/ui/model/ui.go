@@ -413,6 +413,14 @@ type UI struct {
 	sidebarFileRows    []int // content line index of each modified file
 	sidebarContentRect image.Rectangle
 
+	// Sidebar subagent row hover/click geometry. sidebarHoverSubagent is
+	// 1-based into sessionSubagents; zero means "none". Rows hold content
+	// line spans for hit testing; areas hold the clipped screen rectangles
+	// captured during Draw for mouse-region registration.
+	sidebarHoverSubagent int
+	sidebarSubagentRows  []sidebarSubagentRow
+	sidebarSubagentAreas []sidebarSubagentArea
+
 	// Notification state
 	notifyBackend       notification.Backend
 	notifyWindowFocused bool
@@ -1392,6 +1400,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.state == uiChat && !m.isCompact {
 			if index := m.sidebarFileAt(msg.X, msg.Y); index >= 0 {
 				if cmd := m.openSessionFile(index); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return m, tea.Batch(cmds...)
+			}
+			if index := m.sidebarSubagentAt(msg.X, msg.Y); index >= 0 {
+				if cmd := m.clickSidebarSubagent(index); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 				return m, tea.Batch(cmds...)
@@ -3956,12 +3970,34 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 	}
 }
 
-// registerSidebarMouseRegions publishes the visible modified-file rows so
-// hover and clicks land on the row under the pointer without re-deriving the
-// virtual scroll geometry in the event handlers.
+// registerSidebarMouseRegions publishes the visible subagent and modified-file
+// rows so hover and clicks land on the row under the pointer without
+// re-deriving the virtual scroll geometry in the event handlers.
 func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 	if m.sidebarContentRect.Empty() {
 		return
+	}
+	// Child rows sit above the file rows in the sidebar. They are pushed
+	// first so a modified-file row (and the scrollbar, pushed last) still
+	// wins if their rectangles ever overlap.
+	for _, area := range m.sidebarSubagentAreas {
+		if area.index < 0 || area.index >= len(m.sessionSubagents) || area.rect.Empty() {
+			continue
+		}
+		index := area.index
+		region := mouse.Region{
+			ID:   "sidebar-subagent-" + strconv.Itoa(index),
+			Rect: area.rect,
+			Press: func(mouse.Event) tea.Cmd {
+				return m.clickSidebarSubagent(index)
+			},
+		}
+		if m.subagentOpenBlockReason(m.sessionSubagents[index]) == "" {
+			region.Hover = func(e mouse.HoverEvent) bool {
+				return m.setSidebarSubagentHover(index, e.Leave)
+			}
+		}
+		r.Push(region)
 	}
 	for i, row := range m.sidebarFileRows {
 		if i >= len(m.sessionFiles) {
@@ -4000,7 +4036,14 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 				if m.chat != nil && m.chat.ClearHover() {
 					changed = true
 				}
-				m.sidebarHoverFile = 0
+				if m.sidebarHoverFile != 0 {
+					m.sidebarHoverFile = 0
+					changed = true
+				}
+				if m.sidebarHoverSubagent != 0 {
+					m.sidebarHoverSubagent = 0
+					changed = true
+				}
 				m.lastHover = time.Time{}
 				if changed {
 					m.invalidateFrames()
@@ -4049,6 +4092,10 @@ func (m *UI) registerChatScrollbarRegion(r *mouse.Router) {
 			}
 			if m.sidebarHoverFile != 0 {
 				m.sidebarHoverFile = 0
+				changed = true
+			}
+			if m.sidebarHoverSubagent != 0 {
+				m.sidebarHoverSubagent = 0
 				changed = true
 			}
 			if m.backToBottomHovered {
@@ -4111,6 +4158,41 @@ func (m *UI) setSidebarFileHover(index int, leave bool) bool {
 	}
 	if hover != m.sidebarHoverFile {
 		m.sidebarHoverFile = hover
+		changed = true
+	}
+	if m.sidebarHoverSubagent != 0 {
+		m.sidebarHoverSubagent = 0
+		changed = true
+	}
+	if changed {
+		m.invalidateFrames()
+	}
+	return changed
+}
+
+// setSidebarSubagentHover updates the highlighted child row (0-based index,
+// cleared on leave), reporting whether it changed. Unavailable rows never
+// highlight, and taking over the hover clears any file-row highlight.
+func (m *UI) setSidebarSubagentHover(index int, leave bool) bool {
+	changed := false
+	if m.chat != nil && m.chat.ClearHover() {
+		changed = true
+	}
+	m.lastHover = time.Time{}
+	hover := index + 1
+	if leave {
+		hover = 0
+	}
+	if hover > 0 && (index < 0 || index >= len(m.sessionSubagents) ||
+		m.subagentOpenBlockReason(m.sessionSubagents[index]) != "") {
+		hover = 0
+	}
+	if m.sidebarHoverFile != 0 {
+		m.sidebarHoverFile = 0
+		changed = true
+	}
+	if hover != m.sidebarHoverSubagent {
+		m.sidebarHoverSubagent = hover
 		changed = true
 	}
 	if changed {
@@ -4326,6 +4408,10 @@ func (m *UI) clearChatHover() {
 		m.sidebarHoverFile = 0
 		changed = true
 	}
+	if m.sidebarHoverSubagent != 0 {
+		m.sidebarHoverSubagent = 0
+		changed = true
+	}
 	if m.backToBottomHovered {
 		m.backToBottomHovered = false
 		changed = true
@@ -4351,15 +4437,32 @@ func (m *UI) sidebarFileAt(x, y int) int {
 	return -1
 }
 
-// handleSidebarHover highlights the modified-file row under the pointer.
+// handleSidebarHover highlights the child or modified-file row under the
+// pointer. Unavailable child rows never highlight.
 func (m *UI) handleSidebarHover(pt image.Point) {
-	if m.chat.ClearHover() {
+	if m.chat != nil && m.chat.ClearHover() {
 		m.invalidateFrames()
 	}
 	m.lastHover = time.Time{}
-	hover := m.sidebarFileAt(pt.X, pt.Y) + 1
-	if hover != m.sidebarHoverFile {
-		m.sidebarHoverFile = hover
+	fileHover := m.sidebarFileAt(pt.X, pt.Y) + 1
+	subagentHover := 0
+	if index := m.sidebarSubagentAt(pt.X, pt.Y); index >= 0 &&
+		m.subagentOpenBlockReason(m.sessionSubagents[index]) == "" {
+		subagentHover = index + 1
+	}
+	// A file row wins if the two ever overlap, matching the router's
+	// registration order.
+	if fileHover > 0 {
+		subagentHover = 0
+	} else if subagentHover > 0 {
+		fileHover = 0
+	}
+	if fileHover != m.sidebarHoverFile {
+		m.sidebarHoverFile = fileHover
+		m.invalidateFrames()
+	}
+	if subagentHover != m.sidebarHoverSubagent {
+		m.sidebarHoverSubagent = subagentHover
 		m.invalidateFrames()
 	}
 	m.markScrollOnly()

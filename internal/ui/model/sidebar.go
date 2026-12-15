@@ -53,6 +53,9 @@ func (m *UI) updateSidebarScrollState() {
 	if m.sidebarHoverFile > len(m.sessionFiles) {
 		m.sidebarHoverFile = 0
 	}
+	if m.sidebarHoverSubagent > len(m.sessionSubagents) {
+		m.sidebarHoverSubagent = 0
+	}
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(session.DisplayTitle(*m.session))
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
@@ -84,8 +87,15 @@ func (m *UI) updateSidebarScrollState() {
 		m.modelInfo(contentWidth),
 		"",
 	}
-	if agentsSection := m.subagentsInfo(contentWidth, 6); agentsSection != "" {
-		sections = append(sections, agentsSection, "")
+	agentsStart := -1
+	var agentSpans []sidebarSubagentRow
+	if len(m.sessionSubagents) > 0 {
+		agentsSection, spans := m.subagentsSection(contentWidth, 6)
+		if agentsSection != "" {
+			agentsStart = sectionsHeight(sections)
+			agentSpans = spans
+			sections = append(sections, agentsSection, "")
+		}
 	}
 	sections = append(sections, filesSection)
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
@@ -102,6 +112,20 @@ func (m *UI) updateSidebarScrollState() {
 		}
 		for i := range m.sessionFiles {
 			m.sidebarFileRows = append(m.sidebarFileRows, fileStart+i)
+		}
+	}
+
+	// Record each rendered child row's content-line span. The spans are
+	// converted to clipped screen rectangles during Draw, once the scroll
+	// offset and content rect are final.
+	m.sidebarSubagentRows = m.sidebarSubagentRows[:0]
+	if agentsStart >= 0 {
+		for _, span := range agentSpans {
+			m.sidebarSubagentRows = append(m.sidebarSubagentRows, sidebarSubagentRow{
+				index:  span.index,
+				line:   agentsStart + span.line,
+				height: span.height,
+			})
 		}
 	}
 
@@ -131,6 +155,7 @@ func (m *UI) updateSidebarScrollState() {
 // virtual-scrolling content area with an auto-hiding scrollbar. While the
 // sidebar is focused, the scrollbar stays visible.
 func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
+	m.sidebarSubagentAreas = m.sidebarSubagentAreas[:0]
 	if m.session == nil {
 		return
 	}
@@ -151,6 +176,25 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	lines := strings.Split(m.sidebarContent, "\n")
 	visibleLines := lines[m.sidebarOffset:end]
 	visibleStr := strings.Join(visibleLines, "\n")
+
+	// Record the visible screen rectangle of each child row after the
+	// scroll offset is applied. Partially visible rows are clipped to the
+	// painted content region; rows fully above or below it are skipped.
+	visibleTop := m.sidebarOffset
+	visibleBottom := end
+	for _, row := range m.sidebarSubagentRows {
+		top := max(row.line, visibleTop)
+		bottom := min(row.line+row.height, visibleBottom)
+		if top >= bottom {
+			continue
+		}
+		y0 := contentRect.Min.Y + (top - visibleTop)
+		y1 := contentRect.Min.Y + (bottom - visibleTop)
+		m.sidebarSubagentAreas = append(m.sidebarSubagentAreas, sidebarSubagentArea{
+			index: row.index,
+			rect:  image.Rect(contentRect.Min.X, y0, contentRect.Max.X, y1),
+		})
+	}
 
 	// Determine scrollbar visibility: always visible when focused, otherwise
 	// auto-hide.
@@ -192,6 +236,16 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 		m.sidebarScrollbarDragging = false
 		m.sidebarScrollbarGrab = 0
 	}
+}
+
+// sectionsHeight returns the number of lines the given sections occupy when
+// stacked vertically.
+func sectionsHeight(sections []string) int {
+	height := 0
+	for _, section := range sections {
+		height += lipgloss.Height(section)
+	}
+	return height
 }
 
 // fileChangeCount returns the number of files the session modified. An entry
