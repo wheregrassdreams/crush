@@ -835,6 +835,32 @@ function mapQueueError(error, fallbackMessage = 'Queue operation failed') {
   return new RpcError(ERRORS.INTERNAL, message, { ...(code === undefined ? {} : { code: code ?? 'QUEUE_FAILED' }) })
 }
 
+/** Source kinds that represent user-authored prompts in the queue UI. */
+const QUEUE_USER_SOURCE_KINDS = new Set(['user', 'retry'])
+
+/** Normalize one message source to the documented queue source shape. */
+function queueSourceView(message) {
+  const source = isRecord(message?.source) ? message.source : undefined
+  if (source === undefined || typeof source.kind !== 'string' || source.kind === '') return undefined
+  return {
+    kind: source.kind,
+    ...(typeof source.form === 'string' && source.form !== '' ? { form: source.form } : {}),
+  }
+}
+
+/** True when a pending inbox message is internal/context rather than a user prompt. */
+function queueMessageIsInternal(message) {
+  const source = queueSourceView(message)
+  return source === undefined || !QUEUE_USER_SOURCE_KINDS.has(source.kind)
+}
+
+/** True for a plan-mode narration notice that may be coalesced in the inbox. */
+function isPlanModeNotice(message) {
+  const source = queueSourceView(message)
+  return source?.kind === 'plan-mode'
+    && (source.form === undefined || source.form === 'notice')
+}
+
 /** Validate an optional non-negative safe integer parameter. */
 function optionalNonNegativeInteger(params, field) {
   if (params === undefined || params === null || !Object.hasOwn(params, field) || params[field] === undefined) {
@@ -5404,6 +5430,31 @@ class Sideband {
     }
   }
 
+  /**
+   * Coalesce pending plan-mode narration notices in the live Agent inbox,
+   * keeping at most the latest notice and removing older duplicates. Missing
+   * inbox/remove APIs and failures are ignored so plan.set still succeeds.
+   */
+  coalescePlanModeNotices(agent) {
+    const inbox = agent?.inbox
+    if (!isRecord(inbox) || typeof inbox.remove !== 'function') return
+    const messages = []
+    if (Array.isArray(inbox.nextTurn)) messages.push(...inbox.nextTurn)
+    if (Array.isArray(inbox.nextStep)) messages.push(...inbox.nextStep)
+    const notices = messages.filter(isPlanModeNotice)
+    if (notices.length <= 1) return
+    const keep = notices[notices.length - 1]
+    for (const notice of notices) {
+      if (notice === keep) continue
+      if (typeof notice?.id !== 'string' || notice.id === '') continue
+      try {
+        inbox.remove(notice.id)
+      } catch {
+        // Best-effort coalescing must never fail plan.set.
+      }
+    }
+  }
+
   /** Handle plan.set / plan/set by calling native planMode.set. */
   handlePlanSet(params) {
     if (!isRecord(params)) {
@@ -5437,6 +5488,7 @@ class Sideband {
     } catch (error) {
       throw mapCodedError(error, ERRORS.INTERNAL, 'plan.set failed')
     }
+    this.coalescePlanModeNotices(agent)
     let state
     try {
       state = this.readPlanState(sessionId, agent)
@@ -5590,12 +5642,14 @@ class Sideband {
     return undefined
   }
 
-  /** Build one normalized queue item with placement, summary, and ordinal. */
+  /** Build one normalized queue item with source, placement, summary, and ordinal. */
   queueItemFor(sessionId, session, message, placement, ordinal) {
     const content = Array.isArray(message?.content) ? message.content : []
-    const source = isRecord(message?.source) ? message.source : undefined
-    const rpcId = source?.kind === 'user' && typeof source.rpcId === 'string' && source.rpcId !== ''
-      ? source.rpcId
+    const rawSource = isRecord(message?.source) ? message.source : undefined
+    const source = queueSourceView(message)
+    const internal = queueMessageIsInternal(message)
+    const rpcId = rawSource?.kind === 'user' && typeof rawSource.rpcId === 'string' && rawSource.rpcId !== ''
+      ? rawSource.rpcId
       : undefined
     const createdAt = this.queueCreatedAtFor(sessionId, session, message?.id)
     const mode = placement === 'queued' ? 'queue' : placement === 'steering' ? 'steer' : 'context'
@@ -5604,6 +5658,8 @@ class Sideband {
       placement,
       mode,
       ...(rpcId === undefined ? {} : { rpcId }),
+      ...(source === undefined ? {} : { source }),
+      internal,
       ordinal,
       ...(createdAt === undefined ? {} : { createdAt }),
       content: cloneJson(content),
@@ -5623,7 +5679,7 @@ class Sideband {
       this.queueItemFor(sessionId, session, message, 'queued', ordinal++)
     ))
     const nextStep = (nextStepMessages ?? []).map(message => {
-      const placement = message?.source?.kind === 'user' ? 'steering' : 'context'
+      const placement = queueMessageIsInternal(message) ? 'context' : 'steering'
       return this.queueItemFor(sessionId, session, message, placement, ordinal++)
     })
     return {
@@ -5640,10 +5696,20 @@ class Sideband {
     if (this.closed) return
     const snapshot = this.queueSnapshot(sessionId, agent)
     if (snapshot === undefined) return
+    const itemSignature = item => [
+      item.id,
+      item.placement,
+      item.mode,
+      item.rpcId ?? null,
+      item.source?.kind ?? null,
+      item.source?.form ?? null,
+      item.internal === true,
+      item.content,
+    ]
     const signature = JSON.stringify({
       running: snapshot.running,
-      nextTurn: snapshot.nextTurn.map(item => [item.id, item.placement, item.mode, item.rpcId ?? null, item.content]),
-      nextStep: snapshot.nextStep.map(item => [item.id, item.placement, item.mode, item.rpcId ?? null, item.content]),
+      nextTurn: snapshot.nextTurn.map(itemSignature),
+      nextStep: snapshot.nextStep.map(itemSignature),
     })
     if (this.queueFingerprints.get(sessionId) === signature) return
     this.queueFingerprints.set(sessionId, signature)
@@ -5951,6 +6017,13 @@ class Sideband {
       })
     }
     const located = target === 'next-turn' ? nextTurn : nextStep
+    if (queueMessageIsInternal(located)) {
+      throw new RpcError(ERRORS.CONFLICT, `Queue item is internal and cannot be modified: ${itemId}`, {
+        code: 'QUEUE_ITEM_INTERNAL',
+        sessionId,
+        itemId,
+      })
+    }
     if (action.kind === 'edit') {
       if (typeof inbox.replace !== 'function') {
         throw featureUnavailable('queue', ['agents'])
@@ -6041,7 +6114,10 @@ class Sideband {
     }
   }
 
-  /** Handle queue.clear / queue.cancel for clearing all pending inbox input. */
+  /**
+   * Handle queue.clear / queue.cancel by clearing user-facing pending inbox
+   * prompts only, preserving internal/context notices.
+   */
   handleQueueClear(params) {
     if (!isRecord(params)) {
       throw new RpcError(ERRORS.INVALID_PARAMS, 'queue.clear params must be an object')
@@ -6051,7 +6127,6 @@ class Sideband {
     this.requireQueueMutableAgent(agent, sessionId)
     const inbox = agent.inbox
     if (!isRecord(inbox)
-      || typeof inbox.clear !== 'function'
       || !Array.isArray(inbox.nextTurn)
       || !Array.isArray(inbox.nextStep)) {
       throw new RpcError(ERRORS.FEATURE_UNAVAILABLE, 'Agent inbox is unavailable', {
@@ -6060,10 +6135,26 @@ class Sideband {
         services: ['agents'],
       })
     }
-    const cleared = inbox.nextTurn.length + inbox.nextStep.length
+    const pending = [...inbox.nextTurn, ...inbox.nextStep]
+    const userItems = pending.filter(message => !queueMessageIsInternal(message))
+    const hasInternal = userItems.length < pending.length
+    let cleared = 0
     try {
-      inbox.clear()
+      if (userItems.length > 0) {
+        if (!hasInternal && typeof inbox.clear === 'function') {
+          inbox.clear()
+          cleared = userItems.length
+        } else if (typeof inbox.remove === 'function') {
+          for (const message of userItems) {
+            if (typeof message?.id !== 'string' || message.id === '') continue
+            if (inbox.remove(message.id) !== false) cleared += 1
+          }
+        } else {
+          throw featureUnavailable('queue', ['agents'])
+        }
+      }
     } catch (error) {
+      if (error instanceof RpcError) throw error
       throw mapQueueError(error, 'queue.clear failed')
     }
     const snapshot = this.queueSnapshot(sessionId, agent)

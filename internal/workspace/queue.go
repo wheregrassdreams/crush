@@ -212,6 +212,14 @@ type QueueItem struct {
 	Placement string
 	Mode      string
 	RPCID     string
+	// SourceKind and SourceForm mirror the normalized message source reported
+	// by the sideband queue. Empty SourceKind is the legacy shape for older
+	// sidebands that did not report source metadata.
+	SourceKind string
+	SourceForm string
+	// Internal marks context/notices that are delivered to the model but are
+	// not user-authored prompts and must stay out of user queue UI/controls.
+	Internal  bool
 	Ordinal   int
 	CreatedAt time.Time
 	// Seq is the sideband notification sequence that last carried the
@@ -219,6 +227,22 @@ type QueueItem struct {
 	Seq     int64
 	Content []QueueContentPart
 	Summary QueueItemSummary
+}
+
+// UserFacing reports whether the item is a user-authored prompt that may be
+// shown and controlled in the user queue UI. Internal notices, context
+// placement, and non-user source kinds are hidden; an empty source kind is
+// accepted for backward compatibility with older snapshots.
+func (item QueueItem) UserFacing() bool {
+	if item.Internal || item.Placement == QueuePlacementContext {
+		return false
+	}
+	switch item.SourceKind {
+	case "", "user", "retry":
+		return true
+	default:
+		return false
+	}
 }
 
 // QueueSnapshot is the complete queue state for one session.
@@ -255,8 +279,9 @@ type QueueHost interface {
 	// QueueAvailable reports whether the active connection negotiated the
 	// ready queue feature and subscribed to its channel.
 	QueueAvailable() bool
-	// QueueItems returns the cached native queue items for sessionID in
-	// delivery order. It performs no IO.
+	// QueueItems returns the cached user-facing native queue items for
+	// sessionID in delivery order, excluding internal/context notices. It
+	// performs no IO.
 	QueueItems(sessionID string) []QueueItem
 	// RefreshQueue fetches the queue snapshot through queue.list and updates
 	// the cache.
@@ -264,11 +289,13 @@ type QueueHost interface {
 	// SubmitQueueItem enqueues content with mode "queue" or "steer" through
 	// queue.submit.
 	SubmitQueueItem(ctx context.Context, sessionID string, content []QueueContentPart, mode string) (QueueSubmitResult, error)
-	// UpdateQueueItem edits, removes or steers one pending item through
-	// queue.update. content is required only for the edit action.
+	// UpdateQueueItem edits, removes or steers one pending user-facing item
+	// through queue.update. content is required only for the edit action.
+	// Internal items are rejected by the agent.
 	UpdateQueueItem(ctx context.Context, sessionID, itemID, action string, content []QueueContentPart) error
-	// ClearQueue clears all pending items through queue.clear and returns
-	// the server-reported cleared count.
+	// ClearQueue clears pending user-facing prompts through queue.clear and
+	// returns the server-reported cleared count. Internal notices are
+	// preserved by the agent.
 	ClearQueue(ctx context.Context, sessionID string) (int, error)
 }
 

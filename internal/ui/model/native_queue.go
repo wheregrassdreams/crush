@@ -69,13 +69,31 @@ func (m *UI) queueHost() (workspace.QueueHost, bool) {
 	return host, ok
 }
 
+// userQueueItems returns only user-authored prompts. Internal/context
+// notices stay for the model but never render or count as queue rows.
+func userQueueItems(items []workspace.QueueItem) []workspace.QueueItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]workspace.QueueItem, 0, len(items))
+	for _, item := range items {
+		if item.UserFacing() {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // loadNativeQueue reads the native queue cache without performing IO.
 func (m *UI) loadNativeQueue(sessionID string) ([]workspace.QueueItem, bool) {
 	host, ok := m.queueHost()
 	if !ok || sessionID == "" || !host.QueueAvailable() {
 		return nil, false
 	}
-	return host.QueueItems(sessionID), true
+	return userQueueItems(host.QueueItems(sessionID)), true
 }
 
 // queueCount reports how many queued prompts the queue pill represents:
@@ -395,6 +413,9 @@ func (m *UI) queueItemActionCmd(index int, action string) tea.Cmd {
 		return nil
 	}
 	item := m.nativeQueue[index]
+	if !item.UserFacing() {
+		return nil
+	}
 	if action == workspace.QueueActionSteer && item.Placement != workspace.QueuePlacementQueued && item.Placement != "" {
 		return util.ReportInfo("Only queued prompts can be steered while a turn is running.")
 	}
@@ -436,7 +457,7 @@ func (m *UI) openQueueEditDialog(index int) {
 		return
 	}
 	item := m.nativeQueue[index]
-	if m.dialog == nil {
+	if !item.UserFacing() || m.dialog == nil {
 		return
 	}
 	if m.dialog.ContainsDialog(dialog.QueueEditID) {
@@ -508,7 +529,7 @@ func (m *UI) applyQueueActionResult(msg queueActionResultMsg) tea.Cmd {
 	}
 	if msg.sessionID == "" || msg.sessionID == m.currentSessionID() {
 		prevCount := m.queueCount()
-		m.nativeQueue = msg.items
+		m.nativeQueue = userQueueItems(msg.items)
 		m.nativeQueueActive = msg.available
 		m.clampQueueSelection()
 		if m.queueCount() != prevCount {
@@ -542,7 +563,7 @@ func (m *UI) applySteerPromptResult(msg steerPromptResultMsg) tea.Cmd {
 	}
 	if msg.usedQueue && (msg.sessionID == "" || msg.sessionID == m.currentSessionID()) {
 		prevCount := m.queueCount()
-		m.nativeQueue = msg.items
+		m.nativeQueue = userQueueItems(msg.items)
 		m.nativeQueueActive = msg.available
 		m.clampQueueSelection()
 		if m.queueCount() != prevCount {

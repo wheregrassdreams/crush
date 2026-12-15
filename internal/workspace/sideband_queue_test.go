@@ -32,11 +32,19 @@ func queueFakeItem(id, placement, text string, ordinal int) map[string]any {
 		"name":      "shot.png",
 	}
 	_ = attachment
+	source := map[string]any{"kind": "user"}
+	internal := false
+	if placement == QueuePlacementContext {
+		source = map[string]any{"kind": "plugin-context"}
+		internal = true
+	}
 	item := map[string]any{
 		"id":        id,
 		"placement": placement,
 		"mode":      "queue",
 		"rpcId":     "req-" + id,
+		"source":    source,
+		"internal":  internal,
 		"ordinal":   ordinal,
 		"createdAt": time.Now().Add(-time.Minute).UnixMilli(),
 		"content": []map[string]any{
@@ -54,6 +62,17 @@ func queueFakeItem(id, placement, text string, ordinal int) map[string]any {
 	if placement == QueuePlacementContext {
 		item["mode"] = "context"
 	}
+	return item
+}
+
+func queueFakeInternalItem(id, kind, form, text string, ordinal int) map[string]any {
+	item := queueFakeItem(id, QueuePlacementContext, text, ordinal)
+	source := map[string]any{"kind": kind}
+	if form != "" {
+		source["form"] = form
+	}
+	item["source"] = source
+	item["internal"] = true
 	return item
 }
 
@@ -112,6 +131,7 @@ func TestWorkspaceSidebandQueueHostRoundTrip(t *testing.T) {
 		queueFakeItem("msg-1", QueuePlacementQueued, "first queued", 0),
 		queueFakeItem("msg-2", QueuePlacementSteering, "steer this", 1),
 		queueFakeItem("msg-3", QueuePlacementContext, "injected context", 2),
+		queueFakeInternalItem("msg-plan", "plan-mode", "notice", "The user switched this session to plan mode.", 3),
 	}
 	listErr := false
 	srv.setQueueHandlers(
@@ -198,11 +218,14 @@ func TestWorkspaceSidebandQueueHostRoundTrip(t *testing.T) {
 	require.Equal(t, []string{"sess"}, srv.queueListRequests())
 
 	got := w.QueueItems("sess")
-	require.Len(t, got, 3)
+	require.Len(t, got, 2, "internal/context items must not be returned as user queue items")
 	require.Equal(t, "msg-1", got[0].ID)
 	require.Equal(t, QueuePlacementQueued, got[0].Placement)
 	require.Equal(t, QueueModeQueue, got[0].Mode)
 	require.Equal(t, "req-msg-1", got[0].RPCID)
+	require.Equal(t, "user", got[0].SourceKind)
+	require.Empty(t, got[0].SourceForm)
+	require.False(t, got[0].Internal)
 	require.Equal(t, 0, got[0].Ordinal)
 	require.Equal(t, 1, got[1].Ordinal)
 	require.False(t, got[0].CreatedAt.IsZero())
@@ -211,8 +234,13 @@ func TestWorkspaceSidebandQueueHostRoundTrip(t *testing.T) {
 	require.Equal(t, []QueueContentPart{{Type: "text", Text: "first queued"}}, got[0].Content)
 	require.Equal(t, QueuePlacementSteering, got[1].Placement)
 	require.Equal(t, QueueModeSteer, got[1].Mode)
-	require.Equal(t, QueuePlacementContext, got[2].Placement)
-	require.Equal(t, "context", got[2].Mode)
+	require.Equal(t, "user", got[1].SourceKind)
+
+	// Internal cached items are rejected locally before any queue.update RPC.
+	err := w.UpdateQueueItem(context.Background(), "sess", "msg-plan", QueueActionRemove, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "internal")
+	require.Empty(t, srv.queueUpdateRequests())
 
 	// queue/updated replaces the session snapshot and emits QueueUpdate.
 	require.NoError(t, conn.pushQueueUpdated(func() map[string]any {
@@ -285,6 +313,60 @@ func TestWorkspaceSidebandQueueHostRoundTrip(t *testing.T) {
 	conn.close()
 	waitWorkspaceCondition(t, "sideband disconnected", func() bool { return !w.SidebandActive() })
 	require.Nil(t, w.QueueItems("sess"))
+}
+
+func TestWorkspaceSidebandQueueSourceMetadataAndFiltering(t *testing.T) {
+	view := sidebandQueueSnapshotView{
+		SessionID: "sess",
+		Items: []sidebandQueueItemView{
+			{
+				ID:        "msg-user",
+				Placement: QueuePlacementQueued,
+				Mode:      QueueModeQueue,
+				Source:    &sidebandQueueSourceView{Kind: "user"},
+				Content:   []sidebandQueueContentPartView{{Type: "text", Text: "user queued"}},
+			},
+			{
+				ID:        "msg-retry",
+				Placement: QueuePlacementSteering,
+				Mode:      QueueModeSteer,
+				Source:    &sidebandQueueSourceView{Kind: "retry"},
+				Content:   []sidebandQueueContentPartView{{Type: "text", Text: "retried prompt"}},
+			},
+			{
+				ID:        "msg-plan",
+				Placement: QueuePlacementContext,
+				Mode:      "context",
+				Source:    &sidebandQueueSourceView{Kind: "plan-mode", Form: "notice"},
+				Internal:  true,
+				Content:   []sidebandQueueContentPartView{{Type: "text", Text: "plan mode notice"}},
+			},
+			{
+				ID:        "msg-legacy-context",
+				Placement: QueuePlacementContext,
+				Mode:      "context",
+				Content:   []sidebandQueueContentPartView{{Type: "text", Text: "legacy context"}},
+			},
+		},
+	}
+	snapshot := queueSnapshotFromView(view, "sess")
+	require.Len(t, snapshot.Items, 4)
+	plan := snapshot.Items[2]
+	require.Equal(t, "plan-mode", plan.SourceKind)
+	require.Equal(t, "notice", plan.SourceForm)
+	require.True(t, plan.Internal)
+	require.False(t, plan.UserFacing())
+	require.Equal(t, "msg-legacy-context", snapshot.Items[3].ID)
+	require.False(t, snapshot.Items[3].UserFacing(), "legacy context placement stays hidden")
+
+	visible := filterUserQueueItems(snapshot.Items)
+	require.Len(t, visible, 2)
+	require.Equal(t, "msg-user", visible[0].ID)
+	require.Equal(t, "user", visible[0].SourceKind)
+	require.True(t, visible[0].UserFacing())
+	require.Equal(t, "msg-retry", visible[1].ID)
+	require.Equal(t, "retry", visible[1].SourceKind)
+	require.True(t, visible[1].UserFacing())
 }
 
 func TestWorkspaceSidebandQueueAbsentOrUnavailable(t *testing.T) {

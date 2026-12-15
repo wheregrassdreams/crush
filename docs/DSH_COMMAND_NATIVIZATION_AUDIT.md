@@ -198,6 +198,13 @@ when the sideband queue feature is ready, and fall back to the negotiated
 ACP `steer` extension or client queue. No DSH slash command is involved;
 this is purely a missing native affordance.
 
+Queue snapshots now carry normalized `source` and `internal` metadata:
+user-authored prompts (`source.kind` `user`/`retry`) are the only items shown
+or controlled in the native queue UI, while internal context/notices (such as
+DSH plan-mode narration, which the plugin also coalesces in the live inbox)
+remain model-facing only and are never edited/steered/removed/cleared as user
+prompts.
+
 ### 4.3 Subagents follow-up
 
 The sidebar, transcript dialog, and interrupt control are native

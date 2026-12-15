@@ -154,8 +154,20 @@ func (w *fakeQueueWorkspace) ClearQueue(_ context.Context, sessionID string) (in
 	if w.clearErr != nil {
 		return 0, w.clearErr
 	}
-	cleared := len(w.items)
-	w.items = nil
+	cleared := 0
+	kept := make([]workspace.QueueItem, 0, len(w.items))
+	for _, item := range w.items {
+		if item.UserFacing() {
+			cleared++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) == 0 {
+		w.items = nil
+	} else {
+		w.items = kept
+	}
 	return cleared, nil
 }
 
@@ -199,6 +211,15 @@ func queueTestItem(id, placement, text string) workspace.QueueItem {
 			BlockTypes: []string{"text"},
 		},
 	}
+}
+
+func queueInternalItem(id, text string) workspace.QueueItem {
+	item := queueTestItem(id, workspace.QueuePlacementContext, text)
+	item.Mode = "context"
+	item.SourceKind = "plan-mode"
+	item.SourceForm = "notice"
+	item.Internal = true
+	return item
 }
 
 func newNativeQueueUI(t *testing.T, items ...workspace.QueueItem) (*UI, *fakeQueueWorkspace) {
@@ -254,12 +275,15 @@ func TestNativeQueuePanelShowsItemsPlacementsAndActions(t *testing.T) {
 		queueTestItem("q1", workspace.QueuePlacementQueued, "first queued prompt"),
 		queueTestItem("q2", workspace.QueuePlacementSteering, "steer this now"),
 		queueTestItem("q3", workspace.QueuePlacementContext, "injected context block"),
+		queueInternalItem("q4", "The user switched this session to plan mode."),
 	)
 
 	u.pillsExpanded = false
 	u.updateLayoutAndSize()
 	view := ansi.Strip(u.View().Content)
-	require.Contains(t, view, "3 Queued")
+	require.Contains(t, view, "2 Queued")
+	require.NotContains(t, view, "injected context block")
+	require.NotContains(t, view, "plan mode")
 	require.NotContains(t, ansi.Strip(u.pillsView), "queued")
 
 	u.pillsExpanded = true
@@ -268,13 +292,14 @@ func TestNativeQueuePanelShowsItemsPlacementsAndActions(t *testing.T) {
 	_ = u.View()
 
 	panel := ansi.Strip(u.pillsView)
-	require.Contains(t, panel, "3 Queued")
+	require.Contains(t, panel, "2 Queued")
 	require.Contains(t, panel, "queued")
 	require.Contains(t, panel, "steering")
-	require.Contains(t, panel, "context")
+	require.NotContains(t, panel, "context")
 	require.Contains(t, panel, "first queued prompt")
 	require.Contains(t, panel, "steer this now")
-	require.Contains(t, panel, "injected context block")
+	require.NotContains(t, panel, "injected context block")
+	require.NotContains(t, panel, "plan mode")
 	require.Contains(t, panel, "steer")
 	require.Contains(t, panel, "edit")
 	require.Contains(t, panel, "remove")
@@ -284,10 +309,10 @@ func TestNativeQueuePanelShowsItemsPlacementsAndActions(t *testing.T) {
 		require.LessOrEqual(t, ansi.StringWidth(strings.TrimRight(line, " ")), u.layout.pills.Dx())
 	}
 
-	// Geometry publishes one row rect per item plus the clear row, and
+	// Geometry publishes one row rect per user item plus the clear row, and
 	// per-item actions; steering items do not advertise steer.
 	require.False(t, u.pillsListArea.Empty())
-	require.Len(t, u.queueRowRects, 4)
+	require.Len(t, u.queueRowRects, 3)
 	var steerRows, editRows, removeRows []int
 	var clearHits int
 	for _, hit := range u.queueActionHits {
@@ -305,8 +330,8 @@ func TestNativeQueuePanelShowsItemsPlacementsAndActions(t *testing.T) {
 		}
 	}
 	require.Equal(t, []int{0}, steerRows, "only queued items offer steer")
-	require.Len(t, editRows, 3)
-	require.Len(t, removeRows, 3)
+	require.Len(t, editRows, 2)
+	require.Len(t, removeRows, 2)
 	require.Equal(t, 1, clearHits)
 }
 
@@ -569,10 +594,11 @@ func TestNativeQueueSessionLoadAndWorkspaceUpdates(t *testing.T) {
 	ws.items = []workspace.QueueItem{
 		queueTestItem("q2", workspace.QueuePlacementSteering, "steered"),
 		queueTestItem("q3", workspace.QueuePlacementContext, "context"),
+		queueInternalItem("q4", "The user switched this session to plan mode."),
 	}
 	ws.mu.Unlock()
 	_, _ = u.Update(workspace.QueueUpdate{SessionID: "sess"})
-	require.Len(t, u.nativeQueue, 2)
+	require.Len(t, u.nativeQueue, 1, "context/internal items must stay hidden")
 	require.Equal(t, workspace.QueuePlacementSteering, u.nativeQueue[0].Placement)
 
 	// Updates for another session do not clobber the current view.
@@ -580,7 +606,7 @@ func TestNativeQueueSessionLoadAndWorkspaceUpdates(t *testing.T) {
 	ws.items = nil
 	ws.mu.Unlock()
 	_, _ = u.Update(workspace.QueueUpdate{SessionID: "other"})
-	require.Len(t, u.nativeQueue, 2)
+	require.Len(t, u.nativeQueue, 1)
 
 	// Disconnect marks the native queue inactive and clears it.
 	ws.mu.Lock()
@@ -698,6 +724,60 @@ func TestSteerComposerErrorShown(t *testing.T) {
 	result := executeCmdMessages(cmd)
 	require.NotEmpty(t, result)
 	require.Contains(t, result[0].(util.InfoMsg).Msg, "steer rejected")
+}
+
+func TestNativeQueueInternalItemsHiddenAndNeverTargeted(t *testing.T) {
+	u, ws := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "user queued"),
+		queueTestItem("q2", workspace.QueuePlacementSteering, "user steering"),
+		queueInternalItem("plan-notice", "The user switched this session to plan mode."),
+	)
+	require.Len(t, u.nativeQueue, 2, "only user prompts become queue rows")
+	require.Equal(t, 2, u.queueCount())
+	require.Equal(t, []string{"q1", "q2"}, []string{u.nativeQueue[0].ID, u.nativeQueue[1].ID})
+
+	_ = u.View()
+	require.NotContains(t, ansi.Strip(u.pillsView), "plan mode")
+
+	// Steer and remove only ever target user-facing ids.
+	msgs := executeCmdMessages(u.queueItemActionCmd(0, workspace.QueueActionSteer))
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	require.Len(t, u.nativeQueue, 2)
+
+	msgs = executeCmdMessages(u.queueItemActionCmd(0, workspace.QueueActionRemove))
+	require.Len(t, msgs, 1)
+	result, ok = msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+	require.Len(t, u.nativeQueue, 1)
+	require.Equal(t, "q2", u.nativeQueue[0].ID)
+	require.Equal(t, 1, u.queueCount())
+
+	// Clearing user prompts preserves the internal notice in the host cache.
+	msgs = executeCmdMessages(u.clearNativeQueueCmd())
+	require.Len(t, msgs, 1)
+	result, ok = msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	require.Equal(t, 1, result.cleared)
+	_, _ = u.Update(result)
+	require.Empty(t, u.nativeQueue)
+	require.Zero(t, u.queueCount())
+	ws.mu.Lock()
+	require.Equal(t, []string{"sess"}, ws.clearCalls)
+	require.Len(t, ws.items, 1)
+	require.Equal(t, "plan-notice", ws.items[0].ID)
+	require.True(t, ws.items[0].Internal)
+	require.Len(t, ws.updateCalls, 2, "actions must not issue queue.update for internal items")
+	for _, call := range ws.updateCalls {
+		require.NotEqual(t, "plan-notice", call.itemID)
+	}
+	ws.mu.Unlock()
 }
 
 func TestNativeQueueHiddenButLegacyFallbackStillShows(t *testing.T) {

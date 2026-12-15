@@ -52,11 +52,18 @@ type sidebandQueueSummaryView struct {
 	BlockTypes  []string                      `json:"blockTypes"`
 }
 
+type sidebandQueueSourceView struct {
+	Kind string `json:"kind"`
+	Form string `json:"form"`
+}
+
 type sidebandQueueItemView struct {
 	ID        string                         `json:"id"`
 	Placement string                         `json:"placement"`
 	Mode      string                         `json:"mode"`
 	RPCID     string                         `json:"rpcId"`
+	Source    *sidebandQueueSourceView       `json:"source"`
+	Internal  bool                           `json:"internal"`
 	Ordinal   *int                           `json:"ordinal"`
 	CreatedAt int64                          `json:"createdAt"`
 	Content   []sidebandQueueContentPartView `json:"content"`
@@ -132,8 +139,8 @@ func (w *ACPWorkspace) sidebandQueueUnavailableErr() error {
 	return sideband.ErrDisconnected
 }
 
-// QueueItems returns the cached native queue items for sessionID. It
-// implements [QueueHost] and performs no IO.
+// QueueItems returns the cached user-facing native queue items for
+// sessionID. It implements [QueueHost] and performs no IO.
 func (w *ACPWorkspace) QueueItems(sessionID string) []QueueItem {
 	if sessionID == "" || !w.SidebandQueueAvailable() {
 		return nil
@@ -144,7 +151,26 @@ func (w *ACPWorkspace) QueueItems(sessionID string) []QueueItem {
 	if !ok {
 		return nil
 	}
-	return cloneQueueItems(snapshot.Items)
+	return filterUserQueueItems(snapshot.Items)
+}
+
+// filterUserQueueItems clones only the user-facing items while preserving
+// their delivery order.
+func filterUserQueueItems(items []QueueItem) []QueueItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]QueueItem, 0, len(items))
+	for _, item := range items {
+		if !item.UserFacing() {
+			continue
+		}
+		out = append(out, cloneQueueItem(item))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cloneQueueItems(items []QueueItem) []QueueItem {
@@ -224,8 +250,13 @@ func queueItemFromView(view sidebandQueueItemView, sessionID string, index int) 
 		Placement: placement,
 		Mode:      mode,
 		RPCID:     view.RPCID,
+		Internal:  view.Internal,
 		Ordinal:   ordinal,
 		CreatedAt: unixMillisTime(view.CreatedAt),
+	}
+	if view.Source != nil {
+		item.SourceKind = strings.TrimSpace(view.Source.Kind)
+		item.SourceForm = strings.TrimSpace(view.Source.Form)
 	}
 	item.Content = make([]QueueContentPart, 0, len(view.Content))
 	for _, part := range view.Content {
@@ -278,10 +309,10 @@ func queueItemFromView(view sidebandQueueItemView, sessionID string, index int) 
 				}
 				text.WriteString(part.Text)
 			}
-			if len(view.Summary.BlockTypes) == 0 && part.Type != "" {
+			if (view.Summary == nil || len(view.Summary.BlockTypes) == 0) && part.Type != "" {
 				item.Summary.BlockTypes = append(item.Summary.BlockTypes, part.Type)
 			}
-			if len(view.Summary.Attachments) == 0 && part.Type != "" && part.Type != "text" {
+			if (view.Summary == nil || len(view.Summary.Attachments) == 0) && part.Type != "" && part.Type != "text" {
 				item.Summary.Attachments = append(item.Summary.Attachments, QueueAttachmentSummary{
 					Type:         part.Type,
 					AttachmentID: part.AttachmentID,
@@ -530,6 +561,23 @@ func (w *ACPWorkspace) forgetSidebandQueue(sessionID string) {
 	}
 }
 
+// queueItemIsInternal reports whether itemID is cached as an internal item
+// that must not be targeted by queue.update.
+func (w *ACPWorkspace) queueItemIsInternal(sessionID, itemID string) bool {
+	w.sidebandQueueMu.Lock()
+	defer w.sidebandQueueMu.Unlock()
+	snapshot, ok := w.sidebandQueues[sessionID]
+	if !ok {
+		return false
+	}
+	for _, item := range snapshot.Items {
+		if item.ID == itemID {
+			return !item.UserFacing()
+		}
+	}
+	return false
+}
+
 // SubmitQueueItem enqueues or steers content through queue.submit. It
 // implements [QueueHost].
 func (w *ACPWorkspace) SubmitQueueItem(ctx context.Context, sessionID string, content []QueueContentPart, mode string) (QueueSubmitResult, error) {
@@ -600,6 +648,9 @@ func (w *ACPWorkspace) UpdateQueueItem(ctx context.Context, sessionID, itemID, a
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if w.queueItemIsInternal(sessionID, itemID) {
+		return fmt.Errorf("sideband: queue item %q is internal and cannot be modified", itemID)
+	}
 	client := w.sidebandQueueClient()
 	if client == nil {
 		return w.sidebandQueueUnavailableErr()
@@ -626,8 +677,8 @@ func (w *ACPWorkspace) UpdateQueueItem(ctx context.Context, sessionID, itemID, a
 	return nil
 }
 
-// ClearQueue clears every pending item through queue.clear and returns the
-// server-reported cleared count. It implements [QueueHost].
+// ClearQueue clears pending user-facing prompts through queue.clear and
+// returns the server-reported cleared count. It implements [QueueHost].
 func (w *ACPWorkspace) ClearQueue(ctx context.Context, sessionID string) (int, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return 0, fmt.Errorf("sideband: queue session id is required")

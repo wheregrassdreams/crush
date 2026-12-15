@@ -1157,6 +1157,29 @@ function createQueueMock(options = {}) {
     ['session-a', agentA],
     ['session-child', childAgent],
   ])
+  let planActive = false
+  let planNoticeSeq = 0
+  const planMode = {
+    get(agent) {
+      return { active: agent.id === 'session-a' ? planActive : false }
+    },
+    set(agent, wanted) {
+      if (agent.id !== 'session-a') throw codedError('session is not live', 'SESSION_NOT_LIVE')
+      if (wanted === planActive) return 'noop'
+      planActive = wanted
+      const text = wanted
+        ? 'The user switched this session to plan mode.'
+        : 'The user switched this session back to the default mode.'
+      const notice = {
+        id: `plan-notice-${++planNoticeSeq}`,
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'plan-mode', form: 'notice', summary: text },
+      }
+      spliceAt('next-step', nextStep.length, 0, [notice], false)
+      return 'committed'
+    },
+  }
   const cloneJson = value => JSON.parse(JSON.stringify(value))
   const admit = parts => parts.map(part => {
     if (part.type === 'text') return { type: 'text', text: part.text }
@@ -1205,6 +1228,7 @@ function createQueueMock(options = {}) {
       list: () => [...sessionsMap.values()],
     },
     ...(includeAttachments ? { attachments } : {}),
+    ...(options.plan === true ? { planMode } : {}),
     llm,
     fileUploads,
   }
@@ -1219,6 +1243,8 @@ function createQueueMock(options = {}) {
     spliceAt,
     nextTurn,
     nextStep,
+    planMode,
+    nextPlanActive: () => planActive,
   }
 }
 
@@ -1294,6 +1320,8 @@ async function runQueueScenario(root) {
     assert.equal(queuedItem.placement, 'queued')
     assert.equal(queuedItem.mode, 'queue')
     assert.equal(queuedItem.rpcId, 'req-queue-1')
+    assert.deepEqual(queuedItem.source, { kind: 'user' })
+    assert.equal(queuedItem.internal, false)
     assert.equal(queuedItem.ordinal, 0)
     assert.equal(typeof queuedItem.createdAt, 'number')
     assert.equal(queuedItem.summary.text, 'Also fix the lint errors.')
@@ -1348,6 +1376,8 @@ async function runQueueScenario(root) {
     const steerItem = steered.result.queue.nextStep[0]
     assert.equal(steerItem.placement, 'steering')
     assert.equal(steerItem.mode, 'steer')
+    assert.deepEqual(steerItem.source, { kind: 'user' })
+    assert.equal(steerItem.internal, false)
     assert.equal(steerItem.ordinal, 1)
     assert.equal(steerItem.summary.text, 'Focus on tests first.')
     const queueUpdate2 = await peer.waitNotification(
@@ -1580,6 +1610,8 @@ async function runQueueScenario(root) {
     const contextItem = contextList.result.items.find(item => item.id === 'msg-context')
     assert.equal(contextItem?.placement, 'context')
     assert.equal(contextItem?.mode, 'context')
+    assert.deepEqual(contextItem?.source, { kind: 'plugin-context' })
+    assert.equal(contextItem?.internal, true)
     assert.equal(contextItem?.summary.text, 'Injected context')
     await peer.waitNotification(
       'queue/updated',
@@ -1587,6 +1619,47 @@ async function runQueueScenario(root) {
         && params.nextStep?.some(item => item.id === 'msg-context' && item.placement === 'context'),
       'queue/updated context',
     )
+
+    // Internal plan-mode notices stay in snapshots with metadata, cannot be
+    // mutated through queue.update, and survive queue.clear.
+    const planNotice = {
+      id: 'msg-plan-notice',
+      role: 'user',
+      content: [{ type: 'text', text: 'The user switched this session to plan mode.' }],
+      source: {
+        kind: 'plan-mode',
+        form: 'notice',
+        summary: 'The user switched this session to plan mode.',
+      },
+    }
+    feature.spliceAt('next-step', feature.nextStep.length, 0, [planNotice], true)
+    const planNoticeList = await peer.request('queue.list', { sessionId: 'session-a' })
+    const planNoticeItem = planNoticeList.result.items.find(item => item.id === planNotice.id)
+    assert.equal(planNoticeItem?.placement, 'context')
+    assert.equal(planNoticeItem?.mode, 'context')
+    assert.deepEqual(planNoticeItem?.source, { kind: 'plan-mode', form: 'notice' })
+    assert.equal(planNoticeItem?.internal, true)
+    await peer.waitNotification(
+      'queue/updated',
+      params => params.sessionId === 'session-a'
+        && params.nextStep?.some(item => item.id === planNotice.id && item.internal === true),
+      'queue/updated plan notice',
+    )
+    for (const action of [
+      { kind: 'edit', content: [{ type: 'text', text: 'not allowed' }] },
+      { kind: 'remove' },
+      { kind: 'steer' },
+    ]) {
+      const rejected = await peer.request('queue.update', {
+        sessionId: 'session-a',
+        itemId: planNotice.id,
+        action,
+      })
+      const rejectedError = assertRpcError(rejected, -32007, `queue.update internal ${action.kind}`)
+      assert.equal(rejectedError.data?.code, 'QUEUE_ITEM_INTERNAL')
+      assert.equal(rejectedError.data?.itemId, planNotice.id)
+    }
+    assert.equal(feature.nextStep.some(message => message.id === planNotice.id), true)
 
     // Claim retires a message and emits a live claimed event without a discard.
     const claimedId = steerItem.id
@@ -1638,20 +1711,26 @@ async function runQueueScenario(root) {
     // ── clear and cancel alias ──────────────────────────────────────────────
     feature.agentA.status = 'idle'
     const beforeClear = await peer.request('queue.list', { sessionId: 'session-a' })
-    assert.equal(beforeClear.result.items.length > 0, true)
+    const beforeClearUser = beforeClear.result.items.filter(item => item.internal !== true)
+    const beforeClearInternal = beforeClear.result.items.filter(item => item.internal === true)
+    assert.equal(beforeClearUser.length, 1)
+    assert.equal(beforeClearInternal.length, 2)
     const cleared = await peer.request('queue.clear', { sessionId: 'session-a' })
     assert.equal(cleared.result.accepted, true)
-    assert.equal(cleared.result.cleared, beforeClear.result.items.length)
-    assert.deepEqual(cleared.result.queue, {
-      sessionId: 'session-a',
-      running: false,
-      nextTurn: [],
-      nextStep: [],
-      items: [],
-    })
+    assert.equal(cleared.result.cleared, beforeClearUser.length)
+    assert.equal(cleared.result.queue.nextTurn.length, 0)
+    assert.equal(cleared.result.queue.nextStep.length, beforeClearInternal.length)
+    assert.deepEqual(
+      cleared.result.queue.items.map(item => item.id).sort(),
+      beforeClearInternal.map(item => item.id).sort(),
+    )
+    assert.equal(cleared.result.queue.items.every(item => item.internal === true), true)
+    assert.deepEqual(cleared.result.queue.items.map(item => item.placement), ['context', 'context'])
     await peer.waitNotification(
       'queue/updated',
-      params => params.sessionId === 'session-a' && params.items?.length === 0,
+      params => params.sessionId === 'session-a'
+        && params.items?.length === beforeClearInternal.length
+        && params.items.every(item => item.internal === true),
       'queue/updated clear',
     )
     const added = await peer.request('queue.submit', {
@@ -1667,7 +1746,8 @@ async function runQueueScenario(root) {
     const cancelled = await peer.request('queue.cancel', { sessionId: 'session-a' })
     assert.equal(cancelled.result.accepted, true)
     assert.equal(cancelled.result.cleared, 1)
-    assert.equal(cancelled.result.queue.items.length, 0)
+    assert.equal(cancelled.result.queue.items.length, beforeClearInternal.length)
+    assert.equal(cancelled.result.queue.items.every(item => item.internal === true), true)
 
     // ── abort/cancellation during image admission ───────────────────────────
     feature.calls.slowAdmission = true
@@ -1686,7 +1766,10 @@ async function runQueueScenario(root) {
     feature.calls.pendingAdmission()
     await sleep(40)
     assert.equal(feature.calls.followup.length, beforeAbortCount, 'aborted admission must not enqueue')
-    assert.equal((await peer.request('queue.list', { sessionId: 'session-a' })).result.items.length, 0)
+    assert.equal(
+      (await peer.request('queue.list', { sessionId: 'session-a' })).result.items.length,
+      beforeClearInternal.length,
+    )
     feature.calls.slowAdmission = false
 
     await mock.dispose()
@@ -1772,6 +1855,142 @@ async function runQueueAttachmentsAbsentScenario(root) {
   assert.equal(capturedStdout, '', 'plugin must not write stdout')
 }
 
+async function runPlanQueueInternalScenario(root) {
+  const socketPath = path.join(root, 'plan-queue.sock')
+  const discoveryFile = path.join(root, 'plan-queue-discovery.json')
+  const token = 'plan-queue-p2-token'
+  let capturedStdout = ''
+  const originalWrite = process.stdout.write
+  process.stdout.write = function (chunk) {
+    capturedStdout += String(chunk)
+    return true
+  }
+  const feature = createQueueMock({ plan: true })
+  const mock = feature.mock
+  const peers = []
+  const planNotices = () => feature.nextStep.filter(message => message?.source?.kind === 'plan-mode')
+  try {
+    apply(mock.ctx, { socketPath, discoveryFile, token })
+    const discovery = await waitForDiscovery(discoveryFile)
+    const peer = await connectPeer(discovery)
+    peers.push(peer)
+    const initialized = await initializePeer(peer, token, ['queue', 'plan'])
+    assert.deepEqual(initialized.negotiatedFeatures, ['plan', 'queue'])
+    assert.equal(initialized.features.queue.state, 'ready')
+    assert.equal(initialized.features.plan.state, 'ready')
+    assert.equal(initialized.features.plan.servicesAvailable, true)
+
+    const queued = await peer.request('queue.submit', {
+      sessionId: 'session-a',
+      requestId: 'req-user-queued',
+      mode: 'queue',
+      content: [{ type: 'text', text: 'User queued prompt' }],
+    })
+    const queuedId = queued.result.itemId
+    const steered = await peer.request('queue.submit', {
+      sessionId: 'session-a',
+      requestId: 'req-user-steered',
+      mode: 'steer',
+      content: [{ type: 'text', text: 'User steering prompt' }],
+    })
+    const steeredId = steered.result.itemId
+
+    // Repeated idle plan-mode toggles each inject a narration notice; the
+    // plugin coalesces them to at most one without touching user messages.
+    const entered = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.equal(entered.result.outcome, 'committed')
+    assert.equal(planNotices().length, 1)
+    const exited = await peer.request('plan.set', { sessionId: 'session-a', active: false })
+    assert.equal(exited.result.outcome, 'committed')
+    assert.equal(planNotices().length, 1)
+    assert.equal(planNotices()[0].id, 'plan-notice-2')
+    const reentered = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.equal(reentered.result.outcome, 'committed')
+    assert.equal(planNotices().length, 1)
+    assert.equal(planNotices()[0].id, 'plan-notice-3')
+    assert.equal(feature.nextStep.filter(message => message.id === steeredId).length, 1)
+    assert.equal(feature.nextTurn.filter(message => message.id === queuedId).length, 1)
+
+    const noop = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.equal(noop.result.outcome, 'noop')
+    assert.equal(planNotices().length, 1)
+
+    const listed = await peer.request('queue.list', { sessionId: 'session-a' })
+    assert.equal(listed.result.items.length, 3)
+    const listedQueued = listed.result.items.find(item => item.id === queuedId)
+    const listedSteered = listed.result.items.find(item => item.id === steeredId)
+    const listedNotice = listed.result.items.find(item => item.source?.kind === 'plan-mode')
+    assert.equal(listedQueued?.internal, false)
+    assert.deepEqual(listedQueued?.source, { kind: 'user' })
+    assert.equal(listedQueued?.placement, 'queued')
+    assert.equal(listedSteered?.internal, false)
+    assert.deepEqual(listedSteered?.source, { kind: 'user' })
+    assert.equal(listedSteered?.placement, 'steering')
+    assert.equal(listedNotice?.id, 'plan-notice-3')
+    assert.equal(listedNotice?.internal, true)
+    assert.deepEqual(listedNotice?.source, { kind: 'plan-mode', form: 'notice' })
+    assert.equal(listedNotice?.placement, 'context')
+    assert.equal(listedNotice?.summary.text, 'The user switched this session to plan mode.')
+
+    const internalRejected = await peer.request('queue.update', {
+      sessionId: 'session-a',
+      itemId: 'plan-notice-3',
+      action: { kind: 'remove' },
+    })
+    assert.equal(
+      assertRpcError(internalRejected, -32007, 'queue.update plan notice').data?.code,
+      'QUEUE_ITEM_INTERNAL',
+    )
+
+    const cleared = await peer.request('queue.clear', { sessionId: 'session-a' })
+    assert.equal(cleared.result.accepted, true)
+    assert.equal(cleared.result.cleared, 2)
+    assert.equal(feature.nextTurn.length, 0)
+    assert.equal(feature.nextStep.length, 1)
+    assert.equal(feature.nextStep[0].id, 'plan-notice-3')
+    assert.equal(cleared.result.queue.items.length, 1)
+    assert.equal(cleared.result.queue.items[0].id, 'plan-notice-3')
+    assert.equal(cleared.result.queue.items[0].internal, true)
+    const clearedAgain = await peer.request('queue.clear', { sessionId: 'session-a' })
+    assert.equal(clearedAgain.result.cleared, 0)
+    assert.equal(feature.nextStep.length, 1)
+    assert.equal(feature.nextStep[0].id, 'plan-notice-3')
+
+    // Missing inbox.remove skips coalescing gracefully; restoring it resumes.
+    const originalRemove = feature.agentA.inbox.remove
+    feature.agentA.inbox.remove = undefined
+    try {
+      const noRemove = await peer.request('plan.set', { sessionId: 'session-a', active: false })
+      assert.equal(noRemove.result.outcome, 'committed')
+      assert.equal(planNotices().length, 2)
+    } finally {
+      feature.agentA.inbox.remove = originalRemove
+    }
+    const restored = await peer.request('plan.set', { sessionId: 'session-a', active: true })
+    assert.equal(restored.result.outcome, 'committed')
+    assert.equal(planNotices().length, 1)
+    assert.equal(planNotices()[0].id, 'plan-notice-5')
+
+    await mock.dispose()
+    for (const event of PLUGIN_EVENTS) {
+      assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
+    }
+    await peer.waitClose()
+    await assert.rejects(access(socketPath), error => error.code === 'ENOENT')
+    await assert.rejects(access(discoveryFile), error => error.code === 'ENOENT')
+  } finally {
+    process.stdout.write = originalWrite
+    for (const peer of peers) {
+      try {
+        peer.close()
+      } catch {
+        // Already closed.
+      }
+    }
+    await mock.dispose().catch(() => {})
+  }
+  assert.equal(capturedStdout, '', 'plugin must not write stdout')
+}
 
 function createPlanMock() {
   const calls = {
@@ -2232,8 +2451,9 @@ try {
   await runPlanScenario(root)
   await runQueueScenario(root)
   await runQueueAttachmentsAbsentScenario(root)
+  await runPlanQueueInternalScenario(root)
   await runAbsentScenario(root)
-  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)')
+  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, internal queue metadata/clear/coalescing, cleanup, stdout silent)')
 } finally {
   await rm(root, { recursive: true, force: true })
 }

@@ -33,8 +33,8 @@ What is verified vs pending:
 | Resync (`resync`, `session/resync`) | Implemented **basic snapshot** resync (current session metadata, subagent state, compaction snapshots, cursors). Full journal resume and active assistant-stream baseline are **not** included; result `limits` states this. |
 | Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation for both bundle rows, `--dump-config` showing `acp-completion-tool-ask-user`, `--help` gating (no sideband, no `ask_user_question`), `ask_user_question` in the live agent tool catalog, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, interactive questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
 | Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
-| Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
-| Plan mode (`plan.get`, `plan.set`, `plan/update`) | Implemented **ready** wrapping `ctx.planMode` (`get`/`set`) with the `plan` projection fallback, durable `plan/mode` folding, projection change-feed notifications, and a `plan` resync snapshot channel. Smoke-tested with a mock `planMode`/projection (get/set committed+queued+pending/noop, errors, events, projection changes, resync, absent service, cleanup). Live-Agent only; pending selections are process-local. |
+| Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, source/internal item metadata, user-only clear that preserves internal notices, internal-item mutation refusal, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, internal notices, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
+| Plan mode (`plan.get`, `plan.set`, `plan/update`) | Implemented **ready** wrapping `ctx.planMode` (`get`/`set`) with the `plan` projection fallback, durable `plan/mode` folding, projection change-feed notifications, a `plan` resync snapshot channel, and coalescing of pending plan-mode narration notices in the live inbox. Smoke-tested with a mock `planMode`/projection (get/set committed+queued+pending/noop, errors, events, projection changes, resync, absent service, cleanup, notice coalescing). Live-Agent only; pending selections are process-local. |
 
 | Goals, queue/steer, plan, session fork/cancel/rewind | Plan mode, goals, and queue/steer are **implemented ready** (§7.10, §7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
 
@@ -359,9 +359,10 @@ include `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
 `GOAL_STALE_REVISION`, `GOAL_INVALID_OBJECTIVE`, `GOAL_INVALID_MAX_ROUNDS`,
 `GOAL_INVALID_BLOCK_REASON`, `GOAL_INVALID_EDIT`,
 `GOAL_INVALID_TRANSITION`), and queue codes (`QUEUE_ITEM_NOT_FOUND`,
-`STEER_UNAVAILABLE`, `QUEUE_EDIT_NON_TEXT`, `CONTINUATION_UNSUPPORTED`,
-`UNSUPPORTED_CONTENT_PART`, `SUBAGENT_OWNED`, `SESSION_INVALID_TIME_ZONE`,
-`ATTACHMENT_INVALID`, `INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`).
+`QUEUE_ITEM_INTERNAL`, `STEER_UNAVAILABLE`, `QUEUE_EDIT_NON_TEXT`,
+`CONTINUATION_UNSUPPORTED`, `UNSUPPORTED_CONTENT_PART`, `SUBAGENT_OWNED`,
+`SESSION_INVALID_TIME_ZONE`, `ATTACHMENT_INVALID`,
+`INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`).
 Error `message` values are safe DSH messages; stack traces and tokens are never
 included.
 
@@ -1955,6 +1956,8 @@ Normalized **QueuedItem**:
   "placement": "queued",
   "mode": "queue",
   "rpcId": "req-1",
+  "source": { "kind": "user" },
+  "internal": false,
   "ordinal": 0,
   "createdAt": 1760000000000,
   "content": [{ "type": "text", "text": "Also fix the lint errors." }],
@@ -1966,9 +1969,22 @@ Normalized **QueuedItem**:
 }
 ```
 
-- `placement` maps DSH inbox state: `nextTurn` -> `"queued"`; `nextStep` with
-  `source.kind === "user"` -> `"steering"`; other `nextStep` messages
-  (injected context) -> `"context"`.
+- `placement` maps DSH inbox state: `nextTurn` -> `"queued"`; `nextStep`
+  with a user-facing source (`source.kind` is `"user"` or `"retry"`) ->
+  `"steering"`; other `nextStep` messages (internal context/notices) ->
+  `"context"`.
+- `source` is the normalized message source `{ "kind": string, "form"?: string }`
+  copied from the DSH `UserMessage` (for example
+  `{ "kind": "plan-mode", "form": "notice" }`). It is omitted when the message
+  has no source kind (legacy snapshots).
+- `internal` is `true` for non-user-facing items. The classification rule is:
+  **user-facing** iff `source.kind` is `"user"` or `"retry"`; every other
+  source kind (including `"plan-mode"` notices, injected context, and unknown
+  or missing sources) is **internal**. Internal items remain in the snapshot
+  and reach the model, but user queue UI counts/lists and controls must ignore
+  them. The field is always emitted by this plugin; an older snapshot without
+  it is treated as `false` and still hidden if its placement is `"context"`
+  or its source kind is not user-facing.
 - `mode` is the derived convenience value: `"queued" -> "queue"`,
   `"steering" -> "steer"`, `"context" -> "context"`.
 - `rpcId` is present when the message source is a user prompt with `rpcId`.
@@ -1996,9 +2012,10 @@ Requires a live Agent (`ctx.agents.get`); result is a `QueueSnapshot`:
 }
 ```
 
-`items` is `[...nextTurn, ...nextStep]` in delivery order. A missing/non-live
-session returns `-32005` (`SESSION_NOT_LIVE`); missing `ctx.agents` returns
-`-32003` (`FEATURE_UNAVAILABLE`, `services: ["agents"]`).
+`items` is `[...nextTurn, ...nextStep]` in delivery order, including internal
+items with `source`/`internal` metadata so clients can distinguish them. A
+missing/non-live session returns `-32005` (`SESSION_NOT_LIVE`); missing
+`ctx.agents` returns `-32003` (`FEATURE_UNAVAILABLE`, `services: ["agents"]`).
 
 **`queue.submit`** (`queue/submit` alias; abortable via `$/cancel_request`) —
 request:
@@ -2085,6 +2102,10 @@ The handler mirrors DSH `updateQueue` against the live Agent inbox:
   otherwise `-32007` (`STEER_UNAVAILABLE`, with `itemId`). Calls
   `inbox.remove(itemId)` then `agent.steer(message)` (same message identity,
   now `nextStep` / `"steering"` placement).
+- Targeting an internal item (`internal: true` / non-user source, such as a
+  plan-mode notice or injected context) is refused with `-32007`
+  (`QUEUE_ITEM_INTERNAL`, with `sessionId`/`itemId`) and performs no mutation
+  for any action (`edit`, `remove`, `steer`).
 - Missing item -> `-32005` (`QUEUE_ITEM_NOT_FOUND`, with `sessionId`/`itemId`);
   non-live session -> `-32005` (`SESSION_NOT_LIVE`); subagent-owned session ->
   `-32007` (`SUBAGENT_OWNED`); missing `agents` service -> `-32003`.
@@ -2092,15 +2113,23 @@ The handler mirrors DSH `updateQueue` against the live Agent inbox:
   `QUEUE_ITEM_NOT_FOUND`.
 
 **`queue.clear`** (`queue/clear`, `queue.cancel`, `queue/cancel` aliases) —
-request `{ "sessionId": "session-a" }`. Calls `agent.inbox.clear()` (which
-durably cancels all pending input, clearing `nextStep` before `nextTurn`) and
-returns:
+request `{ "sessionId": "session-a" }`. Clears only **user-facing** pending
+prompts (`source.kind` is `"user"` or `"retry"`), preserving internal/context
+notices such as plan-mode narration. When internal items are present it removes
+each user-facing message id via `agent.inbox.remove(messageId)` and **must
+not** call `inbox.clear()` (so notices stay in the inbox for the model). When
+only user-facing items are pending it uses `inbox.clear()` if available,
+falling back to per-item `inbox.remove`. It returns:
 
 ```json
 { "accepted": true, "sessionId": "session-a", "cleared": 2, "queue": { ...QueueSnapshot... } }
 ```
 
-`cleared` is the number of pending items before the clear. Active-turn
+`cleared` is the number of user-facing items actually removed (0 when only
+internal notices remain). The returned `queue` snapshot still includes the
+preserved internal items with their `source`/`internal` metadata. If the inbox
+mutation API needed (`inbox.clear`/`inbox.remove`) is unavailable the request
+returns `-32003` (`FEATURE_UNAVAILABLE`, `services: ["agents"]`). Active-turn
 cancellation (preserving or dropping the inbox) is **not** part of this P2
 slice; `session/cancel` remains planned. Subagent-owned sessions are rejected
 with `SUBAGENT_OWNED`.
@@ -2469,6 +2498,18 @@ resulting state plus the native outcome when supplied:
 ```json
 { "sessionId": "session-a", "active": true, "outcome": "committed" }
 ```
+
+After a native call the plugin coalesces pending plan-mode narration in the
+live Agent inbox: it scans `inbox.nextStep`/`inbox.nextTurn` for messages whose
+`source.kind === "plan-mode"` (form `"notice"` or omitted) and removes older
+duplicates via `inbox.remove(messageId)`, leaving at most the latest notice.
+User messages and notices of other source kinds are never removed. Missing
+inbox/`remove` APIs or removal failures are skipped gracefully so `plan.set`
+still succeeds, and a queued/pending intent (busy turn) with no immediate
+notice is unaffected. Plan-mode notices are context to the model, not user
+queue items: in queue snapshots they carry `source: { kind: "plan-mode",
+form: "notice" }` and `internal: true`, so user queue UI hides them and
+`queue.update`/`queue.clear` do not target them.
 
 While a turn is open, a change returns `active` unchanged with
 `"pending": true` and `"outcome": "queued"`. Validation errors return `-32602`

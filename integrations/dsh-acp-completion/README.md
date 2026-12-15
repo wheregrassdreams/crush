@@ -10,9 +10,10 @@ durable session events, and implements the P0, P1, and P2 feature batches:
 commands, user questions/plan review, permission presets + observe-only
 approval metadata, jobs read/control foundation, subagents, compaction, session
 metadata/title/rename/list/transcript, basic snapshot resync, native plan
-mode (`plan.get`/`plan.set`/`plan/update` over `ctx.planMode`), goals
+mode (`plan.get`/`plan.set`/`plan/update` over `ctx.planMode`, including
+coalescing pending plan-mode narration notices), goals
 (state/control/notifications), and queue/steer (list/submit/update/clear +
-notifications). Its bundle patch also mounts the shipped
+notifications, with source/internal metadata and user-only clear). Its bundle patch also mounts the shipped
 `@deepseek-ai/dsh-tool-ask-user` row (`acp-completion-tool-ask-user`, gated on
 `inject: [acpAppStartup]`), so the ACP profile's agent catalog includes the
 model-facing `ask_user_question` tool over `ctx.userQuestions`; the sideband's
@@ -61,8 +62,9 @@ dependencies, no `@deepseek-ai/*` imports).
     limits) and `session/resync` per-session snapshot with `afterSeq`;
   - plan mode: `plan.get`, `plan.set` (committed/queued/pending/cancelled/
     noop), deduped `plan/update` notifications from durable `plan/mode` and
-    projection changes, projection fallback, `plan` resync snapshot, typed
-    errors and absent-service `FEATURE_UNAVAILABLE` (`services: ["planMode"]`);
+    projection changes, projection fallback, `plan` resync snapshot, pending
+    plan-mode narration coalescing (p2), typed errors and absent-service
+    `FEATURE_UNAVAILABLE` (`services: ["planMode"]`);
 
   and P2 features (`test/p2.mjs`):
   - goals: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/
@@ -74,9 +76,12 @@ dependencies, no `@deepseek-ai/*` imports).
   - queue/steer: `queue.list`, `queue.submit` queue/steer with explicit frozen
     DSH `UserMessage` and request-id idempotency, image admission + model
     capability check, `$/cancel_request` abort, `queue.update`
-    edit/remove/steer with steer-unavailable checks, `queue.clear`/`queue.cancel`,
-    `queue/updated` deduped snapshots from durable `agent/inbox/spliced` and
-    live `agent/inbox/inserted|claimed|discarded`, typed errors, and absent
+    edit/remove/steer with steer-unavailable checks and internal-item
+    rejection (`QUEUE_ITEM_INTERNAL`), `queue.clear`/`queue.cancel` clearing
+    only user-facing prompts while preserving internal/context notices, and
+    `source`/`internal` metadata on snapshot items, `queue/updated` deduped
+    snapshots from durable `agent/inbox/spliced` and live
+    `agent/inbox/inserted|claimed|discarded`, typed errors, and absent
     agents/attachments `FEATURE_UNAVAILABLE`;
   - listener/socket/discovery cleanup and zero stdout bytes across all P2
     scenarios.
