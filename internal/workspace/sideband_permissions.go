@@ -21,6 +21,16 @@ const (
 	sidebandPermissionRefreshTimeout = 5 * time.Second
 )
 
+// Well-known DSH sideband permission preset ids.
+const (
+	// PermissionPresetReadOnly restricts the agent to read-only operations.
+	PermissionPresetReadOnly = "read-only"
+	// PermissionPresetWorkspaceWrite allows writes inside the workspace.
+	PermissionPresetWorkspaceWrite = "workspace-write"
+	// PermissionPresetDangerFullAccess removes the sandbox and prompts.
+	PermissionPresetDangerFullAccess = "danger-full-access"
+)
+
 var (
 	// ErrPermissionPresetsUnavailable reports that the sideband connection
 	// does not provide the permissions feature or channel.

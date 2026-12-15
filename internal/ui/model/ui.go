@@ -467,6 +467,10 @@ type UI struct {
 	// callId and approvalId so a pending dialog or a request that arrives
 	// after the metadata is enriched exactly once.
 	approvalMetadata map[string]permission.ApprovalMetadata
+	// permissionPresetRestore remembers the last non-danger sideband preset
+	// per session so toggling YOLO off restores the policy the user had
+	// before danger-full-access.
+	permissionPresetRestore map[string]string
 	// custom commands
 	customCommands []commands.CustomCommand
 
@@ -728,10 +732,12 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		ui.agentModel = com.Workspace.AgentModel()
 	}
 	ui.mode = uiInputModeCode
-	ui.setEditorPrompt(permMode)
+	ui.status = status
+	if !ui.syncSidebandPermissionPresentation() {
+		ui.setEditorPrompt(permMode)
+	}
 	ui.randomizePlaceholders()
 	ui.textarea.Placeholder = ui.readyPlaceholder
-	ui.status = status
 
 	// Initialize compact mode from config
 	ui.forceCompactMode = com.Config().Options.TUI.CompactMode
@@ -1099,6 +1105,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
 		m.syncNativePlanStateForSession(msg.session.ID)
+		m.syncSidebandPermissionPresentation()
 		// The load already read the agent/model the workspace resolves for
 		// this session; take it now so the header and sidebar stop showing
 		// the previous session's label (a session without model options
@@ -2595,11 +2602,24 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			if cmd := m.switchPlanToYolo(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+		} else if m.sidebandPermissionPresetsActive() {
+			m.syncSidebandPermissionPresentation()
+			cmds = append(cmds, m.toggleSidebandYoloPresetAndReport(m.currentSessionID(), "Yolo mode disabled"))
 		} else {
 			cmds = append(cmds, m.toggleModeAndReport(permission.PermissionModeYolo))
 		}
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleSysadminMode:
+		if m.sidebandPermissionPresetsActive() {
+			// Sideband presets own permission policy; sysadmin's
+			// never-ask/never-refuse semantics are merged into the
+			// danger-full-access preset and must not route through ACP
+			// session/set_mode.
+			m.dialog.CloseDialog(dialog.CommandsID)
+			m.dialog.CloseDialog(dialog.PermissionModeID)
+			cmds = append(cmds, util.ReportInfo("Sysadmin mode is unified with the Full access permission preset."))
+			break
+		}
 		cmds = append(cmds, m.toggleModeAndReport(permission.PermissionModeSysadmin))
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionSetPermissionMode:
@@ -3151,6 +3171,13 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				// YOLO has no meaning while planning; activating it
 				// switches straight to YOLO coding.
 				if cmd := m.switchPlanToYolo(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return true
+			}
+			if m.sidebandPermissionPresetsActive() {
+				m.syncSidebandPermissionPresentation()
+				if cmd := m.toggleSidebandYoloPresetAndReport(m.currentSessionID(), "Yolo mode disabled"); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 				return true
@@ -5738,6 +5765,13 @@ func editorFileMsg(path string) tea.Msg {
 // prompt. Every permission-mode write goes through here, so the cache is
 // never left trailing the workspace.
 func (m *UI) setPermissionMode(mode permission.PermissionMode) {
+	if m.sidebandPermissionPresetsActive() {
+		// Sideband presets own the policy. Never send ACP session/set_mode
+		// while they are active; keep the local presentation derived from
+		// the current preset instead.
+		m.syncSidebandPermissionPresentation()
+		return
+	}
 	m.com.Workspace.PermissionSetMode(mode)
 	m.permModeCache.set(mode)
 	// Supersede any in-flight busy/permission probe: its result carries the
@@ -5809,6 +5843,23 @@ func (m *UI) toggleModeAndReport(target permission.PermissionMode) tea.Cmd {
 // palette and announces where it landed, using the same banners as the
 // toggle path.
 func (m *UI) setPermissionModeAndReport(mode permission.PermissionMode) tea.Cmd {
+	if m.sidebandPermissionPresetsActive() {
+		// Local mode actions are merged into DSH presets when sideband
+		// presets own policy; never emit a conflicting Sysadmin or local
+		// mode banner.
+		switch mode {
+		case permission.PermissionModeYolo:
+			return m.setSidebandYoloPresetAndReport(m.currentSessionID(), true, "input mode: code")
+		case permission.PermissionModeSysadmin:
+			return util.ReportInfo("Sysadmin mode is unified with the Full access permission preset.")
+		default:
+			if current, _, _, ok := m.sidebandPermissionCurrent(); ok &&
+				strings.EqualFold(current, workspace.PermissionPresetDangerFullAccess) {
+				return m.setSidebandYoloPresetAndReport(m.currentSessionID(), false, "input mode: code")
+			}
+			return util.ReportInfo("Permission mode: normal")
+		}
+	}
 	if mode == permission.PermissionModeYolo && m.mode == uiInputModePlan {
 		return m.switchPlanToYolo()
 	}
@@ -5914,8 +5965,12 @@ func (m *UI) toggleInputMode() tea.Cmd {
 	if m.isAgentBusy() || m.modeSwitching {
 		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
 	}
+	m.syncSidebandPermissionPresentation()
 	if host, ok := m.planModeHost(); ok {
 		return m.toggleNativePlanMode(host)
+	}
+	if m.sidebandPermissionPresetsActive() {
+		return m.toggleInputModeWithSidebandPresets()
 	}
 	if m.mode == uiInputModePlan {
 		// Second step: plan -> YOLO coding. A permissive mode carried into
@@ -5933,6 +5988,25 @@ func (m *UI) toggleInputMode() tea.Cmd {
 	return m.setInputMode(uiInputModePlan)
 }
 
+// toggleInputModeWithSidebandPresets advances the Shift+Tab cycle when
+// sideband permission presets own policy but no native DSH plan host is
+// available. The YOLO rung toggles DSH danger-full-access through
+// permissions.set rather than local PermissionSetMode/session/set_mode.
+func (m *UI) toggleInputModeWithSidebandPresets() tea.Cmd {
+	if m.mode == uiInputModePlan {
+		// Leave local plan mode and land on the YOLO rung.
+		cmds := []tea.Cmd{m.setInputMode(uiInputModeCode)}
+		if !m.yoloActive() && !m.sidebandYoloEnabled() {
+			cmds = append(cmds, m.setSidebandYoloPresetAndReport(m.currentSessionID(), true, "input mode: code"))
+		}
+		return tea.Batch(cmds...)
+	}
+	if m.yoloActive() || m.sidebandYoloEnabled() {
+		return m.toggleSidebandYoloPresetAndReport(m.currentSessionID(), "input mode: code")
+	}
+	return m.setInputMode(uiInputModePlan)
+}
+
 // switchPlanToYolo handles activating YOLO while in plan mode: YOLO is a
 // coding concern, so instead of a "plan + yolo" state the UI switches
 // straight to the coder with YOLO enabled. Activation is idempotent — YOLO
@@ -5942,12 +6016,26 @@ func (m *UI) switchPlanToYolo() tea.Cmd {
 	if m.isAgentBusy() || m.modeSwitching {
 		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
 	}
+	m.syncSidebandPermissionPresentation()
 	if host, ok := m.planModeHost(); ok {
 		sessionID := m.currentSessionID()
 		if sessionID == "" {
 			return util.ReportWarn("Open a session before switching input mode.")
 		}
 		return m.leaveNativePlanMode(host, sessionID)
+	}
+	if m.sidebandPermissionPresetsActive() {
+		var cmds []tea.Cmd
+		if m.mode == uiInputModePlan {
+			cmds = append(cmds, m.setInputMode(uiInputModeCode))
+		}
+		if !m.yoloActive() && !m.sidebandYoloEnabled() {
+			cmds = append(cmds, m.setSidebandYoloPresetAndReport(m.currentSessionID(), true, "Yolo mode disabled"))
+		}
+		if len(cmds) == 0 {
+			return nil
+		}
+		return tea.Batch(cmds...)
 	}
 	// Idempotent by design: a sysadmin session carried into plan mode keeps
 	// its mode rather than being knocked down to plain YOLO.

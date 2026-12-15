@@ -1,6 +1,8 @@
 package model
 
 import (
+	"strings"
+
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/charmbracelet/crush/internal/ui/util"
@@ -26,23 +28,63 @@ func (m *UI) insertAgentCommand(text string) tea.Cmd {
 // prompt for an agent that never opted into one.
 func (m *UI) compactConversation() tea.Cmd {
 	sessionID := m.currentSessionID()
-	host, ok := m.com.Workspace.(workspace.StrategyHost)
-	if !ok || sessionID == "" {
+	if sessionID == "" || m.com == nil || m.com.Workspace == nil {
 		return util.ReportWarn("The connected agent does not expose a compaction command.")
 	}
-	strategy, err := host.ResolveForSession(workspace.ActionCompact, sessionID)
-	if err != nil {
-		return util.ReportWarn("The connected agent does not expose a compaction command: " + err.Error())
+	var resolveErr error
+	if host, ok := m.com.Workspace.(workspace.StrategyHost); ok {
+		strategy, err := host.ResolveForSession(workspace.ActionCompact, sessionID)
+		if err == nil && strategy.Kind == workspace.StrategyCompactCommand && strategy.Command != "" {
+			return m.runCompactCommand(sessionID, strategy.Command)
+		}
+		resolveErr = err
 	}
-	if strategy.Kind != workspace.StrategyCompactCommand || strategy.Command == "" {
+	// A sideband-advertised compact command is executable even when the
+	// strategy table has no entry (for example a workspace that only exposes
+	// the sideband command host in tests or partial setups).
+	if host, ok := m.com.Workspace.(workspace.SidebandCommandHost); ok {
+		for _, cmd := range host.SidebandCommands(sessionID) {
+			if commandIsCompact(cmd) {
+				return m.runCompactCommand(sessionID, cmd.Name)
+			}
+		}
+	}
+	if host, ok := m.com.Workspace.(workspace.CommandHost); ok {
+		for _, cmd := range host.Commands(sessionID) {
+			if commandIsCompact(cmd) {
+				return m.runCompactCommand(sessionID, cmd.Name)
+			}
+		}
+	}
+	if resolveErr != nil {
+		return util.ReportWarn("The connected agent does not expose a compaction command: " + resolveErr.Error())
+	}
+	return util.ReportWarn("The connected agent does not expose a compaction command.")
+}
+
+func commandIsCompact(cmd workspace.AgentCommand) bool {
+	name := strings.TrimSpace(cmd.Name)
+	if strings.EqualFold(name, "compact") {
+		return true
+	}
+	for _, identity := range []string{cmd.DefinitionID, cmd.Source} {
+		if strings.EqualFold(strings.TrimSpace(identity), "@deepseek-ai/dsh-command-compact") {
+			return true
+		}
+	}
+	return false
+}
+
+// runCompactCommand executes a sideband-advertised compact command directly,
+// or inserts an ACP-advertised one into the composer for the agent to run.
+func (m *UI) runCompactCommand(sessionID, command string) tea.Cmd {
+	command = strings.TrimSpace(command)
+	if command == "" {
 		return util.ReportWarn("The connected agent does not expose a compaction command.")
 	}
-	line := "/" + strategy.Command
-	// A sideband-advertised compact command is executable immediately through
-	// commands.execute. ACP-advertised commands stay inserted into the
-	// composer because the agent owns their execution.
+	line := "/" + command
 	if host, ok := m.com.Workspace.(workspace.SidebandCommandHost); ok &&
-		matchesSidebandCommand(host.SidebandCommands(sessionID), strategy.Command) {
+		matchesSidebandCommand(host.SidebandCommands(sessionID), command) {
 		return m.executeSidebandCommand(host, sessionID, line)
 	}
 	return m.insertAgentCommand(line + " ")

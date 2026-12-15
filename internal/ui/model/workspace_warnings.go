@@ -117,10 +117,17 @@ func (m *UI) flushPendingSessionNotices(sessionID string) {
 // handlePermissionModeWarning reverts the cached permission mode to the mode
 // the agent actually kept after a rejected switch, and shows the warning.
 func (m *UI) handlePermissionModeWarning(warning workspace.PermissionModeWarning) []tea.Cmd {
-	m.permModeCache.set(warning.Kept)
-	m.busyFetchGen++
-	if m.com != nil && m.com.Styles != nil {
-		m.setEditorPrompt(warning.Kept)
+	if m.sidebandPermissionPresetsActive() {
+		// Sideband presets own the permission policy; derive presentation from
+		// the current preset instead of an ACP mode warning that may carry
+		// Sysadmin/YOLO local modes.
+		m.syncSidebandPermissionPresentation()
+	} else {
+		m.permModeCache.set(warning.Kept)
+		m.busyFetchGen++
+		if m.com != nil && m.com.Styles != nil {
+			m.setEditorPrompt(warning.Kept)
+		}
 	}
 	m.invalidateFrames()
 	text := util.SanitizeText(warning.Message)

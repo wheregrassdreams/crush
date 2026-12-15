@@ -29,11 +29,6 @@ func (c CommandType) String() string { return []string{"System", "User"}[c] }
 
 const (
 	sidebarCompactModeBreakpoint = 120
-
-	// dshPlanModeDefinitionID is the stable DSH command descriptor identity
-	// for @deepseek-ai/dsh-plan-mode. Palette dedupe keys off descriptor
-	// identity, never the agent name or command text alone.
-	dshPlanModeDefinitionID = "@deepseek-ai/dsh-plan-mode"
 )
 
 const (
@@ -86,10 +81,6 @@ type Commands struct {
 	// the flavor has none. It only changes display; insertion always
 	// uses the advertised name.
 	skillPrefix string
-	// nativizedCommands holds lower-cased agent command names whose
-	// capability already has a native TUI entry, so their slash row is hidden
-	// while typed execution remains an escape hatch.
-	nativizedCommands map[string]bool
 }
 
 var _ Dialog = (*Commands)(nil)
@@ -105,27 +96,17 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 	if flavor, ok := com.Workspace.(workspace.AgentFlavorHost); ok {
 		skillPrefix = flavor.AgentSkillPrefix()
 	}
-	nativized := make(map[string]bool)
-	if host, ok := com.Workspace.(workspace.NativizedCommandsHost); ok {
-		for _, name := range host.NativizedCommands() {
-			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
-				nativized[name] = true
-			}
-		}
-	}
-
 	c := &Commands{
-		com:               com,
-		selected:          SystemCommands,
-		sessionID:         sessionID,
-		hasSession:        hasSession,
-		hasTodos:          hasTodos,
-		hasQueue:          hasQueue,
-		transparent:       transparent,
-		customCommands:    customCommands,
-		agentCommands:     agentCommands,
-		skillPrefix:       skillPrefix,
-		nativizedCommands: nativized,
+		com:            com,
+		selected:       SystemCommands,
+		sessionID:      sessionID,
+		hasSession:     hasSession,
+		hasTodos:       hasTodos,
+		hasQueue:       hasQueue,
+		transparent:    transparent,
+		customCommands: customCommands,
+		agentCommands:  agentCommands,
+		skillPrefix:    skillPrefix,
 	}
 
 	help := help.New()
@@ -252,7 +233,7 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 			if value != prevValue {
 				c.list.SetFilter(value)
 				c.list.ScrollToTop()
-				c.selectFirstActionable()
+				c.selectFirstMatching(value)
 			}
 			return ActionCmd{cmd}
 		}
@@ -301,6 +282,30 @@ func (c *Commands) selectFirstActionable() {
 		}
 	}
 	c.list.SetSelected(0)
+}
+
+// selectFirstMatching selects the first actionable row whose alias or title
+// exactly matches the typed query, falling back to the first actionable row.
+// Exact alias preference keeps native entries discoverable by their slash or
+// plain name even when another fuzzy match ranks ahead.
+func (c *Commands) selectFirstMatching(query string) {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query != "" {
+		for idx, item := range c.list.FilteredItems() {
+			item, ok := item.(*CommandItem)
+			if !ok || item == nil {
+				continue
+			}
+			title := strings.TrimSpace(item.title)
+			if item.matchesAlias(query) ||
+				strings.EqualFold(title, query) ||
+				strings.EqualFold("/"+title, query) {
+				c.list.SetSelected(idx)
+				return
+			}
+		}
+	}
+	c.selectFirstActionable()
 }
 
 // activateSelected runs the action of the selected command, the same action
@@ -468,7 +473,8 @@ func (c *Commands) defaultCommands() []ListItem {
 	// separate: before the agent advertises anything, an empty "Agent
 	// Commands" heading and an explanatory hint are just noise.
 	commands := []ListItem{}
-	if agentItems := c.agentCommandItems(); len(agentItems) > 0 {
+	resolved := c.resolveNativizedCommands()
+	if agentItems := c.agentCommandItems(resolved); len(agentItems) > 0 {
 		commands = append(commands, NewCommandSectionItem(c.com.Styles, "section_agent", "Agent Commands"))
 		for _, item := range agentItems {
 			commands = append(commands, item)
@@ -478,12 +484,13 @@ func (c *Commands) defaultCommands() []ListItem {
 
 	// Plan mode is one canonical entry: when the sideband DSH plan feature is
 	// available, the native entry covers it and the /plan Agent Commands row is
-	// hidden (typed /plan still executes through commands.execute). Without the
-	// native capability the palette keeps the agent's /plan slash row unchanged.
+	// absorbed into it (typed /plan still executes through commands.execute).
+	// Without the native capability the palette keeps the agent's /plan slash
+	// row unchanged.
 	if c.hasSession && c.nativePlanModeAvailable() {
-		commands = append(commands, NewCommandItem(c.com.Styles, "plan_mode", "Plan Mode", "shift+tab", ActionTogglePlanMode{}).
-			WithAliases("plan", "planning").
-			WithDescription("Enter or leave plan mode"))
+		item := NewCommandItem(c.com.Styles, "plan_mode", "Plan Mode", "shift+tab", ActionTogglePlanMode{})
+		commands = append(commands, c.applyNativizedMetadata(item, nativizedCapabilityPlan, resolved,
+			[]string{"plan", "planning"}, "Enter or leave plan mode"))
 	}
 
 	commands = append(commands,
@@ -491,8 +498,20 @@ func (c *Commands) defaultCommands() []ListItem {
 		NewCommandItem(c.com.Styles, "switch_session", "Sessions", "ctrl+s", ActionOpenDialog{SessionsID}),
 		NewCommandItem(c.com.Styles, "switch_model", "Switch Model", "ctrl+l", ActionOpenDialog{ModelsID}),
 		NewCommandItem(c.com.Styles, "reasoning_effort", "Reasoning Effort", "", ActionOpenReasoningEffort{}).WithAliases("effort", "thinking", "reasoning"),
-		NewCommandItem(c.com.Styles, "permission", "Permission", "", ActionOpenDialog{DialogID: PermissionModeID}).WithAliases("permission", "permissions", "mode", "yolo", "sysadmin"),
+	)
+	permissionAliases := []string{"permission", "permissions", "mode", "yolo"}
+	if !c.sidebandPermissionPresetsAvailable() {
+		// Local mode picking still offers Sysadmin; with sideband presets the
+		// picker is canonical and full access is one preset, not a second
+		// local mode.
+		permissionAliases = append(permissionAliases, "sysadmin")
+	}
+	commands = append(commands, c.applyNativizedMetadata(
+		NewCommandItem(c.com.Styles, "permission", "Permission", "", ActionOpenDialog{DialogID: PermissionModeID}),
+		nativizedCapabilityPermission, resolved, permissionAliases, "",
+	))
 
+	commands = append(commands,
 		NewCommandItem(c.com.Styles, "mcp_config", "MCP Servers", "", ActionOpenDialog{DialogID: MCPConfigID}),
 		// Client-side commands over the ACP session the agent owns.
 		NewCommandItem(c.com.Styles, "copy_last_response", "Copy Last Response", "", ActionCopyLastResponse{}).WithAliases("copy"),
@@ -550,18 +569,21 @@ func (c *Commands) defaultCommands() []ListItem {
 	// implementation.
 	if c.windowWidth >= sidebarCompactModeBreakpoint {
 		commands = append(commands, NewCommandItem(c.com.Styles, "compact", "Compact Layout", "", ActionToggleCompactMode{}).
-			WithAliases("compact", "layout", "sidebar").
+			WithAliases("layout", "sidebar").
 			WithDescription("Toggle the compact chat layout"))
 	}
-	// Conversation compaction needs a session for the agent to compact.
+	// Conversation compaction needs a session for the agent to compact. Its
+	// slash alias/metadata are only merged when the native action can actually
+	// execute or insert a compact command; otherwise the /compact slash row
+	// stays visible as the fallback.
 	if c.hasSession {
-		commands = append(commands, NewCommandItem(c.com.Styles, "compact_conversation", "Compact Conversation", "", ActionCompactConversation{}).
-			WithAliases("conversation", "context", "summarize").
-			WithDescription("Ask the agent to compact this conversation"))
+		item := NewCommandItem(c.com.Styles, "compact_conversation", "Compact Conversation", "", ActionCompactConversation{})
+		commands = append(commands, c.applyNativizedMetadata(item, nativizedCapabilityCompact, resolved,
+			[]string{"conversation", "context", "summarize"}, "Ask the agent to compact this conversation"))
 		if workspace.GoalHostAvailable(c.com.Workspace) {
-			commands = append(commands, NewCommandItem(c.com.Styles, "goal", "Goal…", "", ActionOpenDialog{DialogID: GoalID}).
-				WithAliases("goal", "goals", "objective").
-				WithDescription("View, set, edit, pause, resume, complete, or clear this session's goal"))
+			goalItem := NewCommandItem(c.com.Styles, "goal", "Goal…", "", ActionOpenDialog{DialogID: GoalID})
+			commands = append(commands, c.applyNativizedMetadata(goalItem, nativizedCapabilityGoal, resolved,
+				[]string{"goal", "goals", "objective"}, "View, set, edit, pause, resume, complete, or clear this session's goal"))
 		}
 	}
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
@@ -595,10 +617,15 @@ func (c *Commands) defaultCommands() []ListItem {
 	notificationLabel := "Notification Style"
 	commands = append(commands, NewCommandItem(c.com.Styles, "select_notifications", notificationLabel, "", ActionOpenDialog{DialogID: NotificationsID}))
 
-	commands = append(
-		commands,
-		NewCommandItem(c.com.Styles, "toggle_yolo", "Toggle Yolo Mode", "alt+y", ActionToggleYoloMode{}),
-		NewCommandItem(c.com.Styles, "toggle_sysadmin", "Toggle Sysadmin Mode", "", ActionToggleSysadminMode{}),
+	commands = append(commands, NewCommandItem(c.com.Styles, "toggle_yolo", "Toggle Yolo Mode", "alt+y", ActionToggleYoloMode{}))
+	if !c.sidebandPermissionPresetsAvailable() {
+		// Sysadmin's "never ask, refuse nothing" semantics duplicate the
+		// sideband danger-full-access preset. When sideband presets own the
+		// policy, merge it into the Permission picker instead of exposing a
+		// second conflicting full-access action.
+		commands = append(commands, NewCommandItem(c.com.Styles, "toggle_sysadmin", "Toggle Sysadmin Mode", "", ActionToggleSysadminMode{}))
+	}
+	commands = append(commands,
 		NewCommandItem(c.com.Styles, "help", "Help", "ctrl+g", ActionToggleHelp{}).
 			WithAliases("shortcuts", "keys", "keyboard").
 			WithDescription("Open searchable shortcuts and commands"),
@@ -639,58 +666,28 @@ func (c *Commands) nativePlanModeAvailable() bool {
 	return ok && host.PlanModeAvailable()
 }
 
-// nativeCapabilityForAgentCommand maps stable sideband command descriptor
-// identities to the native capability that replaces their palette row. Extend
-// this table (never agent-name or plain command-name checks) when compact or
-// permission rows are nativized in later slices.
-func nativeCapabilityForAgentCommand(cmd workspace.AgentCommand) string {
-	identity := strings.TrimSpace(cmd.DefinitionID)
-	if identity == "" {
-		identity = strings.TrimSpace(cmd.Source)
-	}
-	switch identity {
-	case dshPlanModeDefinitionID:
-		return "plan"
-	default:
-		return ""
-	}
-}
-
-// hiddenByNativeCapability reports whether an agent-advertised slash row is
-// covered by a native palette entry. Hiding is presentation-only: typed slash
-// lines still execute through the sideband command host.
-func (c *Commands) hiddenByNativeCapability(cmd workspace.AgentCommand) bool {
-	switch nativeCapabilityForAgentCommand(cmd) {
-	case "plan":
-		return c.nativePlanModeAvailable()
-	default:
-		return false
-	}
-}
-
 // Refresh rebuilds the visible palette items from the current workspace
 // capabilities and cached metadata.
 func (c *Commands) Refresh() {
 	c.setCommandItems(c.selected)
 }
 
-// agentCommandItems builds the palette rows for the agent-advertised
-// commands. Plain agent commands share the unified row style with the rest of
-// the palette, so they carry no inner heading; skills (a flavor-declared
-// prefix) are the only agent subgroup, marked by a Skills heading. Only the
-// display name loses the prefix; the inserted text keeps the exact advertised
-// name, because the agent executes it.
-func (c *Commands) agentCommandItems() []*CommandItem {
+// agentCommandItems builds the palette rows for the remaining agent-advertised
+// commands. Agent commands absorbed by an available native binding are
+// skipped; their metadata was merged into the native entry instead. Plain
+// agent commands share the unified row style with the rest of the palette, so
+// they carry no inner heading; skills (a flavor-declared prefix) are the only
+// agent subgroup, marked by a Skills heading. Only the display name loses the
+// prefix; the inserted text keeps the exact advertised name, because the agent
+// executes it.
+func (c *Commands) agentCommandItems(resolved *nativizedCommandResolution) []*CommandItem {
 	items := make([]*CommandItem, 0, len(c.agentCommands))
 	group := ""
 	for _, cmd := range c.agentCommands {
 		if cmd.Name == "" {
 			continue
 		}
-		if c.hiddenByNativeCapability(cmd) {
-			continue
-		}
-		if c.nativizedCommands[strings.ToLower(strings.TrimSpace(cmd.Name))] {
+		if resolved != nil && resolved.consumed[cmd] {
 			continue
 		}
 		display := cmd.Name

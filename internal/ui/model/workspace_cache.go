@@ -225,17 +225,29 @@ func (m *UI) applyBusyState(msg busyStateMsg) []tea.Cmd {
 	}
 	prevBusy := m.isAgentBusy()
 	prevMode := m.permModeCached()
+	effectiveMode := msg.permMode
+	if current, _, _, ok := m.sidebandPermissionCurrent(); ok {
+		// Sideband presets own permission policy: derive the local
+		// badge/prompt from the preset state instead of the workspace's
+		// ACP permission mode.
+		effectiveMode = sidebandPermissionPresentationMode(current)
+		sessionID := msg.forSession
+		if sessionID == "" {
+			sessionID = m.currentSessionID()
+		}
+		m.rememberPermissionPreset(sessionID, current)
+	}
 	m.agentBusyCache.set(msg.agentBusy)
-	m.permModeCache.set(msg.permMode)
+	m.permModeCache.set(effectiveMode)
 	m.agentReady = msg.ready
 	m.agentModel = msg.model
 	modeChanged := m.followMainAgent(msg.model.Agent)
-	if prevMode != msg.permMode || modeChanged {
+	if prevMode != effectiveMode || modeChanged {
 		// A remote/async toggle changed the permission or input mode:
 		// update the editor prompt function so the prompt icon/style tracks
 		// the new mode. The cache is written above and the placeholder is
 		// refreshed by the Update tail.
-		m.setEditorPrompt(msg.permMode)
+		m.setEditorPrompt(effectiveMode)
 	}
 
 	var cmds []tea.Cmd

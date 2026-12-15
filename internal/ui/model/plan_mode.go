@@ -213,6 +213,7 @@ func (m *UI) refreshPlanPalette() {
 // is available: entering plan calls plan.set true, leaving plan calls
 // plan.set false and moves to the YOLO/code rung without touching ACP agents.
 func (m *UI) toggleNativePlanMode(host workspace.PlanModeHost) tea.Cmd {
+	m.syncSidebandPermissionPresentation()
 	sessionID := m.currentSessionID()
 	if sessionID == "" {
 		return util.ReportWarn("Open a session before switching to plan mode.")
@@ -221,6 +222,9 @@ func (m *UI) toggleNativePlanMode(host workspace.PlanModeHost) tea.Cmd {
 		return m.leaveNativePlanMode(host, sessionID)
 	}
 	if m.yoloActive() {
+		if m.sidebandPermissionPresetsActive() {
+			return m.toggleSidebandYoloPresetAndReport(sessionID, "input mode: code")
+		}
 		m.setYolo(false)
 		return util.ReportInfo("input mode: code")
 	}
@@ -229,11 +233,15 @@ func (m *UI) toggleNativePlanMode(host workspace.PlanModeHost) tea.Cmd {
 
 // leaveNativePlanMode exits DSH plan mode and lands on the same next rung as
 // the local Shift+Tab cycle: YOLO (or a carried sysadmin/yolo permission)
-// coding.
+// coding. With sideband presets the YOLO rung is the danger-full-access preset.
 func (m *UI) leaveNativePlanMode(host workspace.PlanModeHost, sessionID string) tea.Cmd {
+	m.syncSidebandPermissionPresentation()
 	targetPerm := m.permModeCached()
 	changePerm := false
-	if targetPerm == permission.PermissionModeNormal {
+	if m.sidebandPermissionPresetsActive() {
+		targetPerm = permission.PermissionModeYolo
+		changePerm = !m.sidebandYoloEnabled()
+	} else if targetPerm == permission.PermissionModeNormal {
 		targetPerm = permission.PermissionModeYolo
 		changePerm = true
 	}
@@ -246,6 +254,7 @@ func (m *UI) togglePlanModeAction() tea.Cmd {
 	if m.isAgentBusy() || m.modeSwitching {
 		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
 	}
+	m.syncSidebandPermissionPresentation()
 	host, ok := m.planModeHost()
 	if !ok {
 		return m.toggleInputMode()
@@ -307,14 +316,24 @@ func (m *UI) handleNativePlanSwitched(msg nativePlanSwitchedMsg) []tea.Cmd {
 	if m.session == nil || m.session.ID != msg.sessionID {
 		return nil
 	}
+	var cmds []tea.Cmd
+	sidebandPresetPending := false
 	if msg.changePerm {
-		m.setPermissionMode(msg.targetPerm)
+		if m.sidebandPermissionPresetsActive() {
+			// The YOLO rung is the DSH danger-full-access preset through
+			// permissions.set, never ACP session/set_mode.
+			cmds = append(cmds, m.setSidebandYoloPresetAndReport(msg.sessionID, true, "input mode: code"))
+			sidebandPresetPending = msg.targetPerm == permission.PermissionModeYolo
+		} else {
+			m.setPermissionMode(msg.targetPerm)
+		}
 	}
 	m.applyNativePlanState(msg.sessionID, msg.state)
-	var cmds []tea.Cmd
 	switch {
 	case m.mode == uiInputModePlan:
 		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypePlan, Msg: planModeBannerMsg}))
+	case sidebandPresetPending:
+		// The preset result announces the YOLO banner on success.
 	case msg.targetPerm == permission.PermissionModeSysadmin:
 		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeSysadmin, Msg: sysadminModeBannerMsg}))
 	case msg.targetPerm == permission.PermissionModeYolo:

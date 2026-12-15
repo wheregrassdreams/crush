@@ -90,7 +90,7 @@ func runUICommand(u *UI, cmd tea.Cmd) []tea.Msg {
 				continue
 			}
 			switch msg.(type) {
-			case nativePlanSwitchedMsg, modeSwitchedMsg, sidebandCommandResultMsg:
+			case nativePlanSwitchedMsg, modeSwitchedMsg, sidebandCommandResultMsg, permissionPresetSetMsg:
 				_, next := u.Update(msg)
 				feed(next)
 			}

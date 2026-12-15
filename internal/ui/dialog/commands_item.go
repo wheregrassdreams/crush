@@ -143,6 +143,20 @@ func (c *CommandItem) Shortcut() string {
 	return c.shortcut
 }
 
+// matchesAlias reports whether query equals one of the item's aliases. The
+// palette uses this to prefer an exact native alias over noisier fuzzy matches
+// (for example "compact" selecting Compact Conversation rather than Compact
+// Layout while both remain listed).
+func (c *CommandItem) matchesAlias(query string) bool {
+	for _, alias := range c.aliases {
+		if strings.EqualFold(strings.TrimSpace(alias), query) ||
+			strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(alias), "/"), strings.TrimPrefix(query, "/")) {
+			return true
+		}
+	}
+	return false
+}
+
 // InfoText implements infoColumnItem; the command shortcut is its only info,
 // so agent and client rows share the same info column. Badges are never
 // rendered.
