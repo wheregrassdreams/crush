@@ -56,9 +56,10 @@ func (m *UI) subagentsSection(width, maxItems int) (string, []sidebarSubagentRow
 		m.sidebarHoverSubagent = 0
 	}
 
+	now := m.now()
 	rows := make([]string, 0, len(m.sessionSubagents))
 	for i, subagent := range m.sessionSubagents {
-		rows = append(rows, subagentRow(t, subagent, width, i == hovered))
+		rows = append(rows, subagentRow(t, subagent, width, i == hovered, now))
 	}
 	title := common.Section(t, "Agents", width)
 	list := lipgloss.JoinVertical(lipgloss.Left, truncateRows(rows, maxItems, t.Files.TruncationHint)...)
@@ -93,7 +94,7 @@ func subagentVisibleCount(total, maxItems int) int {
 // elapsed clock is client-side: ACP carries no timestamps. When hovered, the
 // whole row gets the same full-width tint as a hovered modified-file row,
 // with stripped text so the layout and height do not change.
-func subagentRow(t *styles.Styles, subagent workspace.Subagent, width int, hovered bool) string {
+func subagentRow(t *styles.Styles, subagent workspace.Subagent, width int, hovered bool, now time.Time) string {
 	// The offline and needs-auth icon styles carry a preset glyph; the
 	// working style has none, so each is rendered the way it expects.
 	icon := t.Resource.OfflineIcon.String()
@@ -113,8 +114,8 @@ func subagentRow(t *styles.Styles, subagent workspace.Subagent, width int, hover
 	}
 
 	detail := subagentStateLabel(subagent.State)
-	if !subagent.StateSince.IsZero() {
-		detail += " · " + common.FormatDuration(time.Since(subagent.StateSince))
+	if elapsed := subagentElapsed(subagent, now); elapsed != "" {
+		detail += " · " + elapsed
 	}
 
 	// The title gets its own line: a narrow sidebar leaves too little of it
@@ -130,6 +131,19 @@ func subagentRow(t *styles.Styles, subagent workspace.Subagent, width int, hover
 		lines[i] = t.Files.Hovered.Width(width).Render(line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// subagentElapsed formats how long the child has been in its current state,
+// or "" when no state change time is known.
+func subagentElapsed(subagent workspace.Subagent, now time.Time) string {
+	if subagent.StateSince.IsZero() {
+		return ""
+	}
+	elapsed := now.Sub(subagent.StateSince)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return common.FormatDuration(elapsed)
 }
 
 // subagentOpenBlockReason explains why a child row cannot be opened, or

@@ -133,7 +133,7 @@ func (m *UI) jobsSection(width, maxItems int) (string, []sidebarJobRow) {
 		m.sidebarHoverJob = 0
 	}
 
-	now := time.Now()
+	now := m.now()
 	rows := make([]string, 0, len(m.sessionJobs))
 	for i, job := range m.sessionJobs {
 		rows = append(rows, jobSidebarRow(t, job, width, i == hovered, now))

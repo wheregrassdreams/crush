@@ -617,8 +617,18 @@ type UI struct {
 	attachmentsHoverPoint image.Point
 	attachmentsHoverSet   bool
 
-	// animClock drives every spinner, in the transcript and the chrome.
+	// animClock drives every spinner, in the transcript and the chrome,
+	// and all live elapsed timers shown in the chrome.
 	animClock animClock
+	// chromeTimerSig is the rendered chrome timer text of the last drawn
+	// frame or accepted tick. Ticks only invalidate the frame cache when
+	// this signature changes, so sub-second spinner ticks do not repaint
+	// 1-second timers unnecessarily.
+	chromeTimerSig string
+	// frameNow freezes the timer clock for one Draw pass so every timer
+	// painted in the frame and the baseline signature agree on the time.
+	frameNow    time.Time
+	frameNowSet bool
 
 	// gitBranch is the workspace's checked-out branch as of the last poll,
 	// empty when there is none to show. Reading it costs a file read
@@ -961,8 +971,22 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Update has many early returns; a deferred refresh keeps the bang
 	// risk strip in step with the editor after every one of them.
 	defer m.refreshBangRisk()
+	// Early returns bypass the tail below, which re-arms the shared clock.
+	// They can still close a dialog, hide a session, or clear the live
+	// timers, so stop a now-idle clock here without injecting a command
+	// into callers' specific command streams.
+	finalized := false
+	defer func() {
+		if finalized {
+			return
+		}
+		if !m.animatingNeeded() {
+			m.animClock.stop()
+		}
+	}()
 	var cmds []tea.Cmd
 	m.beginFrameUpdate()
+	m.syncClock()
 	// Update terminal capabilities
 	m.caps.Update(msg)
 	if m.chat != nil && m.syncImageSupport() {
@@ -2090,10 +2114,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sidebarScrollbarHideArmed = m.sidebarScrollbarSeq
 			cmds = append(cmds, sidebarScrollbarHideCmd(m.sidebarScrollbarSeq))
 		}
+	} else {
+		m.animClock.stop()
 	}
 	if cmd := m.endFrameUpdate(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
+	finalized = true
 	return m, tea.Batch(cmds...)
 }
 
@@ -2202,30 +2229,58 @@ func (m *UI) chatItemOptions() chat.ItemOptions {
 	return chat.ItemOptions{ImageSupport: &m.imageSupport}
 }
 
-// ensureAnimating arms the shared clock while a visible transcript item is
-// spinning or a subagent is running, whose spinners live in the chrome.
-func (m *UI) ensureAnimating() tea.Cmd {
-	return m.animClock.ensure(func() bool {
-		return m.chat.hasVisibleAnimation()
-	})
+// animatingNeeded reports whether any spinner or live chrome timer needs the
+// shared clock in the current UI state.
+func (m *UI) animatingNeeded() bool {
+	if m.state != uiChat {
+		return false
+	}
+	if !m.animClock.frozen && m.chat != nil && m.chat.hasVisibleAnimation() {
+		return true
+	}
+	return m.chromeTimersLive(m.now())
 }
 
-// handleAnimTick advances every visible spinner by one frame. A tick that
-// changed nothing visible is scroll-only so the frame cache survives; one
-// that did keeps the view pinned to the bottom while following, since
-// animated items can change height. The Update tail re-arms the clock.
+// ensureAnimating arms the shared clock while a visible transcript spinner
+// or a live chrome elapsed timer (jobs/subagent rows, open Job Output
+// dialog) needs ticks. The clock is frozen only for ghost transcript
+// spinners, never for chrome timers.
+func (m *UI) ensureAnimating() tea.Cmd {
+	m.syncClock()
+	spinner := false
+	if m.chat != nil {
+		spinner = m.chat.hasVisibleAnimation()
+	}
+	chrome := m.chromeTimersLive(m.now())
+	return m.animClock.ensure(spinner, chrome)
+}
+
+// handleAnimTick advances every visible spinner by one frame and refreshes
+// chrome timers when their displayed second changed. A tick that changed
+// nothing visible is scroll-only so the frame cache survives; one that did
+// keeps the view pinned to the bottom while following, since animated items
+// can change height, and drops memoized frames so the chrome repaints. The
+// Update tail re-arms the clock.
 func (m *UI) handleAnimTick(msg animTickMsg) {
 	if !m.animClock.accept(msg) || m.state != uiChat {
 		m.markScrollOnly()
 		return
 	}
-	if !m.chat.advanceVisible() {
+	changed := false
+	if !m.animClock.frozen && m.chat != nil && m.chat.advanceVisible() {
+		changed = true
+		if m.chat.Follow() {
+			m.chat.ScrollToBottom()
+		}
+	}
+	if sig := m.chromeTimerSignature(m.now()); sig != m.chromeTimerSig {
+		m.chromeTimerSig = sig
+		m.invalidateFrames()
+		changed = true
+	}
+	if !changed {
 		// Nothing moved on screen, so the frame can be reused.
 		m.markScrollOnly()
-		return
-	}
-	if m.chat.Follow() {
-		m.chat.ScrollToBottom()
 	}
 }
 
@@ -3725,6 +3780,13 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 
 // Draw implements [uv.Drawable] and draws the UI model.
 func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
+	m.syncClock()
+	m.frameNow = m.animClock.clock()
+	m.frameNowSet = true
+	defer func() {
+		m.chromeTimerSig = m.chromeTimerSignature(m.frameNow)
+		m.frameNowSet = false
+	}()
 	layout := m.generateLayout(area.Dx(), area.Dy())
 
 	if m.layout != layout {

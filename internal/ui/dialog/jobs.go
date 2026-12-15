@@ -330,7 +330,7 @@ func (d *JobOutput) statusText() string {
 	if d.job.Progress != "" {
 		status += " · " + d.job.Progress
 	}
-	if elapsed := jobDialogElapsed(d.job, time.Now()); elapsed != "" {
+	if elapsed := jobDialogElapsed(d.job, d.com.Now()); elapsed != "" {
 		status += " · " + elapsed
 	}
 	if d.job.Detail != "" {
@@ -374,6 +374,23 @@ func jobDialogStateLabel(status workspace.JobStatus) string {
 	default:
 		return "unknown"
 	}
+}
+
+// LiveElapsed returns the live elapsed label and whether it changes with
+// wall time (a running or stopping job with a start time and no finish
+// stamp). Static jobs return false even when they show an elapsed value.
+func (d *JobOutput) LiveElapsed(now time.Time) (string, bool) {
+	if !jobDialogTimerLive(d.job) {
+		return "", false
+	}
+	return jobDialogElapsed(d.job, now), true
+}
+
+func jobDialogTimerLive(job workspace.BackgroundJob) bool {
+	if job.StartedAt.IsZero() || !job.FinishedAt.IsZero() {
+		return false
+	}
+	return job.Status == workspace.JobStatusRunning || job.Status == workspace.JobStatusStopping
 }
 
 func jobDialogElapsed(job workspace.BackgroundJob, now time.Time) string {

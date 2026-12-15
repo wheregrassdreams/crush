@@ -16,43 +16,60 @@ type animTickMsg struct{ gen uint64 }
 // Generous enough that a slow frame never trips it.
 const animClockLostAfter = 2 * time.Second
 
-// animClock drives every spinner in the UI, in the transcript or the chrome.
-// There is at most one tick outstanding: a tick carrying an older generation
-// belongs to a superseded clock and is ignored, so a delayed tick can never
-// run alongside its replacement. The zero value is a stopped, unfrozen clock.
+// chromeTickInterval is the cadence used while only low-frequency chrome
+// timers (job and subagent elapsed labels, an open Job Output dialog) are
+// live and no transcript spinner needs frames. The spinner interval is used
+// whenever a live spinner is visible; chrome timers ride along on those
+// frames and only invalidate the frame cache when their displayed second
+// changes.
+const chromeTickInterval = time.Second
+
+// animClock drives every spinner in the UI, in the transcript or the chrome,
+// and every live elapsed timer shown in the chrome. There is at most one tick
+// outstanding: a tick carrying an older generation belongs to a superseded
+// clock and is ignored, so a delayed tick can never run alongside its
+// replacement. The zero value is a stopped, unfrozen clock.
 type animClock struct {
-	// frozen keeps ghost spinners still: a reloaded session whose agent is
-	// idle may hold an assistant message that never got a Finish part.
+	// frozen keeps ghost transcript spinners still: a reloaded session whose
+	// agent is idle may hold an assistant message that never got a Finish
+	// part. It never suppresses chrome timers.
 	frozen bool
 
 	running bool
-	gen     uint64
-	armedAt time.Time
+	// spinArmed records whether the outstanding tick uses the fast spinner
+	// cadence. ensure re-arms when the cadence changes (for example when a
+	// spinner appears while only a slow chrome timer was ticking).
+	spinArmed bool
+	gen       uint64
+	armedAt   time.Time
 	// now is an injectable clock for tests (nil == real time).
 	now func() time.Time
 }
 
-// ensure arms the clock if no tick is outstanding and wanted reports
-// something to animate. wanted is only consulted when a tick could be armed,
-// so the per-update cost of an already running clock stays constant. It is
-// the only place a tick is armed.
-func (c *animClock) ensure(wanted func() bool) tea.Cmd {
-	if c.frozen {
-		c.running = false
+// ensure arms the clock when a visible transcript spinner or a live chrome
+// timer needs ticks. The clock has one tick chain: the fast spinner interval
+// wins while a spinner is needed, otherwise slow chrome ticks are used.
+func (c *animClock) ensure(spinner, chrome bool) tea.Cmd {
+	wantSpin := spinner && !c.frozen
+	wantChrome := chrome
+	if !wantSpin && !wantChrome {
+		c.stop()
 		return nil
 	}
-	if c.running && c.clock().Sub(c.armedAt) < animClockLostAfter {
-		return nil
-	}
-	if !wanted() {
-		c.running = false
+	now := c.clock()
+	if c.running && c.spinArmed == wantSpin && now.Sub(c.armedAt) < animClockLostAfter {
 		return nil
 	}
 	c.running = true
-	c.armedAt = c.clock()
+	c.spinArmed = wantSpin
+	c.armedAt = now
 	c.gen++
 	gen := c.gen
-	return tea.Tick(anim.FrameInterval(), func(time.Time) tea.Msg {
+	interval := chromeTickInterval
+	if wantSpin {
+		interval = anim.FrameInterval()
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg {
 		return animTickMsg{gen: gen}
 	})
 }
@@ -65,6 +82,16 @@ func (c *animClock) accept(msg animTickMsg) bool {
 	}
 	c.running = false
 	return true
+}
+
+// stop disarms the clock and invalidates any tick already in flight.
+func (c *animClock) stop() {
+	c.spinArmed = false
+	if !c.running {
+		return
+	}
+	c.running = false
+	c.gen++
 }
 
 func (c *animClock) clock() time.Time {

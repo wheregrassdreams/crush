@@ -106,7 +106,10 @@ func (s *SessionItem) Cursor() *tea.Cursor {
 // unknown timestamp is hidden instead of formatted: the zero Unix time would
 // otherwise render as "1970" or "56 years ago". The picker only lists
 // sessions from this workspace, so the cwd is not repeated on every row. A
-// row the agent cannot reopen is marked unavailable.
+// row the agent cannot reopen is marked unavailable. Relative timestamps are
+// intentionally refreshed only when the row version changes (open, list
+// reload, rename, search) rather than by a chrome timer: they are coarse
+// historical labels, not active elapsed timers.
 func (s *SessionItem) InfoText() string {
 	parts := make([]string, 0, 2)
 	if s.resumeReason != "" {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/clipboard"
@@ -145,6 +146,19 @@ func IsAudioPath(path string) bool {
 type Common struct {
 	Workspace workspace.Workspace
 	Styles    *styles.Styles
+
+	// Clock is the injectable time source for live timers drawn by
+	// components that only receive Common. Nil uses time.Now.
+	Clock func() time.Time
+}
+
+// Now returns the current time from the configured clock, or time.Now when
+// no clock is set.
+func (c *Common) Now() time.Time {
+	if c != nil && c.Clock != nil {
+		return c.Clock()
+	}
+	return time.Now()
 }
 
 // Config returns the pure-data configuration associated with this [Common] instance.
