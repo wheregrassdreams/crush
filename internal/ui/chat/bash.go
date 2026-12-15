@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	tools "github.com/charmbracelet/crush/internal/toolmeta"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -75,8 +76,9 @@ func (b *BashToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 	if opts.Compact {
 		cmd = singleLine(cmd)
 	}
-	cmd = strings.ReplaceAll(cmd, "\t", "    ")
-	cmd = common.StripBashDisplayPrefix(cmd, b.workingDir)
+	displayCmd := strings.ReplaceAll(cmd, "\t", "    ")
+	displayCmd = common.StripBashDisplayPrefix(displayCmd, b.workingDir)
+	cmd = displayCmd
 	if highlighted, err := common.SyntaxHighlightLexerName(sty, cmd, "bash", nil); err == nil {
 		cmd = highlighted
 	}
@@ -94,9 +96,18 @@ func (b *BashToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 		options = append(options, "took", common.FormatDuration(opts.Elapsed))
 	}
 
-	header := bashHeader(sty, opts, cappedWidth, params.Description, cmd, options)
+	header, layout := bashHeader(sty, opts, cappedWidth, params.Description, cmd, options)
 	if opts.Compact {
 		return header
+	}
+	if displayCmd != "" {
+		opts.setSourceMap(func() *sourcemap.Map {
+			mapped := common.BuildWrappedSourceMap(layout.rows, displayCmd, layout.prefixes)
+			if mapped == nil {
+				return nil
+			}
+			return mapped.WithOffset(layout.rowOffset)
+		})
 	}
 
 	if live, ok := toolLiveOutputContent(sty, opts, cappedWidth); ok {
@@ -124,9 +135,18 @@ func (b *BashToolRenderContext) RenderTool(sty *styles.Styles, width int, opts *
 	return joinToolParts(header, body)
 }
 
+// bashCommandLayout describes where the command rows sit in the rendered card
+// and which synthetic prefix each row carries, so partial selection copy can
+// map those rows back to the unwrapped command source.
+type bashCommandLayout struct {
+	rows      []string
+	prefixes  []string
+	rowOffset int
+}
+
 // bashHeader leads with the model's description, when there is one, and puts
 // the command below it. The command always wraps and is never truncated.
-func bashHeader(sty *styles.Styles, opts *ToolRenderOpts, width int, description, cmd string, options []string) string {
+func bashHeader(sty *styles.Styles, opts *ToolRenderOpts, width int, description, cmd string, options []string) (string, bashCommandLayout) {
 	description = strings.ReplaceAll(strings.TrimSpace(description), "\t", "    ")
 	showDescription := description != "" && !opts.Compact
 
@@ -140,13 +160,36 @@ func bashHeader(sty *styles.Styles, opts *ToolRenderOpts, width int, description
 		lead, leadOpts = sty.Tool.Description.Render(description), opts
 	}
 
+	prefix := toolHeaderPrefix(sty, opts.Status, "Bash", opts)
+	prefixWidth := lipgloss.Width(prefix)
 	header := toolHeader(sty, opts.Status, "Bash", width, leadOpts, append([]string{lead}, options...)...)
 	if !showDescription {
-		return header
+		rows := strings.Split(header, "\n")
+		prefixes := make([]string, len(rows))
+		if len(rows) > 0 {
+			prefixes[0] = ansi.Strip(prefix)
+		}
+		cont := strings.Repeat(" ", prefixWidth)
+		for i := 1; i < len(rows); i++ {
+			prefixes[i] = cont
+		}
+		return header, bashCommandLayout{rows: rows, prefixes: prefixes}
 	}
 	// The command sits below the description, in the output's column.
 	indent := toolBodyLeftPaddingTotal
-	return header + "\n\n" + indentLines(toolParamList(sty, []string{cmd}, width-indent, &cmdOpts), indent)
+	cmdBlock := indentLines(toolParamList(sty, []string{cmd}, width-indent, &cmdOpts), indent)
+	rows := strings.Split(cmdBlock, "\n")
+	prefixes := make([]string, len(rows))
+	indentStr := strings.Repeat(" ", indent)
+	for i := range prefixes {
+		prefixes[i] = indentStr
+	}
+	rowOffset := lipgloss.Height(header) + 1 // One blank separator row.
+	return header + "\n\n" + cmdBlock, bashCommandLayout{
+		rows:      rows,
+		prefixes:  prefixes,
+		rowOffset: rowOffset,
+	}
 }
 
 // singleLine joins a multi-line command onto one line, dropping each

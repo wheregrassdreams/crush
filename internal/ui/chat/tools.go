@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -148,6 +149,9 @@ type ToolRenderOpts struct {
 	// hint. The item resets it before each render, so a stale flag from
 	// a different width cannot keep a card expandable.
 	MarkTruncated func()
+	// sourceMapFn, when set by a renderer, lazily builds the row-to-source
+	// mapping for this render when a selection needs exact source spans.
+	sourceMapFn func() *sourcemap.Map
 }
 
 // noteTruncated records that the current render hid content. It is a
@@ -156,6 +160,14 @@ type ToolRenderOpts struct {
 func (o *ToolRenderOpts) noteTruncated() {
 	if o != nil && o.MarkTruncated != nil {
 		o.MarkTruncated()
+	}
+}
+
+// setSourceMap records a lazy builder for the current render's row-to-source
+// mapping. The item invokes it at most once, when a selection begins.
+func (o *ToolRenderOpts) setSourceMap(fn func() *sourcemap.Map) {
+	if o != nil {
+		o.sourceMapFn = fn
 	}
 }
 
@@ -233,6 +245,10 @@ type baseToolMessageItem struct {
 	// tooltip. It is computed once per tool call and invalidated when the
 	// call changes.
 	hoverSummary *toolHoverSummary
+	// sourceMapFn is the lazy row-to-source mapper registered by the last
+	// render, and sourceMap caches its result for that render.
+	sourceMapFn func() *sourcemap.Map
+	sourceMap   *sourcemap.Map
 }
 
 // toolHoverSummary is the cached, layout-independent description of a tool
@@ -434,6 +450,35 @@ func (t *baseToolMessageItem) RawRender(width int) string {
 	return t.renderHighlighted(content, toolItemWidth, height)
 }
 
+// clearCache drops the cached render and the source map built from it.
+func (t *baseToolMessageItem) clearCache() {
+	t.cachedMessageItem.clearCache()
+	t.sourceMap = nil
+	t.sourceMapFn = nil
+}
+
+// SelectionSourceMap implements [SelectionSourceMapper]. Tool renderers that
+// know how their rows map to source (the Bash command region) register a
+// lazy mapper; rows they leave uncovered stay unmapped and selections
+// touching them fall back to the rendered-row heuristic.
+func (t *baseToolMessageItem) SelectionSourceMap() *sourcemap.Map {
+	if t == nil || t.sourceMapFn == nil {
+		return nil
+	}
+	if t.sourceMap != nil {
+		return t.sourceMap
+	}
+	mapped := t.sourceMapFn()
+	if mapped == nil {
+		return nil
+	}
+	for len(mapped.Lines) < t.height {
+		mapped.Lines = append(mapped.Lines, sourcemap.Line{Kind: sourcemap.Unmapped})
+	}
+	t.sourceMap = mapped
+	return mapped
+}
+
 // renderTool renders the call with its tool's renderer, except a call that
 // failed before any input was written: its renderer would only say the
 // input is invalid, so it gets its name and the real error instead.
@@ -441,6 +486,8 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 	// The flag describes this render only; reset it before the renderer
 	// runs so a wider layout that no longer truncates clears it.
 	t.truncated = false
+	t.sourceMap = nil
+	t.sourceMapFn = nil
 	opts := &ToolRenderOpts{
 		ToolCall:        t.toolCall,
 		Result:          t.result,
@@ -462,7 +509,9 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		}
 		return joinToolParts(header, toolErrorBlock(t.sty, t.result, width, opts))
 	}
-	return t.toolRenderer.RenderTool(t.sty, width, opts)
+	content := t.toolRenderer.RenderTool(t.sty, width, opts)
+	t.sourceMapFn = opts.sourceMapFn
+	return content
 }
 
 // Render renders the tool message item at the given width.

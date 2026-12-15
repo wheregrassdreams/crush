@@ -176,6 +176,36 @@ func TestBuildPlainSourceMap(t *testing.T) {
 	require.Equal(t, source, joined)
 }
 
+func TestBuildWrappedSourceMap(t *testing.T) {
+	t.Parallel()
+
+	source := `curl -sL "https://example.com/api-reference.md" | grep x`
+	rows := []string{
+		`✓ Bash curl -sL "https://example.com/api-`,
+		`       reference.md" | grep x`,
+	}
+	prefixes := []string{"✓ Bash ", "       "}
+	m := BuildWrappedSourceMap(rows, source, prefixes)
+	require.NotNil(t, m)
+
+	joined, ok := sourcemap.JoinRows(mapRows(strings.Join(rows, "\n")), m.Lines, source)
+	require.True(t, ok)
+	require.Equal(t, source, joined)
+}
+
+func TestBuildWrappedSourceMapSyntheticSuffix(t *testing.T) {
+	t.Parallel()
+
+	source := "echo hi"
+	rows := []string{"✓ Bash echo hi (cwd=sub)"}
+	m := BuildWrappedSourceMap(rows, source, []string{"✓ Bash "})
+	require.NotNil(t, m)
+
+	joined, ok := sourcemap.JoinRows(mapRows(rows[0]), m.Lines, source)
+	require.True(t, ok)
+	require.Equal(t, source, joined)
+}
+
 func TestBuildMarkdownSourceMapHeadings(t *testing.T) {
 	t.Parallel()
 

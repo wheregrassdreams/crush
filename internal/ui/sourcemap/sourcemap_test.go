@@ -147,6 +147,52 @@ func TestJoinRowsSyntheticPrefix(t *testing.T) {
 	require.Equal(t, "• first item that wraps", got)
 }
 
+func TestJoinRowsTrimSynthetic(t *testing.T) {
+	t.Parallel()
+
+	source := "echo hi"
+	lines := []Line{{
+		Kind:          Content,
+		Flow:          0,
+		TrimSynthetic: true,
+		Runs: []Run{
+			{Text: "$ ", Synthetic: true},
+			mapped("echo hi", 0, 7),
+			{Text: " (cwd=sub)", Synthetic: true},
+		},
+	}}
+
+	got, ok := JoinRows([]string{"$ echo hi (cwd=sub)"}, lines, source)
+	require.True(t, ok)
+	require.Equal(t, "echo hi", got)
+}
+
+func TestJoinRowsPreserveWrapGap(t *testing.T) {
+	t.Parallel()
+
+	source := "echo    a     b"
+	lines := []Line{
+		{
+			Kind: Content, Flow: 0, TrimSynthetic: true, PreserveWrapGap: true,
+			Runs: []Run{
+				{Text: "$ ", Synthetic: true},
+				mapped("echo    a", 0, 9),
+			},
+		},
+		{
+			Kind: Content, Flow: 0, TrimSynthetic: true, PreserveWrapGap: true,
+			Runs: []Run{
+				{Text: "$ ", Synthetic: true},
+				mapped("b", 14, 15),
+			},
+		},
+	}
+
+	got, ok := JoinRows([]string{"$ echo    a", "$ b"}, lines, source)
+	require.True(t, ok)
+	require.Equal(t, source, got)
+}
+
 func TestLineOffsetAt(t *testing.T) {
 	t.Parallel()
 

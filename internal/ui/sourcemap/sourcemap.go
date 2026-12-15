@@ -70,6 +70,16 @@ type Line struct {
 	Flow int
 	// Runs are the ordered pieces of the row's visible text.
 	Runs []Run
+	// TrimSynthetic, when set, tells JoinRows to drop the row's leading and
+	// trailing synthetic runs from the copied row text. Renderers that add
+	// decoration around source-backed text (tool header prefixes, hanging
+	// indents, rendered options) set it so a partial copy reproduces the
+	// source without the decoration.
+	TrimSynthetic bool
+	// PreserveWrapGap, when set, tells JoinRows to reproduce the exact
+	// source whitespace between two rows of the same flow instead of a
+	// single space, so repeated spaces at a wrap boundary survive.
+	PreserveWrapGap bool
 }
 
 // Text returns the row's visible text as recorded by its runs.
@@ -229,7 +239,11 @@ func JoinRows(rows []string, lines []Line, source string) (string, bool) {
 			if _, ok := line.First(); !ok {
 				return "", false
 			}
-			kept = append(kept, keptRow{text: row, line: line})
+			text := row
+			if line.TrimSynthetic {
+				text = trimSyntheticRuns(text, line.Runs)
+			}
+			kept = append(kept, keptRow{text: text, line: line})
 		default:
 			return "", false
 		}
@@ -249,7 +263,9 @@ func JoinRows(rows []string, lines []Line, source string) (string, bool) {
 		prevEnd, _ := prev.line.Last()
 		nextStart, _ := k.line.First()
 		if prev.line.Flow == k.line.Flow {
-			if hasSpaceBetween(source, prevEnd, nextStart) {
+			if prev.line.PreserveWrapGap || k.line.PreserveWrapGap {
+				sb.WriteString(wrapGap(source, prevEnd, nextStart))
+			} else if hasSpaceBetween(source, prevEnd, nextStart) {
 				sb.WriteString(" ")
 			}
 			sb.WriteString(strings.TrimRight(strings.TrimLeft(k.text, " "), " "))
@@ -260,6 +276,64 @@ func JoinRows(rows []string, lines []Line, source string) (string, bool) {
 	}
 
 	return strings.TrimSpace(sb.String()), true
+}
+
+// trimSyntheticRuns removes the leading and trailing synthetic runs recorded
+// for a row from its extracted text.
+func trimSyntheticRuns(row string, runs []Run) string {
+	first, last := -1, -1
+	for i, r := range runs {
+		if !r.Synthetic && r.Source.Valid() {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return row
+	}
+	var prefix, suffix strings.Builder
+	for _, r := range runs[:first] {
+		if r.Synthetic {
+			prefix.WriteString(r.Text)
+		}
+	}
+	for _, r := range runs[last+1:] {
+		if r.Synthetic {
+			suffix.WriteString(r.Text)
+		}
+	}
+	if p := prefix.String(); p != "" && strings.HasPrefix(row, p) {
+		row = row[len(p):]
+	}
+	if s := suffix.String(); s != "" {
+		trimmed := strings.TrimRight(row, " ")
+		if strings.HasSuffix(trimmed, s) {
+			row = trimmed[:len(trimmed)-len(s)]
+		}
+	}
+	return row
+}
+
+// wrapGap returns the source whitespace between two wrapped rows of the same
+// flow. Newlines are not expected inside a flow; if one appears, fall back to
+// the single-space rule.
+func wrapGap(source string, a, b Span) string {
+	if a.End < 0 || b.Start > len(source) || a.End >= b.Start {
+		return ""
+	}
+	gap := source[a.End:b.Start]
+	if gap == "" {
+		return ""
+	}
+	if strings.ContainsAny(gap, "\n\r") {
+		return " "
+	}
+	if strings.TrimSpace(gap) == "" {
+		return gap
+	}
+	return " "
 }
 
 // hasSpaceBetween reports whether the source between two spans contains

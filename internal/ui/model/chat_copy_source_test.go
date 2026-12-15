@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/list"
+	"github.com/charmbracelet/crush/internal/ui/sourcemap"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -90,6 +92,46 @@ func userItem(t *testing.T, text string) chat.MessageItem {
 		Role:  message.User,
 		Parts: []message.ContentPart{message.TextContent{Text: text}},
 	}, nil)
+}
+
+// bashItem builds a finished Bash tool item carrying command and description.
+func bashItem(t *testing.T, command, description string) chat.MessageItem {
+	t.Helper()
+	input, err := json.Marshal(map[string]string{
+		"command":     command,
+		"description": description,
+	})
+	require.NoError(t, err)
+	return chat.NewBashToolMessageItem(newTestUI().com.Styles, message.ToolCall{
+		ID:       "bash-copy",
+		Name:     "bash",
+		Input:    string(input),
+		Finished: true,
+	}, &message.ToolResult{
+		ToolCallID: "bash-copy",
+		Name:       "bash",
+		Content:    "out line",
+	}, false, "")
+}
+
+// bashCommandRange returns the first and last mapped command rows of a Bash
+// item. The item must have rendered at least once.
+func bashCommandRange(t *testing.T, item chat.MessageItem) (int, int) {
+	t.Helper()
+	m := chat.SelectionSourceMapFor(item)
+	require.NotNil(t, m, "bash item must expose a command source map")
+	first, last := -1, -1
+	for i, line := range m.Lines {
+		if line.Kind != sourcemap.Content {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		last = i
+	}
+	require.GreaterOrEqual(t, first, 0, "bash map must cover the command")
+	return first, last
 }
 
 // TestChatHighlightContentWholeAssistantItemCopiesSource pins that selecting a
@@ -341,5 +383,140 @@ func TestChatHighlightContentNoANSIOrCorruption(t *testing.T) {
 	copied := c.HighlightContent()
 	require.NotContains(t, copied, "\x1b")
 	require.NotContains(t, copied, "︎")
+	require.NotContains(t, copied, "\u00a0")
+}
+
+// TestChatHighlightContentBashWrappedCommand is the reported symptom:
+// selecting the wrapped rows of a long Bash command must copy the unwrapped
+// command, with no newline inserted at the layout boundary.
+func TestChatHighlightContentBashWrappedCommand(t *testing.T) {
+	t.Parallel()
+
+	source := `curl -sL --max-time 30 "https://docs.blinko.space/en/plugins/api-reference.md" | grep -i something with words`
+	for _, description := range []string{"", "fetch docs"} {
+		t.Run("desc="+description, func(t *testing.T) {
+			item := bashItem(t, source, description)
+			c := newCopyChat(t, item, 60, 30)
+			renderedRows(item, c.list.Width())
+			first, last := bashCommandRange(t, item)
+			require.Greater(t, last, first, "command must wrap at this width")
+
+			selectContentRange(t, c, item, first, 0, last, c.list.Width()-1)
+			copied := c.HighlightContent()
+			require.Equal(t, source, copied)
+			require.NotContains(t, copied, "\n")
+		})
+	}
+}
+
+// TestChatHighlightContentBashMultiline verifies real newlines, blank lines,
+// repeated spaces, and quotes survive a partial Bash command copy.
+func TestChatHighlightContentBashMultiline(t *testing.T) {
+	t.Parallel()
+
+	source := "if true; then\n  echo    \"a  b\"\n\n  echo done\nfi"
+	item := bashItem(t, source, "")
+	c := newCopyChat(t, item, 40, 30)
+	renderedRows(item, c.list.Width())
+	first, last := bashCommandRange(t, item)
+	require.Greater(t, last, first)
+
+	selectContentRange(t, c, item, first, 0, last, c.list.Width()-1)
+	copied := c.HighlightContent()
+	require.Equal(t, source, copied)
+	require.Contains(t, copied, "\n\n", "blank command line must survive")
+	require.Contains(t, copied, "echo    \"a  b\"")
+}
+
+// TestChatHighlightContentBashPartialColumns verifies a selection starting
+// and ending mid-row maps the selected columns to the wrapped command source.
+func TestChatHighlightContentBashPartialColumns(t *testing.T) {
+	t.Parallel()
+
+	source := `curl -sL --max-time 30 "https://docs.blinko.space/en/plugins/api-reference.md" | grep -i something with words`
+	item := bashItem(t, source, "")
+	c := newCopyChat(t, item, 60, 30)
+	rows := renderedRows(item, c.list.Width())
+	first, last := bashCommandRange(t, item)
+	require.GreaterOrEqual(t, last, first+2, "command must wrap onto at least three rows")
+
+	startRow := first + 1
+	startCol := strings.Index(rows[startRow], `"https`)
+	require.GreaterOrEqual(t, startCol, 0)
+	endCol := strings.Index(rows[last], " |")
+	require.Greater(t, endCol, 0)
+
+	selectContentRange(t, c, item, startRow, startCol, last, endCol)
+	copied := c.HighlightContent()
+	require.Equal(t, `"https://docs.blinko.space/en/plugins/api-reference.md"`, copied)
+	require.NotContains(t, copied, "\n")
+}
+
+// TestChatHighlightContentBashUnmappedFallback verifies a selection touching
+// header or body rows keeps the rendered-row heuristic instead of mis-mapping.
+func TestChatHighlightContentBashUnmappedFallback(t *testing.T) {
+	t.Parallel()
+
+	source := `curl -sL --max-time 30 "https://docs.blinko.space/en/plugins/api-reference.md" | grep -i something`
+	item := bashItem(t, source, "fetch docs")
+	c := newCopyChat(t, item, 60, 30)
+	rows := renderedRows(item, c.list.Width())
+	first, last := bashCommandRange(t, item)
+	_, bodyLast := contentBounds(rows)
+	require.Greater(t, last, first)
+	require.Greater(t, bodyLast, last, "card must have an output body below the command")
+
+	fallback := func() string {
+		rendered := item.RawRender(c.list.Width())
+		hi := item.(list.Highlightable)
+		startLine, startCol, endLine, endCol := hi.Highlight()
+		return strings.TrimSpace(list.HighlightContent(
+			rendered,
+			uv.Rect(0, 0, c.list.Width(), lipgloss.Height(rendered)),
+			startLine, startCol, endLine, endCol,
+		))
+	}
+
+	selectContentRange(t, c, item, 0, 0, last, c.list.Width()-1)
+	copied := c.HighlightContent()
+	require.Equal(t, fallback(), copied)
+	require.Contains(t, copied, "Bash")
+
+	selectContentRange(t, c, item, first, 0, bodyLast, c.list.Width()-1)
+	copied = c.HighlightContent()
+	require.Equal(t, fallback(), copied)
+	require.Contains(t, copied, "out line")
+}
+
+// TestChatHighlightContentWholeBashItemCopiesBlock verifies whole-card copy
+// still uses the item's BlockText source.
+func TestChatHighlightContentWholeBashItemCopiesBlock(t *testing.T) {
+	t.Parallel()
+
+	source := `curl -sL --max-time 30 "https://docs.blinko.space/en/plugins/api-reference.md" | grep -i something`
+	item := bashItem(t, source, "fetch docs")
+	c := newCopyChat(t, item, 60, 30)
+	selectContentRange(t, c, item, 0, 0, -1, -1)
+
+	text, ok := chat.BlockText(item)
+	require.True(t, ok)
+	require.Equal(t, text, c.HighlightContent())
+	require.Contains(t, text, "## Bash Tool Call")
+}
+
+// TestChatHighlightContentBashNoANSIOrCorruption verifies a mapped partial
+// copy of a wrapped Bash command never leaks escape sequences or padding.
+func TestChatHighlightContentBashNoANSIOrCorruption(t *testing.T) {
+	t.Parallel()
+
+	source := `printf 'a  b   "c"' && echo "done"`
+	item := bashItem(t, source, "")
+	c := newCopyChat(t, item, 30, 30)
+	renderedRows(item, c.list.Width())
+	first, last := bashCommandRange(t, item)
+	selectContentRange(t, c, item, first, 0, last, c.list.Width()-1)
+	copied := c.HighlightContent()
+	require.Equal(t, source, copied)
+	require.NotContains(t, copied, "\x1b")
 	require.NotContains(t, copied, "\u00a0")
 }

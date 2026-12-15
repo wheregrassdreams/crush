@@ -116,6 +116,189 @@ func BuildPlainSourceMap(rendered, source string) *sourcemap.Map {
 	return &sourcemap.Map{Source: source, Lines: lines}
 }
 
+// BuildWrappedSourceMap maps the rendered rows of pre-wrapped plain text,
+// such as a Bash command in a tool card, back to its unwrapped source. Each
+// source line is one flow, so layout wraps are joined while real newlines are
+// preserved. prefixes, when non-nil, holds the renderer-added prefix expected
+// at the start of each row; it is recorded as synthetic. Any rendered suffix
+// left after the source is consumed (for example tool options) is recorded as
+// synthetic too. It returns nil when a row cannot be aligned exactly.
+func BuildWrappedSourceMap(rows []string, source string, prefixes []string) *sourcemap.Map {
+	if source == "" || len(rows) == 0 {
+		return nil
+	}
+	if prefixes != nil && len(prefixes) != len(rows) {
+		return nil
+	}
+	flows := plainFlows(source)
+	if len(flows) == 0 {
+		return nil
+	}
+
+	lines := make([]sourcemap.Line, len(rows))
+	fi, off := 0, 0
+	exhausted := false
+	for i, raw := range rows {
+		row := strings.TrimRight(ansi.Strip(raw), " \t\r")
+		prefix := ""
+		if prefixes != nil {
+			prefix = ansi.Strip(prefixes[i])
+		}
+		body := row
+		prefixRun := ""
+		if prefix != "" {
+			switch {
+			case strings.HasPrefix(row, prefix):
+				body = row[len(prefix):]
+				prefixRun = prefix
+			case strings.TrimSpace(row) == "" && strings.HasPrefix(prefix, row):
+				body = ""
+			default:
+				return nil
+			}
+		}
+		body = strings.TrimRight(body, " \t")
+
+		if body == "" {
+			if fi < len(flows) && strings.TrimSpace(flows[fi].text) == "" {
+				line := sourcemap.Line{Kind: sourcemap.Content, Flow: flows[fi].id}
+				if prefixRun != "" {
+					line.Runs = []sourcemap.Run{{Text: prefixRun, Synthetic: true}}
+				}
+				lines[i] = line
+				fi++
+				off = 0
+				continue
+			}
+			// A blank row with no matching blank source line is renderer
+			// spacing; JoinRows skips it.
+			lines[i] = sourcemap.Line{Kind: sourcemap.Margin, Flow: -1}
+			continue
+		}
+
+		if exhausted || fi >= len(flows) {
+			// The source is consumed; remaining text is renderer decoration
+			// such as options wrapped onto their own row. Leave it unmapped
+			// so a selection including it falls back.
+			lines[i] = sourcemap.Line{Kind: sourcemap.Unmapped}
+			continue
+		}
+		for fi < len(flows) && strings.TrimSpace(flows[fi].text) == "" {
+			fi++
+			off = 0
+		}
+		if fi >= len(flows) {
+			lines[i] = sourcemap.Line{Kind: sourcemap.Unmapped}
+			continue
+		}
+
+		flow := flows[fi]
+		start := matchFlowStart(flow.text, off, body)
+		if start < 0 {
+			return nil
+		}
+		matched := commonPrefixLen(body, flow.text[start:])
+		leftover := ""
+		if matched < len(body) {
+			// The flow line is fully consumed and this row carries a synthetic
+			// suffix (for example rendered tool options) after the command.
+			if matched == 0 || start+matched < len(flow.text) || hasNonBlankFlowAfter(flows, fi+1) {
+				return nil
+			}
+			leftover = body[matched:]
+			body = body[:matched]
+		}
+		end := start + len(body)
+		line := sourcemap.Line{
+			Kind:            sourcemap.Content,
+			Flow:            flow.id,
+			TrimSynthetic:   true,
+			PreserveWrapGap: true,
+		}
+		if prefixRun != "" {
+			line.Runs = append(line.Runs, sourcemap.Run{Text: prefixRun, Synthetic: true})
+		}
+		line.Runs = append(line.Runs, flowRuns(flow, start, end)...)
+		if leftover != "" {
+			line.Runs = append(line.Runs, sourcemap.Run{Text: leftover, Synthetic: true})
+		}
+		if _, ok := line.First(); !ok {
+			return nil
+		}
+		lines[i] = line
+		if leftover != "" {
+			fi = len(flows)
+			off = 0
+			exhausted = true
+			continue
+		}
+		off = end
+		if flowExhausted(flow.text, off) {
+			fi++
+			off = 0
+		}
+	}
+	return &sourcemap.Map{Source: source, Lines: lines}
+}
+
+// matchFlowStart locates where body starts in flow at or after off. A wrap
+// drops the whitespace between rows, so skip flow whitespace when the next row
+// starts with a visible character.
+func matchFlowStart(flow string, off int, body string) int {
+	if off < 0 || off > len(flow) || body == "" {
+		return -1
+	}
+	start := off
+	if strings.HasPrefix(flow[start:], body) {
+		return start
+	}
+	r, _ := utf8.DecodeRuneInString(body)
+	if unicode.IsSpace(r) {
+		// The row starts with whitespace of its own; it must align at off
+		// exactly (or after no skipped characters).
+		if commonPrefixLen(body, flow[start:]) > 0 {
+			return start
+		}
+		return -1
+	}
+	for start < len(flow) {
+		fr, size := utf8.DecodeRuneInString(flow[start:])
+		if !unicode.IsSpace(fr) {
+			break
+		}
+		start += size
+	}
+	if start < len(flow) && commonPrefixLen(body, flow[start:]) > 0 {
+		return start
+	}
+	return -1
+}
+
+// commonPrefixLen returns the number of leading bytes a and b share, stopping
+// at a rune boundary.
+func commonPrefixLen(a, b string) int {
+	i := 0
+	for i < len(a) && i < len(b) {
+		ra, sa := utf8.DecodeRuneInString(a[i:])
+		rb, sb := utf8.DecodeRuneInString(b[i:])
+		if ra != rb || sa != sb {
+			break
+		}
+		i += sa
+	}
+	return i
+}
+
+// hasNonBlankFlowAfter reports whether any flow after index i has visible text.
+func hasNonBlankFlowAfter(flows []mapFlow, i int) bool {
+	for ; i < len(flows); i++ {
+		if strings.TrimSpace(flows[i].text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // sourceBlock is one top-level markdown block: its raw source slice, the rows
 // its standalone render produced, and its flows when they can be trusted.
 type sourceBlock struct {
