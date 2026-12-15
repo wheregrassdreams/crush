@@ -827,12 +827,8 @@ func sidebandTranscriptUpdates(events []sidebandTranscriptEvent) []acpsdk.Sessio
 	for _, event := range events {
 		switch event.Type {
 		case "user/message":
-			var msg sidebandTranscriptMessage
-			if err := json.Unmarshal(event.Data, &msg); err != nil {
-				continue
-			}
-			text := sidebandUserMessageText(msg.Content)
-			if strings.TrimSpace(text) == "" {
+			msg, text, ok := sidebandParseUserMessage(event.Data)
+			if !ok {
 				continue
 			}
 			updates = append(updates, acpsdk.SessionUpdate{
@@ -925,6 +921,51 @@ func sidebandTranscriptUpdates(events []sidebandTranscriptEvent) []acpsdk.Sessio
 		}
 	}
 	return updates
+}
+
+// sidebandParseUserMessage decodes a durable user/message payload into its
+// message envelope and flattened text content.
+func sidebandParseUserMessage(data json.RawMessage) (sidebandTranscriptMessage, string, bool) {
+	var msg sidebandTranscriptMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return sidebandTranscriptMessage{}, "", false
+	}
+	if msg.Role != "" && msg.Role != "user" {
+		return sidebandTranscriptMessage{}, "", false
+	}
+	text := sidebandUserMessageText(msg.Content)
+	if strings.TrimSpace(text) == "" {
+		return sidebandTranscriptMessage{}, "", false
+	}
+	return msg, text, true
+}
+
+// sidebandLiveUserMessage converts a live durable user/message session event
+// into an internal user message with the event's stable message ID.
+func sidebandLiveUserMessage(sessionID string, event sideband.SessionEvent) (message.Message, bool) {
+	if sessionID == "" || event.Type != "user/message" {
+		return message.Message{}, false
+	}
+	parsed, text, ok := sidebandParseUserMessage(event.Data)
+	if !ok {
+		return message.Message{}, false
+	}
+	id := strings.TrimSpace(parsed.ID)
+	if id == "" {
+		return message.Message{}, false
+	}
+	createdAt := sidebandMillisToUnix(event.Time)
+	if createdAt == 0 {
+		createdAt = time.Now().Unix()
+	}
+	return message.Message{
+		ID:        id,
+		Role:      message.User,
+		SessionID: sessionID,
+		Parts:     []message.ContentPart{message.TextContent{Text: text}},
+		CreatedAt: createdAt,
+		UpdatedAt: createdAt,
+	}, true
 }
 
 func sidebandUserMessageText(blocks []sidebandContentBlock) string {

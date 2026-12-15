@@ -500,8 +500,11 @@ type UI struct {
 	// Esc controls show it instead of the client promptQueue fallback.
 	nativeQueue       []workspace.QueueItem
 	nativeQueueActive bool
-	queueSelected     int
-	queueHoverRow     int
+	// queueSuppressedIDs hides queue rows whose prompts were optimistically
+	// echoed into the transcript after steering.
+	queueSuppressedIDs map[string]bool
+	queueSelected      int
+	queueHoverRow      int
 	// Painted geometry of the expanded native queue list for pointer hits.
 	pillsListArea   image.Rectangle
 	queueRowRects   []image.Rectangle
@@ -1154,6 +1157,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.invalidatePromptQueue()
 		m.promptQueue.Reset()
 		m.promptQueueCheckedAt = time.Time{}
+		m.clearQueueSuppression()
 		m.nativeQueue, m.nativeQueueActive = m.loadNativeQueue(msg.session.ID)
 		m.queueSelected = 0
 		m.queueHoverRow = 0
@@ -5104,6 +5108,12 @@ func (m *UI) ShortHelp() []key.Binding {
 			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.queueCount() > 0 {
 				binds = append(binds, k.Chat.PillLeft)
 			}
+			if m.queuePanelFocused() {
+				binds = append(binds, k.Chat.PillUp, k.Chat.QueueEdit, k.Chat.QueueRemove, k.Chat.QueueClear)
+				if m.nativeQueueSelectedCanSteer() {
+					binds = append(binds, k.Chat.QueueSteer)
+				}
+			}
 			binds = append(
 				binds,
 				k.ShiftTab,
@@ -5303,6 +5313,13 @@ func (m *UI) FullHelp() [][]key.Binding {
 			)
 			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.queueCount() > 0 {
 				binds = append(binds, []key.Binding{k.Chat.PillLeft})
+			}
+			if m.queuePanelFocused() {
+				queueBinds := []key.Binding{k.Chat.PillUp, k.Chat.PillDown, k.Chat.QueueEdit, k.Chat.QueueRemove, k.Chat.QueueClear}
+				if m.nativeQueueSelectedCanSteer() {
+					queueBinds = append([]key.Binding{k.Chat.QueueSteer}, queueBinds...)
+				}
+				binds = append(binds, queueBinds)
 			}
 		}
 	default:
@@ -5658,7 +5675,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			).Split(mainRect).Assign(&mainRect, &editorRect)
 			mainRect.Max.X -= 1 // Add padding right
 			uiLayout.header = headerRect
-			pillsHeight := m.pillsAreaHeight()
+			pillsHeight := m.pillsAreaHeightForWidth(mainRect.Dx())
 			if pillsHeight > 0 {
 				pillsHeight = min(pillsHeight, mainRect.Dy())
 				var chatRect, pillsRect image.Rectangle
@@ -5700,7 +5717,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			).Split(mainRect).Assign(&mainRect, &editorRect)
 			mainRect.Max.X -= 1 // Add padding right
 			uiLayout.sidebar = sideRect
-			pillsHeight := m.pillsAreaHeight()
+			pillsHeight := m.pillsAreaHeightForWidth(mainRect.Dx())
 			if pillsHeight > 0 {
 				pillsHeight = min(pillsHeight, mainRect.Dy())
 				var chatRect, pillsRect image.Rectangle

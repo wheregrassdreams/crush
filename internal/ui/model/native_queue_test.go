@@ -14,7 +14,9 @@ import (
 
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -358,11 +360,13 @@ func TestNativeQueuePanelNarrowWidthTruncates(t *testing.T) {
 func TestNativeQueueKeyboardSteerEditRemoveClear(t *testing.T) {
 	u, ws := newNativeQueueUI(t,
 		queueTestItem("q1", workspace.QueuePlacementQueued, "first"),
+		queueTestItem("q2", workspace.QueuePlacementQueued, "second"),
 	)
 	u.session = &session.Session{ID: "sess", Title: "Queue"}
 	_ = u.View()
 
-	// Steer the selected queued item with 's'.
+	// Steer the selected queued item with 's': it echoes immediately and
+	// leaves the queue rows.
 	_, cmd := u.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
 	msgs := executeCmdMessages(cmd)
 	require.Len(t, msgs, 1)
@@ -377,7 +381,10 @@ func TestNativeQueueKeyboardSteerEditRemoveClear(t *testing.T) {
 	require.Equal(t, "q1", ws.updateCalls[0].itemID)
 	ws.mu.Unlock()
 	require.Len(t, u.nativeQueue, 1)
-	require.Equal(t, workspace.QueuePlacementSteering, u.nativeQueue[0].Placement)
+	require.Equal(t, "q2", u.nativeQueue[0].ID, "the steered row is removed immediately")
+	steered, ok := u.chat.MessageItem("q1").(*chat.UserMessageItem)
+	require.True(t, ok, "steering echoes a normal user message item")
+	require.Equal(t, "first", steered.Message().Content().Text)
 
 	// Editing opens the edit dialog; confirming sends the edited text.
 	u.queueSelected = 0
@@ -386,7 +393,7 @@ func TestNativeQueueKeyboardSteerEditRemoveClear(t *testing.T) {
 	require.NotNil(t, u.dialog.Dialog(dialog.QueueEditID), "edit action opens the edit dialog")
 
 	// Clear the prefilled text and type a replacement.
-	for range len("first") {
+	for range len("second") {
 		_, _ = u.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
 	}
 	for _, r := range "edited" {
@@ -402,7 +409,7 @@ func TestNativeQueueKeyboardSteerEditRemoveClear(t *testing.T) {
 	ws.mu.Lock()
 	require.Len(t, ws.updateCalls, 2)
 	require.Equal(t, workspace.QueueActionEdit, ws.updateCalls[1].action)
-	require.Equal(t, "q1", ws.updateCalls[1].itemID)
+	require.Equal(t, "q2", ws.updateCalls[1].itemID)
 	require.Equal(t, []workspace.QueueContentPart{{Type: "text", Text: "edited"}}, ws.updateCalls[1].content)
 	ws.mu.Unlock()
 	require.Nil(t, u.dialog.Dialog(dialog.QueueEditID))
@@ -644,6 +651,11 @@ func TestSteerComposerPrefersNativeQueueThenSteerHost(t *testing.T) {
 	ws.mu.Unlock()
 	_, infoCmd := u.Update(*steerMsg)
 	require.Contains(t, ansi.Strip(cmdText(infoCmd)), "Steered prompt")
+	require.Equal(t, "new-item", steerMsg.itemID)
+	echoed, ok := u.chat.MessageItem("new-item").(*chat.UserMessageItem)
+	require.True(t, ok, "composer steer echoes the returned item ID")
+	require.Equal(t, "steer me", echoed.Message().Content().Text)
+	require.Empty(t, u.nativeQueue, "the steering placement row is not left in the panel")
 
 	// Falls back to SteerHost when the native queue is unavailable.
 	u2 := newFrameTestUI(t)
@@ -664,6 +676,12 @@ func TestSteerComposerPrefersNativeQueueThenSteerHost(t *testing.T) {
 	require.NotNil(t, steerMsg)
 	require.False(t, steerMsg.usedQueue)
 	require.NoError(t, steerMsg.err)
+	require.NotEmpty(t, steerMsg.itemID)
+	require.True(t, strings.HasPrefix(steerMsg.itemID, "steer-local-"))
+	_, _ = u2.Update(*steerMsg)
+	fallbackEcho, ok := u2.chat.MessageItem(steerMsg.itemID).(*chat.UserMessageItem)
+	require.True(t, ok, "the ACP steer fallback echoes locally")
+	require.Equal(t, "steer via acp", fallbackEcho.Message().Content().Text)
 	ws.mu.Lock()
 	require.Equal(t, []string{"steer via acp"}, ws.steerCalls)
 	require.Len(t, ws.submitCalls, 1, "no native submit when the queue is unavailable")
@@ -706,7 +724,8 @@ func TestSteerComposerRequiresTurnInFlight(t *testing.T) {
 }
 
 func TestSteerComposerErrorShown(t *testing.T) {
-	u, ws := newNativeQueueUI(t)
+	u, ws := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "keep me"))
+	u.chat.ClearMessages()
 	u.probedSession = "sess"
 	u.probedSessionBusy = true
 	u.textarea.SetValue("bad steer")
@@ -724,6 +743,10 @@ func TestSteerComposerErrorShown(t *testing.T) {
 	result := executeCmdMessages(cmd)
 	require.NotEmpty(t, result)
 	require.Contains(t, result[0].(util.InfoMsg).Msg, "steer rejected")
+	require.Len(t, u.nativeQueue, 1, "failure leaves the queue intact")
+	require.Equal(t, "q1", u.nativeQueue[0].ID)
+	require.Empty(t, transcriptIDs(u), "failure must not echo a bogus message")
+	require.Equal(t, "bad steer", u.textarea.Value(), "failure restores the composer draft")
 }
 
 func TestNativeQueueInternalItemsHiddenAndNeverTargeted(t *testing.T) {
@@ -746,7 +769,9 @@ func TestNativeQueueInternalItemsHiddenAndNeverTargeted(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, result.err)
 	_, _ = u.Update(result)
-	require.Len(t, u.nativeQueue, 2)
+	require.Len(t, u.nativeQueue, 1, "the steered queued row is removed")
+	require.Equal(t, "q2", u.nativeQueue[0].ID)
+	require.NotNil(t, u.chat.MessageItem("q1"))
 
 	msgs = executeCmdMessages(u.queueItemActionCmd(0, workspace.QueueActionRemove))
 	require.Len(t, msgs, 1)
@@ -754,9 +779,8 @@ func TestNativeQueueInternalItemsHiddenAndNeverTargeted(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, result.err)
 	_, _ = u.Update(result)
-	require.Len(t, u.nativeQueue, 1)
-	require.Equal(t, "q2", u.nativeQueue[0].ID)
-	require.Equal(t, 1, u.queueCount())
+	require.Empty(t, u.nativeQueue)
+	require.Zero(t, u.queueCount())
 
 	// Clearing user prompts preserves the internal notice in the host cache.
 	msgs = executeCmdMessages(u.clearNativeQueueCmd())
@@ -790,4 +814,201 @@ func TestNativeQueueHiddenButLegacyFallbackStillShows(t *testing.T) {
 	require.Contains(t, panel, "1 Queued")
 	require.Contains(t, panel, "legacy queued prompt")
 	require.NotContains(t, panel, "clear all")
+}
+
+func TestNativeQueuePanelActionHintsAreSeparateAndWrap(t *testing.T) {
+	u, _ := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first queued prompt"),
+		queueTestItem("q2", workspace.QueuePlacementSteering, "steer this now"),
+	)
+	_ = u.View()
+
+	panel := ansi.Strip(u.pillsView)
+	lines := strings.Split(panel, "\n")
+	var previewLine string
+	actionLines := make([]string, 0, 4)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.Contains(line, "first queued prompt"):
+			previewLine = line
+		case strings.Contains(line, "s steer") || strings.Contains(line, "e edit") || strings.Contains(line, "x remove"):
+			actionLines = append(actionLines, trimmed)
+		}
+	}
+	require.NotEmpty(t, previewLine)
+	require.NotContains(t, previewLine, "steer", "action controls must not share the preview line")
+	require.NotContains(t, previewLine, "edit")
+	require.NotContains(t, previewLine, "remove")
+	require.NotEmpty(t, actionLines)
+	require.Contains(t, panel, "s steer")
+	require.Contains(t, panel, "e edit")
+	require.Contains(t, panel, "x remove")
+	require.Contains(t, panel, "c clear all")
+	require.Contains(t, panel, "↑/↓ select")
+
+	queuedActions := strings.Join(actionLines[:max(1, len(actionLines)-1)], "\n")
+	require.Contains(t, queuedActions, "s steer", "queued rows expose steer")
+	require.Equal(t, 1, strings.Count(panel, "s steer"), "steering rows do not expose steer")
+
+	for _, width := range []int{20, 30, 46, 80} {
+		u.width = width
+		u.height = 30
+		u.updateLayoutAndSize()
+		_ = u.View()
+		narrow := ansi.Strip(u.pillsView)
+		require.Contains(t, narrow, "s steer", "width %d must keep steer", width)
+		require.Contains(t, narrow, "e edit", "width %d must keep edit", width)
+		require.Contains(t, narrow, "x remove", "width %d must keep remove", width)
+		require.Contains(t, narrow, "c clear all", "width %d must keep clear all", width)
+		require.Equal(t, u.pillsAreaHeight(), strings.Count(u.pillsView, "\n")+1, "width %d height", width)
+		for _, line := range strings.Split(narrow, "\n") {
+			require.LessOrEqual(t, ansi.StringWidth(strings.TrimRight(line, " ")), u.layout.pills.Dx(),
+				"width %d overflow: %q", width, line)
+		}
+		// Geometry matches painted rows: every action hit lies in its row.
+		require.Len(t, u.queueRowRects, 3)
+		for _, hit := range u.queueActionHits {
+			require.False(t, hit.rect.Empty())
+			require.True(t, hit.rect.In(u.pillsListArea))
+			rowRect := u.queueRowRects[hit.row]
+			require.True(t, hit.rect.Min.Y >= rowRect.Min.Y && hit.rect.Max.Y <= rowRect.Max.Y,
+				"width %d action %s outside row rect", width, hit.action)
+			if hit.row < len(u.nativeQueue) {
+				require.GreaterOrEqual(t, rowRect.Dy(), 2, "two-line item rows")
+			}
+		}
+	}
+}
+
+func TestNativeQueuePanelHintsFocusStateWithoutInterceptingEditor(t *testing.T) {
+	u, ws := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "first"))
+	u.focus = uiFocusEditor
+	u.textarea.Focus()
+	u.updateLayoutAndSize()
+	_ = u.View()
+	panel := ansi.Strip(u.pillsView)
+	require.Contains(t, panel, "s steer")
+	require.Contains(t, panel, "tab to focus")
+
+	// Typing in the composer must never be intercepted by queue keys.
+	_, _ = u.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	require.Equal(t, "s", u.textarea.Value())
+	ws.mu.Lock()
+	require.Empty(t, ws.updateCalls)
+	ws.mu.Unlock()
+	require.NotNil(t, u.chat)
+
+	// Tab focuses chat, making the advertised keys reachable.
+	_, _ = u.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	require.Equal(t, uiFocusMain, u.focus)
+	_, cmd := u.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.Equal(t, workspace.QueueActionSteer, result.action)
+	ws.mu.Lock()
+	require.Len(t, ws.updateCalls, 1)
+	ws.mu.Unlock()
+}
+
+func TestNativeQueueMouseClickFocusesListForKeyboard(t *testing.T) {
+	u, _ := newNativeQueueUI(t,
+		queueTestItem("q1", workspace.QueuePlacementQueued, "first"),
+		queueTestItem("q2", workspace.QueuePlacementQueued, "second"),
+	)
+	u.focus = uiFocusEditor
+	u.textarea.Focus()
+	u.updateLayoutAndSize()
+	_ = u.View()
+	// Clicking the second row selects it and focuses chat for s/e/x/c.
+	pt := image.Pt(u.queueRowRects[1].Min.X+2, u.queueRowRects[1].Min.Y)
+	u.Update(tea.MouseClickMsg(tea.Mouse{X: pt.X, Y: pt.Y, Button: tea.MouseLeft}))
+	require.Equal(t, 1, u.queueSelected)
+	require.Equal(t, uiFocusMain, u.focus)
+	_, cmd := u.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	msgs := executeCmdMessages(cmd)
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.Equal(t, "q2", result.itemID)
+	require.Equal(t, workspace.QueueActionSteer, result.action)
+}
+
+func TestNativeQueueSteerEchoesAndDedupesStoredMessage(t *testing.T) {
+	u, ws := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "steer me"))
+	u.chat.ClearMessages()
+	_ = u.View()
+	msgs := executeCmdMessages(u.queueItemActionCmd(0, workspace.QueueActionSteer))
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.err)
+	_, _ = u.Update(result)
+
+	require.Empty(t, u.nativeQueue)
+	item := u.chat.MessageItem("q1")
+	require.NotNil(t, item, "per-item steer echoes immediately with the queue item ID")
+	userItem, ok := item.(*chat.UserMessageItem)
+	require.True(t, ok)
+	require.Equal(t, "steer me", userItem.Message().Content().Text)
+	require.Equal(t, "steer me", userItem.BlockText())
+	actions, ok := blockMenuActions(item)
+	require.True(t, ok)
+	require.Contains(t, actions, dialog.MessageAction{Kind: dialog.MessageActionCopy, Label: "Copy", Text: "steer me"})
+
+	// The durable stored user/message carries the same ID and must not double.
+	_, cmd := u.Update(pubsub.Event[message.Message]{
+		Type:    pubsub.CreatedEvent,
+		Payload: userMessage("q1", "sess", "steer me"),
+	})
+	_ = executeCmdMessages(cmd)
+	require.Equal(t, []string{"q1"}, transcriptIDs(u))
+	require.Len(t, u.nativeQueue, 0)
+
+	// A stale queue snapshot carrying the steered item as steering is hidden.
+	ws.mu.Lock()
+	ws.items = []workspace.QueueItem{
+		queueTestItem("q1", workspace.QueuePlacementSteering, "steer me"),
+		queueTestItem("q2", workspace.QueuePlacementQueued, "next"),
+	}
+	ws.mu.Unlock()
+	_, _ = u.Update(workspace.QueueUpdate{SessionID: "sess"})
+	require.Len(t, u.nativeQueue, 1)
+	require.Equal(t, "q2", u.nativeQueue[0].ID)
+}
+
+func TestNativeQueueSteerFailureLeavesQueueAndNoBogusEcho(t *testing.T) {
+	u, ws := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "keep me"))
+	u.chat.ClearMessages()
+	ws.updateErr = errors.New("steer rejected")
+	msgs := executeCmdMessages(u.queueItemActionCmd(0, workspace.QueueActionSteer))
+	require.Len(t, msgs, 1)
+	result, ok := msgs[0].(queueActionResultMsg)
+	require.True(t, ok)
+	require.Error(t, result.err)
+	cmd := u.applyQueueActionResult(result)
+	require.Contains(t, ansi.Strip(cmdText(cmd)), "steer rejected")
+	require.Len(t, u.nativeQueue, 1)
+	require.Equal(t, "q1", u.nativeQueue[0].ID)
+	require.Nil(t, u.chat.MessageItem("q1"))
+	require.Empty(t, transcriptIDs(u))
+}
+
+func TestStoredQueuedFollowupMessageEchoesInTranscript(t *testing.T) {
+	u, _ := newNativeQueueUI(t, queueTestItem("q1", workspace.QueuePlacementQueued, "follow up"))
+	u.chat.ClearMessages()
+	_ = u.View()
+	// The durable user/message event for a queued followup arrives from the
+	// workspace and appends as a normal user message once.
+	_, cmd := u.Update(pubsub.Event[message.Message]{
+		Type:    pubsub.CreatedEvent,
+		Payload: userMessage("followup-id", "sess", "follow up"),
+	})
+	_ = executeCmdMessages(cmd)
+	item, ok := u.chat.MessageItem("followup-id").(*chat.UserMessageItem)
+	require.True(t, ok)
+	require.Equal(t, "follow up", item.Message().Content().Text)
+	require.Equal(t, []string{"followup-id"}, transcriptIDs(u))
 }

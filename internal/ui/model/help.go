@@ -95,10 +95,37 @@ func (m *UI) helpGroups() []dialog.HelpGroup {
 		},
 	}
 
+	if group, ok := m.helpQueueGroup(); ok {
+		groups = append(groups, group)
+	}
 	if group, ok := m.helpAgentCommandGroup(); ok {
 		groups = append(groups, group)
 	}
 	return groups
+}
+
+// helpQueueGroup returns the native queue panel shortcuts when a queue is
+// present, including the focus requirement so keys are discoverable before
+// the panel has keyboard focus.
+func (m *UI) helpQueueGroup() (dialog.HelpGroup, bool) {
+	if m.session == nil || m.queueCount() == 0 {
+		return dialog.HelpGroup{}, false
+	}
+	k := &m.keyMap
+	entries := []dialog.HelpEntry{
+		{
+			Keys:   "ctrl+t",
+			Label:  "Toggle queue panel",
+			Detail: "Expand or collapse the queue list. The queue keys below only act when chat/sidebar has focus: press tab from the composer or click a queue row first. Typing in the composer is never intercepted.",
+		},
+		helpBinding(k.Chat.PillUp),
+		helpBinding(k.Chat.PillDown),
+		helpBinding(k.Chat.QueueSteer),
+		helpBinding(k.Chat.QueueEdit),
+		helpBinding(k.Chat.QueueRemove),
+		helpBinding(k.Chat.QueueClear),
+	}
+	return dialog.HelpGroup{Title: "Queue", Entries: entries}, true
 }
 
 // helpAgentCommandGroup returns the connected agent's advertised slash

@@ -12,6 +12,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/capability"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/sideband"
 )
 
@@ -387,11 +388,94 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 	w.clearSidebandCompaction()
 }
 
-func (w *ACPWorkspace) handleSidebandSessionEvent(sideband.SessionEventNotification) {
-	// Durable state remains ACP-authoritative in this frontend. The callback
-	// accepts session/event frames without treating unknown event types as
-	// errors; live transcript streaming is folded from assistant/stream and
-	// reconciled when ACP commits the authoritative assistant chunks.
+func (w *ACPWorkspace) handleSidebandSessionEvent(n sideband.SessionEventNotification) {
+	// Durable assistant state remains folded from assistant/stream and
+	// reconciled when ACP commits authoritative assistant chunks. Live
+	// durable user/message events are forwarded so queued followups and
+	// steered prompts echo in the transcript when they enter the turn,
+	// including prompts from other clients.
+	sessionID := strings.TrimSpace(n.SessionID)
+	if sessionID == "" || n.Event.Type != "user/message" {
+		return
+	}
+	if state, ok := w.sidebandTranscriptState(sessionID); ok && state.cursor > 0 && n.Event.Seq <= state.cursor {
+		return
+	}
+	msg, ok := sidebandLiveUserMessage(sessionID, n.Event)
+	if !ok {
+		return
+	}
+	w.appendSidebandLiveUserMessage(sessionID, msg)
+}
+
+// appendSidebandLiveUserMessage stores one durable user message and emits
+// CreatedEvent unless it duplicates an existing message, a replayed
+// transcript entry, or a locally echoed prompt.
+func (w *ACPWorkspace) appendSidebandLiveUserMessage(sessionID string, msg message.Message) bool {
+	if sessionID == "" || msg.ID == "" {
+		return false
+	}
+	w.mu.Lock()
+	if w.isHiddenLocked(sessionID) || w.replay[sessionID] {
+		w.mu.Unlock()
+		return false
+	}
+	for _, existing := range w.messages[sessionID] {
+		if existing.ID == msg.ID {
+			w.consumePendingLocalUserPromptLocked(sessionID, msg.Content().Text)
+			w.mu.Unlock()
+			return false
+		}
+	}
+	if w.consumePendingLocalUserPromptLocked(sessionID, msg.Content().Text) {
+		w.mu.Unlock()
+		return false
+	}
+	if w.messages == nil {
+		w.messages = make(map[string][]message.Message)
+	}
+	w.messages[sessionID] = append(w.messages[sessionID], msg)
+	w.recordTurnStartLocked(sessionID, msg.ID)
+	w.mu.Unlock()
+	w.markTranscriptDirty(sessionID)
+	w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: msg})
+	return true
+}
+
+// recordPendingLocalUserPromptLocked remembers a prompt this client echoed
+// locally through ACP so its later durable user/message event does not emit
+// a duplicate transcript message. Callers hold w.mu.
+func (w *ACPWorkspace) recordPendingLocalUserPromptLocked(sessionID, prompt string) {
+	prompt = strings.TrimSpace(prompt)
+	if sessionID == "" || prompt == "" {
+		return
+	}
+	if w.localUserPrompts == nil {
+		w.localUserPrompts = make(map[string][]string)
+	}
+	w.localUserPrompts[sessionID] = append(w.localUserPrompts[sessionID], prompt)
+}
+
+// consumePendingLocalUserPromptLocked reports whether text matches one
+// locally echoed prompt and retires that pending match. Callers hold w.mu.
+func (w *ACPWorkspace) consumePendingLocalUserPromptLocked(sessionID, text string) bool {
+	prompts := w.localUserPrompts[sessionID]
+	if len(prompts) == 0 {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	for i, prompt := range prompts {
+		if prompt == text || strings.HasPrefix(text, prompt+"\n") {
+			prompts = append(prompts[:i], prompts[i+1:]...)
+			if len(prompts) == 0 {
+				delete(w.localUserPrompts, sessionID)
+			} else {
+				w.localUserPrompts[sessionID] = prompts
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (w *ACPWorkspace) handleSidebandStream(n sideband.StreamNotification) {

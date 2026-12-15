@@ -426,6 +426,12 @@ func (m *UI) changeAttachments(change func() bool) bool {
 
 // pillsAreaHeight calculates the total height needed for the pills area.
 func (m *UI) pillsAreaHeight() int {
+	return m.pillsAreaHeightForWidth(m.layout.pills.Dx())
+}
+
+// pillsAreaHeightForWidth calculates the pills height for a candidate pills
+// width, so layout can size the expanded queue before renderPills paints it.
+func (m *UI) pillsAreaHeightForWidth(width int) int {
 	if !m.hasSession() {
 		return 0
 	}
@@ -451,8 +457,8 @@ func (m *UI) pillsAreaHeight() int {
 		case pillSectionQueue:
 			if hasQueue {
 				if m.nativeQueueActive && len(m.nativeQueue) > 0 {
-					// One line per native item plus the clear-all row.
-					pillsAreaHeight += len(m.nativeQueue) + 1
+					contentWidth := max(width-3, 0)
+					pillsAreaHeight += nativeQueueHeight(m.nativeQueue, contentWidth)
 				} else {
 					pillsAreaHeight += m.promptQueue.Shown()
 				}
@@ -544,7 +550,15 @@ func (m *UI) renderPills() {
 			// workspace_cache.go): renderPills runs on the Update/View
 			// path and must never block on a workspace round-trip.
 			if m.nativeQueueActive && len(m.nativeQueue) > 0 {
-				list, layouts := nativeQueueList(m.nativeQueue, m.queueSelected, m.queueHoverRow, contentWidth, t)
+				list, layouts := nativeQueueListWithHints(
+					m.nativeQueue,
+					m.queueSelected,
+					m.queueHoverRow,
+					contentWidth,
+					m.focus == uiFocusEditor,
+					hasIncomplete && hasQueue,
+					t,
+				)
 				expandedList = list
 				m.recordNativeQueueGeometry(layouts, paddingLeft)
 			} else if items := m.promptQueue.Items(); len(items) > 0 {

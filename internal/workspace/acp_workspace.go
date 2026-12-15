@@ -452,6 +452,10 @@ type ACPWorkspace struct {
 	// used to decide whether a reconnect should attempt a snapshot refresh.
 	sidebandSessionMu   sync.Mutex
 	sidebandTranscripts map[string]sidebandTranscriptState
+	// localUserPrompts records prompt text echoed locally through ACP so
+	// live sideband user/message events for the same prompts do not emit a
+	// duplicate transcript message. Guarded by mu.
+	localUserPrompts map[string][]string
 
 	closeOnce sync.Once
 }
@@ -1581,6 +1585,7 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 	delete(w.replayTurnIDs, sessionID)
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.recordTurnStartLocked(sessionID, user.ID)
+	w.recordPendingLocalUserPromptLocked(sessionID, prompt)
 	if w.busy == nil {
 		w.busy = make(map[string]bool)
 	}
