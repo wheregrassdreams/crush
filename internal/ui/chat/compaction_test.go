@@ -98,3 +98,100 @@ func TestCompactionItemStatusPatchKeepsItemInPlace(t *testing.T) {
 	require.Contains(t, ansi.Strip(item.Render(80)), "Context compacted")
 	require.False(t, item.Update(item.Data()), "an unchanged patch reports no change")
 }
+
+func TestCompactionItemSpinnerAnimates(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	const width = 80
+	item := NewCompactionItem(&sty, CompactionData{
+		ID:     "cmp-spin",
+		Status: CompactionInProgress,
+	})
+	require.True(t, item.Spinning())
+
+	frames := map[string]struct{}{
+		ansi.Strip(item.Render(width)): {},
+	}
+	for i := range 32 {
+		before := item.Version()
+		require.True(t, item.Advance(), "advance %d must move the spinner", i)
+		require.Greater(t, item.Version(), before, "advance %d must bump the list version", i)
+		frames[ansi.Strip(item.Render(width))] = struct{}{}
+	}
+	require.GreaterOrEqual(t, len(frames), 2,
+		"in-progress compaction must render multiple distinct frames")
+}
+
+func TestCompactionItemTerminalStatusReplacesSpinnerAndCaches(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	const width = 80
+	const innerWidth = width - MessageLeftPaddingTotal
+	tests := []struct {
+		name string
+		data CompactionData
+		want []string
+	}{
+		{
+			name: "completed",
+			data: CompactionData{
+				ID:      "cmp-1",
+				Status:  CompactionCompleted,
+				Summary: "final summary",
+			},
+			want: []string{"Context compacted", "Summary"},
+		},
+		{
+			name: "failed",
+			data: CompactionData{
+				ID:     "cmp-1",
+				Status: CompactionFailed,
+				Error:  "summarizer timed out",
+			},
+			want: []string{"FAILED", "Context compaction failed", "summarizer timed out"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			item := NewCompactionItem(&sty, CompactionData{
+				ID:     tt.data.ID,
+				Status: CompactionInProgress,
+			})
+			_ = item.Render(width)
+			for range 9 {
+				require.True(t, item.Advance())
+			}
+
+			require.True(t, item.Update(tt.data))
+			require.False(t, item.Spinning())
+
+			rendered := item.Render(width)
+			stripped := ansi.Strip(rendered)
+			require.NotContains(t, stripped, "Compacting context",
+				"terminal status must replace the spinner")
+			for _, want := range tt.want {
+				require.Contains(t, stripped, want)
+			}
+
+			cached, _, ok := item.getCachedRender(innerWidth)
+			require.True(t, ok, "terminal compaction must populate the content cache")
+			require.Equal(t, ansi.Strip(cached), ansi.Strip(item.render(innerWidth)),
+				"cached frame must match the terminal render")
+
+			before := item.Version()
+			require.False(t, item.Advance(), "terminal compaction must not animate")
+			require.Equal(t, before, item.Version(),
+				"terminal compaction must not bump the list version on Advance")
+			require.Equal(t, rendered, item.Render(width),
+				"terminal compaction render must be cached and stable")
+
+			cachedAgain, _, ok := item.getCachedRender(innerWidth)
+			require.True(t, ok)
+			require.Equal(t, cached, cachedAgain)
+		})
+	}
+}

@@ -190,11 +190,13 @@ func (c *CompactionItem) BlockText() string {
 
 // RawRender implements [list.RawRenderable].
 func (c *CompactionItem) RawRender(width int) string {
-	if content, _, ok := c.getCachedRender(width); ok {
-		return content
+	content, _, ok := c.getCachedRender(width)
+	// Bypass the render cache while spinning: a spinner frame is
+	// frame-dependent, and the per-item cache is invisible to Advance().
+	if !ok || c.Spinning() {
+		content = c.render(width)
+		c.setCachedRender(content, width, lipgloss.Height(content))
 	}
-	content := c.render(width)
-	c.setCachedRender(content, width, lipgloss.Height(content))
 	return content
 }
 
