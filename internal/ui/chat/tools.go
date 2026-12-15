@@ -375,7 +375,7 @@ func NewToolMessageItem(
 		item = NewWebFetchToolMessageItem(sty, toolCall, result, canceled)
 	case tools.WebSearchToolName:
 		item = NewWebSearchToolMessageItem(sty, toolCall, result, canceled)
-	case tools.TodosToolName:
+	case tools.TodosToolName, tools.TodoWriteToolName:
 		item = NewTodosToolMessageItem(sty, toolCall, result, canceled)
 	case tools.QuestionToolName, tools.AskUserQuestionToolName:
 		item = NewQuestionToolMessageItem(sty, toolCall, result, canceled)

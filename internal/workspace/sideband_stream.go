@@ -395,10 +395,29 @@ func (w *ACPWorkspace) handleSidebandSessionEvent(n sideband.SessionEventNotific
 	// steered prompts echo in the transcript when they enter the turn,
 	// including prompts from other clients.
 	sessionID := strings.TrimSpace(n.SessionID)
-	if sessionID == "" || n.Event.Type != "user/message" {
+	if sessionID == "" {
 		return
 	}
 	if state, ok := w.sidebandTranscriptState(sessionID); ok && state.cursor > 0 && n.Event.Seq <= state.cursor {
+		return
+	}
+	switch n.Event.Type {
+	case "todo/write":
+		if todos, ok := sidebandTodosFromEvent(n.Event.Data); ok {
+			w.applySidebandTodos(sessionID, todos, true, true)
+		}
+		return
+	case "turn/start":
+		// DSH clears its standing todo projection when a new turn begins.
+		w.clearSidebandTodos(sessionID, true)
+		return
+	case "user/message":
+		// Durable assistant state remains folded from assistant/stream and
+		// reconciled when ACP commits authoritative assistant chunks. Live
+		// durable user/message events are forwarded so queued followups and
+		// steered prompts echo in the transcript when they enter the turn,
+		// including prompts from other clients.
+	default:
 		return
 	}
 	msg, ok := sidebandLiveUserMessage(sessionID, n.Event)

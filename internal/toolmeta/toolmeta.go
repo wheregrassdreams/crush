@@ -26,7 +26,11 @@ const (
 	WebSearchToolName   = "web_search"
 	SourcegraphToolName = "sourcegraph"
 	TodosToolName       = "todos"
-	QuestionToolName    = "question"
+	// TodoWriteToolName is DSH's model-facing task-progress tool. It uses
+	// the same native To-Do card and session todo state as the legacy
+	// todos tool.
+	TodoWriteToolName = "todo_write"
+	QuestionToolName  = "question"
 	// AskUserQuestionToolName is DSH's model-facing question tool. It uses
 	// the same native question dialog and transcript card as the legacy
 	// question tool, with DSH's tool-schema shapes.

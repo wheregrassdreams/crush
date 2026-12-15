@@ -453,6 +453,9 @@ type ACPWorkspace struct {
 	// used to decide whether a reconnect should attempt a snapshot refresh.
 	sidebandSessionMu   sync.Mutex
 	sidebandTranscripts map[string]sidebandTranscriptState
+	// sidebandTodoSessions marks sessions whose current todos came from DSH
+	// todo/write sideband events. Guarded by mu.
+	sidebandTodoSessions map[string]bool
 	// localUserPrompts records prompt text echoed locally through ACP so
 	// live sideband user/message events for the same prompts do not emit a
 	// duplicate transcript message. Guarded by mu.

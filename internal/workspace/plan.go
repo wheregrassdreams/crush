@@ -22,6 +22,9 @@ func (w *ACPWorkspace) applyPlan(sessionID string, entries []acpsdk.PlanEntry, e
 	}
 	sess.Todos = todosFromPlan(entries)
 	w.sessions[sessionID] = sess
+	// ACP plan state now owns the todo list; a later sideband turn/start
+	// must not clear it.
+	delete(w.sidebandTodoSessions, sessionID)
 	w.mu.Unlock()
 	if emit {
 		w.emit(pubsub.Event[session.Session]{Type: pubsub.UpdatedEvent, Payload: sess})

@@ -1171,6 +1171,9 @@ func (w *ACPWorkspace) loadSidebandTranscript(sessionID string, events []sideban
 	w.loaded[sessionID] = true
 	w.mu.Unlock()
 
+	if todos, touched := sidebandTodosFromTranscript(events); touched {
+		w.applySidebandTodos(sessionID, todos, notify, true)
+	}
 	w.markTranscriptDirty(sessionID)
 	if notify {
 		for _, old := range oldMessages {
