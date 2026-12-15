@@ -6,20 +6,21 @@ Host-only DSH bundle for the ACP-completion sideband described in
 The plugin listens on a loopback Unix domain socket (or `127.0.0.1` TCP
 fallback), authenticates clients with a bearer token, performs the protocol
 version/feature-manifest handshake, forwards live assistant-stream frames and
-durable session events, and implements the P0 feature batch: commands, user
-questions/plan review, permission presets + observe-only approval metadata,
-and the jobs read/control foundation. It writes nothing to stdout: the `acp`
-profile reserves stdout for ACP frames. It uses only Node built-ins (no
-dependencies, no `@deepseek-ai/*` imports).
+durable session events, and implements the P0 and P1 feature batches: commands,
+user questions/plan review, permission presets + observe-only approval
+metadata, jobs read/control foundation, subagents, compaction, session
+metadata/title/rename/list/transcript, and basic snapshot resync. It writes
+nothing to stdout: the `acp` profile reserves stdout for ACP frames. It uses
+only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
 
-## Status: P0 features implemented, tested only against a mock ctx
+## Status: P0 + P1 features implemented, tested only against a mock ctx
 
 - **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
   Unix socket and TCP fallback, bearer-token rejection, protocol-version
   rejection, `initialize`/`ping`/`features`/`subscribe`/`unsubscribe`,
   `agent/assistant-stream` mapping (`start`, `chunk` text/reasoning/tool-call/
   usage/finish, `end` committed), `session/event` forwarding, subscription
-  filtering, cleanup through `ctx.effect`, stdout silence, and P0 features:
+  filtering, cleanup through `ctx.effect`, stdout silence, P0 features:
   - commands list/execute (success, error, unmatched, thrown, `$/cancel_request`
     abort), `commands/changed`, `/compact` `/plan` `/goal` `/permission`
     `/feedback` descriptors;
@@ -33,14 +34,32 @@ dependencies, no `@deepseek-ai/*` imports).
     (no sideband approval decision);
   - `jobs.list`/`get`/`output` (non-consuming `readAt` only)/`kill`,
     registry and durable `jobs/event`, and typed `FEATURE_UNAVAILABLE` when
-    `ctx.jobs` is absent.
+    `ctx.jobs` is absent;
+
+  and P1 features:
+  - subagents: `subagents/update` start/end/catalog/status notifications,
+    `subagents.list`, `subagents.transcript` membership/paging,
+    `subagents.prompt` (queue/steer, content parts, cancellation, error
+    mapping), `subagents.interrupt`;
+  - compaction: `compaction/update` start/summary/end/prune with statuses,
+    live `compaction/summaryChunk` from `llm/stream`, `compaction.summary`
+    active/completed/failed/cancelled/no-compaction silence;
+  - sessions: `sessions.list`, `sessions.metadata`, `session/metadata`,
+    `sessions.rename`, `sessions.transcript` log/surface paging, and
+    `sessions/updated` title/lifecycle/status/error/flush notifications;
+  - resync: `resync` snapshot (subagents/compaction/session-meta/cursors/limits)
+    and `session/resync` per-session snapshot with `afterSeq`.
 - **Not tested with a real DSH process:** loading the row through the Cordis
   loader, `inject: [acpAppStartup]` gating, live event payloads, approval
-  ordering with `dsh-acp`, and real `ctx.jobs`/`permissionPresets` behavior.
-  Those payload shapes come from the installed DSH `0.2.2-rc.5` sources.
-- **Planned (advertised as `planned` in the handshake):** subagents,
-  compaction, goals, session metadata/title/rename/fork/transcript,
-  queue/steer, and full resync snapshots.
+  ordering with `dsh-acp`, real `ctx.jobs`/`permissionPresets`/`subagents`/
+  `compaction`/`sessionTitle` behavior, and real `llm/stream` compaction
+  chunks. Those payload shapes come from the installed DSH `0.2.2-rc.5`
+  sources.
+- **Planned (advertised as `planned` in the handshake):** goals, queue/steer,
+  and session fork/cancel/rewind. Full journal replay and active
+  assistant-stream resync baseline are not included (basic snapshot only);
+  `session/list` pagination and message-aligned transcript paging are not yet
+  implemented.
 
 ## Files
 
@@ -136,12 +155,13 @@ The script applies the plugin to a mock ctx, reads the discovery file, and
 checks authentication, handshake features, ping/features, subscription
 filtering, every mapped streaming delta kind, committed end reconciliation,
 durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
-stdout silence, socket/listener cleanup, and the P0 feature matrix (commands,
-user questions, permissions/approval metadata, jobs, and typed unavailable
-errors when services are absent). A successful run prints:
+stdout silence, socket/listener cleanup, and the P0/P1 feature matrices
+(commands, user questions, permissions/approval metadata, jobs, subagents,
+compaction, sessions metadata/title/rename/transcript, resync, and typed
+unavailable errors when services are absent). A successful run prints:
 
 ```text
-dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, stdout silent)
+dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)
 ```
 
 The mock does not exercise Cordis loader row activation or real DSH event

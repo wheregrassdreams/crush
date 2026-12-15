@@ -1,12 +1,13 @@
 # DSH ACP-completion sideband
 
-Status: **protocol contract + plugin P0 feature batch + Crush client**. This
-branch delivers the DSH-side plugin with the first P0 feature groups (commands,
-user questions, permission presets + approval metadata, jobs read/control
-foundation) and the protocol contract, plus the Crush (Go) sideband client
-(`internal/sideband`) and its ACP workspace integration. ACP remains
-authoritative for sessions, tools, permissions, config and committed assistant
-content.
+Status: **protocol contract + plugin P0/P1 feature batches + Crush client**.
+This branch delivers the DSH-side plugin with P0 (commands, user questions,
+permission presets + approval metadata, jobs read/control foundation) and the
+first P1 feature groups (subagents, compaction, session
+metadata/title/rename/list/transcript, basic snapshot resync), plus the
+protocol contract, the Crush (Go) sideband client (`internal/sideband`) and
+its ACP workspace integration. ACP remains authoritative for sessions, tools,
+permissions, config and committed assistant content.
 
 Installed DSH basis: **0.2.2-rc.5** (`@deepseek-ai/dsh`), profile `acp`
 bundles `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-acp-app`. Facts below were
@@ -24,8 +25,12 @@ What is verified vs pending:
 | User questions / plan review (`userQuestions/request`, `answer`, `cancel`, `resolved`, `cancelled`) | Implemented ready as a waterfall answerer; smoke-tested with a mock ctx. |
 | Permission presets + approval metadata (`permissions.catalog`/`current`/`set`, catalog/session notifications, `approval/request` observer) | Implemented ready; approvals are observed only and never answered by the sideband. |
 | Jobs read/control foundation (`jobs.list`, `jobs.get`, `jobs.output`, `jobs.kill`, `jobs/event`) | Implemented ready when `ctx.jobs` is mounted; typed `FEATURE_UNAVAILABLE` when absent. |
+| Subagents (`subagents/update`, `subagents.list`, `subagents.transcript`, `subagents.prompt`, `subagents.interrupt`) | Implemented ready; smoke-tested with mock `ctx.subagents`/`sessionQuery`/child Sessions. Start/end events, catalog/descriptor events, agent status/created/disposed/error and child projections are folded. Slash RPC aliases accepted. |
+| Compaction (`compaction/update`, `compaction/summaryChunk`, `compaction.summary`) | Implemented ready; durable compaction events are always folded from `session/event` (silent when no compaction exists). Live `compaction/summaryChunk` requires `llm/stream` purpose `compaction` with an active transaction. `compaction.summary` is cold-safe through `sessions`/`sessionQuery`; `ctx.compaction` itself is optional for observation. |
+| Sessions metadata/title/rename/list/transcript (`sessions.list`, `sessions.metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated`, plus `session/*` aliases) | Implemented ready for metadata/title/rename/list/transcript replay; `session/fork`, `session/cancel` and rewind remain **planned**. |
+| Resync (`resync`, `session/resync`) | Implemented **basic snapshot** resync (current session metadata, subagent state, compaction snapshots, cursors). Full journal resume and active assistant-stream baseline are **not** included; result `limits` states this. |
 | Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | **Not tested with a real DSH process.** Manual verification required. |
-| Subagents, compaction, goals, session metadata/title/rename/fork/transcript, queue/steer, resync | Contract defined below; **not implemented** and advertised as `"state": "planned"`. |
+| Goals, queue/steer, session fork/cancel/rewind | Contract defined below; **not implemented** and advertised as `"state": "planned"` (fork/cancel methods are no longer advertised under the ready `sessions` feature). |
 
 ---
 
@@ -100,6 +105,10 @@ dsh --profile acp process
 │     • ctx.on('user-questions/request') waterfall answerer    │
 │     • ctx.on('permission-presets/catalog-changed')           │
 │     • ctx.on('approval/request') observer -> next()          │
+│     • ctx.on('subagent/start'|'subagent/end')                │
+│     • ctx.on('agent/created'|'disposed'|'status'|'error')    │
+│     • ctx.on('session/created'|'disposed'|'flush')           │
+│     • ctx.on('llm/stream') compaction summary chunk observer │
 │     • ctx.jobs.events.subscribe(...) -> jobs/event           │
 │     • ctx.get(...) optional services for ready/planned features │
 └───────────────────────────────────────────────────────────────┘
@@ -313,12 +322,16 @@ stable DSH-domain `code` and details object for programmatic handling.
 | `-32006` | Cancelled | Request cancelled via `$/cancel_request` or aborted signal. |
 | `-32007` | Conflict / busy | Busy state, invalid transition, steer unavailable, existing goal. |
 
-Stable `error.data.code` values used by the implemented P0 handlers include
-`FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `INVALID_PARAMS`, `UNKNOWN_PRESET`,
-`BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`, `COMMAND_FAILED`,
-`CANCELLED`, and DSH job codes (`JOB_NOT_FOUND`, `JOB_FOREIGN_SESSION`,
-`JOB_LIMIT_REACHED`, …). Error `message` values are safe DSH messages; stack
-traces and tokens are never included.
+Stable `error.data.code` values used by the implemented P0/P1 handlers include
+`FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
+`SESSION_TITLE_INVALID`, `SUBAGENT_NOT_FOUND`, `INVALID_PARAMS`,
+`UNKNOWN_PRESET`, `BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`,
+`COMMAND_FAILED`, `CANCELLED`, `subagent/not-resumable`,
+`subagent/delivery-unavailable`, `subagent/unauthorized`,
+`subagent/attachment-invalid`, `subagent/invalid-time-zone`, and DSH job codes
+(`JOB_NOT_FOUND`, `JOB_FOREIGN_SESSION`, `JOB_LIMIT_REACHED`, …). Error
+`message` values are safe DSH messages; stack traces and tokens are never
+included.
 
 `$/cancel_request` notification:
 
@@ -365,15 +378,17 @@ Other than `initialize`, all require an authenticated connection.
   `"session"` (durable `session/event`), `"commands"` (`commands/changed`),
   `"user-questions"` (`userQuestions/request`, `resolved`, `cancelled`),
   `"permissions"` (`permissions/catalog-changed`, `permissions/changed`,
-  `approval/request`), and `"jobs"` (`jobs/event`). Default is
-  `["stream", "session"]`; clients must subscribe to the other channels to
-  receive their notifications or to answer user questions. Remaining planned
-  channels (`"subagents"`, `"compaction"`, `"goals"`, `"queue"`,
-  `"session-meta"`) are rejected with `-32602` and `data.supported` until
-  implemented.
+  `approval/request`), `"jobs"` (`jobs/event`), `"subagents"`
+  (`subagents/update`), `"compaction"` (`compaction/update`,
+  `compaction/summaryChunk`), and `"session-meta"` (`sessions/updated`).
+  Default is `["stream", "session"]`; clients must subscribe to the other
+  channels to receive their notifications or to answer user questions.
+  Remaining planned channels (`"goals"`, `"queue"`) are rejected with `-32602`
+  and `data.supported` until implemented.
 - `cursors`: best-effort live `session.seq` watermark for subscribed live
   sessions read through optional `ctx.get('sessions')`; it is advisory, not a
-  history snapshot. Full resync is a planned `resync` feature (§5.4).
+  history snapshot. Use `resync` / `session/resync` for snapshot catch-up
+  (§5.4).
 - No notifications are sent before `subscribe`. `unsubscribe` stops delivery.
 - A notification with no `sessionId` (for example `commands/changed` or
   `permissions/catalog-changed`) is a global feature event delivered to every
@@ -519,8 +534,9 @@ matching `end`:
    `assistant/message` as separate messages.
 4. On `end` with `outcome.kind === "abandoned"`, discard the draft; no
    durable message exists for that attempt.
-5. If a reconnect or gap loses frames, discard drafts and use `session/resync`
-   (planned) or a fresh durable transcript read.
+5. If a reconnect or gap loses frames, discard drafts and use `resync` /
+   `session/resync` (§5.4, basic snapshot) or a fresh durable transcript read
+   (`sessions.transcript`).
 
 #### 5.3.1 Crush frontend reconciliation rule (implemented)
 
@@ -552,26 +568,65 @@ follows:
   handshake as capability `streaming.live` with source `sideband`; it is never
   inferred from the ACP agent name.
 
-### 5.4 Resync baseline and cursor (`resync`, planned)
+### 5.4 Resync snapshot (`resync`, ready basic snapshot; `session/resync`)
 
-`subscribe` returns advisory `cursors` only. Full reconnect/resync is a
-planned request:
+`subscribe` returns advisory `cursors` only. The implemented resync is a
+**snapshot catch-up**, not a full journal or live-stream baseline resume.
+Every result declares:
 
 ```json
 {
-  "jsonrpc": "2.0",
-  "id": 10,
-  "method": "session/resync",
-  "params": {
-    "sessionId": "session-a",
-    "afterSeq": 40,
-    "assistantStream": true
+  "limits": {
+    "snapshotOnly": true,
+    "fullJournalReplay": false,
+    "assistantStreamBaseline": false
   }
 }
 ```
 
-Result shape (aligned with DSH Session history snapshot + assistant-stream
-baseline):
+Full journal replay, gap detection across retained history, and seeding an
+active assistant-stream attempt are **not implemented**; clients must discard
+live drafts on reconnect and re-read transcripts/surfaces as needed. The
+legacy §5.4 `assistantStream` baseline shape is deferred.
+
+**`resync`** — request `{ "sessions"?: ["session-a", ...] | ["*"], "channels"?: ["subagents", "compaction", "session-meta"] }`.
+`channels` defaults to all three snapshot channels; unsupported channel names
+return `-32602` with `data.supported`. `sessions` filters snapshot sections;
+`"*"` or omission means all live/known sessions. Requires `ctx.sessions`
+(live) or `ctx.sessionQuery`; absent storage returns `-32003`
+`FEATURE_UNAVAILABLE` with `services: ["sessions", "sessionQuery"]`.
+
+Result:
+
+```json
+{
+  "resyncId": "rs-1",
+  "generatedAt": 1760000000000,
+  "sessions": ["*"],
+  "channels": {
+    "subagents": { "entries": [ /* normalized SubagentRecord entries (§7.4) */ ] },
+    "compaction": { "snapshots": [ /* latest CompactionSnapshot per session (§7.5) */ ] },
+    "session-meta": { "sessions": [ /* SessionSummary entries (§7.6) */ ] }
+  },
+  "cursors": { "session-a": 42, "session-cold": 1 },
+  "limits": { "snapshotOnly": true, "fullJournalReplay": false, "assistantStreamBaseline": false }
+}
+```
+
+- Only requested snapshot channels are present under `channels`.
+- `cursors` maps sessionId to the last durable event seq known from the
+  snapshot (`session-meta`) or, for explicitly requested live sessions, the
+  live `session.seq - 1` fallback. It is not a complete journal watermark.
+- `subagents.entries` merges in-memory lifecycle/catalog state with
+  `ctx.subagents.listDescendants` for requested/live roots when available
+  (best effort). `compaction.snapshots` omits sessions with no compaction.
+- `session-meta.sessions` is a snapshot list (same fields as `sessions.list`);
+  requested missing sessions are skipped in `resync` (best effort), while
+  `sessions.metadata` reports missing ids as `-32005`.
+- `session/resync` (aliases `sessions.resync`, `sessions/resync`) is the
+  per-session snapshot form. Request:
+  `{ "sessionId": "session-a", "afterSeq"?: 40, "channels"?: [...] }`.
+  Result:
 
 ```json
 {
@@ -579,37 +634,26 @@ baseline):
   "header": { "version": 4, "id": "session-a", "createdAt": 1760000000000, "cwd": "/work", "isSeeded": false },
   "cursor": 42,
   "title": "Fix the build",
-  "events": [ /* durable SessionEvent envelopes, seq > afterSeq or snapshot */ ],
+  "titleSnapshot": { "title": "Fix the build", "messageSeqs": [1], "source": { "kind": "user" }, "eventSeq": 41, "updatedAt": 1760000000100 },
+  "events": [ /* durable SessionEvent envelopes; seq > afterSeq when supplied */ ],
   "hasMore": false,
-  "assistantStream": {
-    "revision": 12,
-    "activeAttempt": {
-      "attemptId": "session-a:7",
-      "startedAfterSeq": 40,
-      "turn": 3,
-      "step": 1,
-      "nextIndex": 4,
-      "stream": [ /* compact timed AssistantStreamRecord[] */ ]
-    }
-  }
+  "metadata": { /* SessionSummary */ },
+  "channels": {
+    "subagents": { "entries": [] },
+    "compaction": { "snapshot": { /* CompactionSnapshot */ } },
+    "session-meta": { "session": { /* SessionSummary */ } }
+  },
+  "limits": { "snapshotOnly": true, "fullJournalReplay": false, "assistantStreamBaseline": false }
 }
 ```
 
-Resync rules:
-
-- `afterSeq` omitted (or unavailable in retained history) returns a complete
-  baseline snapshot plus the current `cursor`; `afterSeq` within history
-  returns events after it with no gap. `hasMore` indicates another page.
-- Durable notifications with `seq <= snapshot.cursor` are duplicates
-  (deduplicate by `seq`).
-- Drop live `assistant/stream` frames with `revision <= assistantStream.revision`.
-  If `activeAttempt` is present and the same `attemptId` continues, seed the
-  draft from `stream` and ignore chunks with `index < nextIndex`; otherwise
-  apply frames from the next `start`. Rebuild tool-call text from the compact
-  stream or durable `tool/call` events.
-- Clients reconnect by re-reading the discovery file, re-running
-  `initialize`, re-subscribing, then issuing `session/resync` for active
-  sessions before enabling UI mutations.
+- `afterSeq` is an exclusive lower bound; `events` are returned as a single
+  snapshot with `hasMore: false` and no `assistantStream` baseline.
+- Reconnect guidance: re-read discovery, `initialize`, `subscribe`, then call
+  `resync` (all/selected channels) and/or `session/resync` for sessions the
+  client renders. Deduplicate any racing durable `session/event` by `seq`
+  against `cursor`; discard live `assistant/stream` drafts and wait for the
+  next `start` frame. Do not assume undelivered notifications were replayed.
 
 ---
 
@@ -684,20 +728,30 @@ they prefer folding `session/event` themselves.
 
 Each subsection states the feature name used in the manifest, its phase, and
 concrete JSON-RPC methods/notifications. The P0 groups (§7.1 commands, §7.2
-user questions, §7.3 permissions/approval metadata) and the jobs foundation
-(§7.8) are **ready** and implemented; §7.4–§7.7 remain **planned**. All
-requests that require a DSH service return `-32003` with
+user questions, §7.3 permissions/approval metadata), the jobs foundation
+(§7.8), and the implemented P1 groups (§7.4 subagents, §7.5 compaction,
+§7.6 session metadata/title/rename/list/transcript, §5.4 basic resync) are
+**ready** and implemented. Queue/steer (§7.7), goals, and session
+fork/cancel/rewind remain **planned**. All requests that require a DSH
+service return `-32003` with
 `data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }` when that
 service is not mounted.
 
 **Method naming and aliases.** Canonical request methods use dotted names
-(`commands.list`, `permissions.catalog`, `jobs.list`, …) and notification
-names use the slash/camel forms shown below. For compatibility with the
-earlier scaffold contract, the slash RPC aliases `commands/list`,
-`commands/execute`, `permissions/catalog`, `permissions/current`,
-`permissions/set`, `jobs/list`, `jobs/status`, `jobs/output`, `jobs/kill`,
-`user-questions/answer`, and `user-questions/cancel` are also accepted. New
-clients should use the canonical names advertised in the manifest.
+(`commands.list`, `permissions.catalog`, `jobs.list`, `subagents.list`,
+`sessions.metadata`, …) and notification names use the slash/camel forms
+shown below. For compatibility with the earlier scaffold contract, the slash
+RPC aliases `commands/list`, `commands/execute`, `permissions/catalog`,
+`permissions/current`, `permissions/set`, `jobs/list`, `jobs/status`,
+`jobs/output`, `jobs/kill`, `user-questions/answer`, `user-questions/cancel`,
+`subagents/list`, `subagents/transcript`, `subagents/prompt`,
+`subagents/interrupt`, `compaction/summary`, `sessions/list`,
+`sessions/metadata`, `sessions/rename`, `sessions/transcript`, and the
+singular `session/list`, `session/metadata`, `session/rename`,
+`session/transcript` aliases are also accepted. `sessions.resync` and
+`sessions/resync` alias `session/resync`. New clients should use the canonical
+names advertised in the manifest; aliases may be removed in a future protocol
+bump.
 
 ### 7.1 Commands (`commands`, P0, ready)
 
@@ -1175,153 +1229,304 @@ closed DSH approval outcome vocabulary for presentation (`allowed-once` /
 policy still controls whether DSH asks at all (`never` rejects before the
 waterfall).
 
-### 7.4 Subagents (`subagents`, P1)
+### 7.4 Subagents (`subagents`, P1, ready)
 
-DSH pieces: `ctx.subagents` (`listDescendants(rootSessionId, signal)` returns
-recursive catalog rows; `prompt(request, signal)`; `interruptByUser(
-childSessionId)` / `interrupt(target, {kind:'user'})`), Cordis events
-`subagent/start` (`SubagentRunInfo`), `subagent/end` (`SubagentRunEndInfo`),
-session events `subagent/catalog` (parent) and `subagent/descriptor` (child),
-projection `subagentCatalog`, and `ctx.sessionQuery` for child transcripts.
-Providers can be local/continuable, one-shot, or external.
+DSH pieces (0.2.2-rc.5): optional `ctx.subagents` (`listDescendants(
+rootSessionId, signal)` async recursive catalog rows; `prompt(request,
+signal)`; `interruptByUser(childSessionId)` / `interrupt(target, {kind:
+'user'})`), Cordis events `subagent/start` (`SubagentRunInfo`),
+`subagent/end` (`SubagentRunEndInfo`), durable session events
+`subagent/catalog` (parent-owned; `{version, childId, childCreatedAt, mode,
+label?, name?}`) and `subagent/descriptor` (child-owned; `{version, mode,
+provider, label?, ...}`), projections `subagentCatalog` (parent),
+`subagentTiming` (child active-turn timing), and `subagent` (child durable
+identity), `agent/created|disposed|status|error` for child Agents, child
+session events (header `origin: "subagent"`, `parentSession`), and
+`ctx.sessionQuery`/`ctx.sessions` for child titles/transcripts. Local
+continuable children, one-shot children, and external children exist; external
+children have no local Session. Child sessions with `origin: "subagent"` are
+excluded from ACP session listing/resume; sideband `subagents.list` and
+`subagents.transcript`/`sessions.transcript` are the path to show/open them.
 
-**Notification `subagents/update`** (channel `"subagents"`), a union:
+Manifest: `state: "ready"`, `services: ["subagents", "sessionQuery",
+"sessions"]`, methods `subagents.list`, `subagents.transcript`,
+`subagents.prompt`, `subagents.interrupt`, `subagents/update`. Slash aliases
+`subagents/list`, `subagents/transcript`, `subagents/prompt`,
+`subagents/interrupt` are accepted. Absent required services return `-32003`
+`FEATURE_UNAVAILABLE` with `data.services`.
+
+**Notification `subagents/update`** (channel `"subagents"`), routed to any
+connection subscribed to the child, its direct parent, or its root session
+(wildcard subscriptions match). Every patch carries the normalized fields in
+addition to the original `kind` union:
+
+- `kind`: `started` (`subagent/start`), `ended` (`subagent/end`), `catalog`
+  (durable parent `subagent/catalog` or child `subagent/descriptor`), or
+  `status` (child `agent/created`, `agent/disposed`, `agent/status`,
+  `agent/error`, or child `session/title`). `source` names the originating
+  event.
+- `sessionId` and `childSessionId`: child session id.
+- `parentSessionId`: direct creator from the run/catalog/descriptor/header.
+- `rootSessionId`: resolved when available by walking live
+  `SessionHeader.parentSession`; falls back to `parentSessionId`.
+- `title` (session title), `label` (durable creation label), `name` (catalog
+  v3 sibling-unique name), `path` (agent path when listed), `description`
+  (`label ?? title ?? name ?? "<provider> task"`).
+- `state`: `working` (start, live Agent `running`, active `subagentTiming`),
+  `idle` (Agent `idle`, non-error end), `needs_action` (`agent/error`, end
+  `stopReason: "error"`), or `unknown` (discovered/catalog history without a
+  live Agent/status).
+- `cwd`: child Session header cwd when available.
+- `capabilities`: `{prompt, interrupt, cancel, transcript}` present-service
+  flags: `interrupt`/`cancel` when `interruptByUser` or `interrupt` exists;
+  `prompt` for non-one-shot/non-external children (continuable/unknown local)
+  when `prompt` exists; `transcript` for non-external children with live or
+  `sessionQuery` access. Presentation/advisory only; DSH authorizes calls.
+- `updatedAt` (epoch ms), `seq` (durable event seq when known), `mode`
+  (`one-shot | continuable | external | unknown`), `runId`, `provider`,
+  `local`, `timing` (`subagentTiming` projection when readable), `stopReason`,
+  `lastAssistantMessage`, `source`, `time` (for session events), `status` (raw
+  Agent status for `kind: "status"`), `error` (for `agent/error`).
+
+Representative patches:
 
 ```json
 {
   "kind": "started",
+  "sessionId": "session-child",
+  "childSessionId": "session-child",
   "rootSessionId": "session-root",
   "parentSessionId": "session-root",
-  "childSessionId": "session-child",
+  "mode": "continuable",
   "runId": "run-1",
   "provider": "spawn",
-  "local": true
+  "local": true,
+  "label": "Investigate tests",
+  "description": "Investigate tests",
+  "state": "working",
+  "cwd": "/work",
+  "capabilities": { "prompt": true, "interrupt": true, "cancel": true, "transcript": true },
+  "updatedAt": 1760000000000,
+  "source": "subagent/start"
 }
 ```
 
 ```json
 {
   "kind": "ended",
+  "sessionId": "session-child",
+  "childSessionId": "session-child",
   "rootSessionId": "session-root",
   "parentSessionId": "session-root",
-  "childSessionId": "session-child",
   "runId": "run-1",
   "provider": "spawn",
   "local": true,
+  "state": "idle",
   "stopReason": "completed",
-  "lastAssistantMessage": [{ "type": "text", "text": "Done" }]
+  "lastAssistantMessage": [{ "type": "text", "text": "Done" }],
+  "updatedAt": 1760000001000,
+  "source": "subagent/end"
 }
 ```
 
 ```json
 {
   "kind": "catalog",
-  "parentSessionId": "session-root",
+  "sessionId": "session-child",
   "childSessionId": "session-child",
+  "rootSessionId": "session-root",
+  "parentSessionId": "session-root",
   "mode": "continuable",
   "label": "Investigate tests",
   "name": "agent-1",
-  "seq": 14
+  "description": "Investigate tests",
+  "state": "idle",
+  "capabilities": { "prompt": true, "interrupt": true, "cancel": true, "transcript": true },
+  "updatedAt": 1760000000000,
+  "seq": 14,
+  "source": "subagent/catalog"
 }
 ```
 
-- `started` maps `subagent/start` info (`runId`, `provider`,
-  `parentSessionId`, `id` -> `childSessionId`, `local`). `rootSessionId` is
-  resolved when available.
-- `ended` maps `subagent/end` plus `stopReason` and optional
-  `lastAssistantMessage` content blocks.
-- `catalog` maps a durable `subagent/catalog` event on a parent (fields from
-  the versioned catalog event: `childId`, `mode`, `label?`, `name?`) or a
-  child `subagent/descriptor` event; `mode` is `one-shot`, `continuable`,
-  `external`, or `unknown`.
+Semantics and caveats:
 
-**`subagents/list`** — request `{ "sessionId": "session-root", "recursive"?: true }`.
-Result:
+- `subagent/start`/`subagent/end` are scoped dispatch on the subagent tree
+  root carrier; the plugin observes globally and uses payload
+  `parentSessionId`/`id`. `runId` identifies one residency epoch: a stale
+  `subagent/end` whose `runId` differs from the tracked epoch is ignored.
+- `subagent/catalog`/`subagent/descriptor` upsert durable metadata (mode,
+  label, name, provider, cwd, title). Child session events refresh projections
+  (`subagent`, `subagentTiming`, `title`) and keep `seq`/`updatedAt` current.
+  `agent/created|disposed|status|error` update state/capabilities for child
+  tracks. Ordinary parent session events (`session/title`, compaction, etc.)
+  also update child metadata; child session updates are routed to parent/root
+  `session-meta` subscribers as well.
+- `list` `activity` is DSH resident/inactive (Session resident in store), not
+  proof of an active turn; `state` reflects Agent lifecycle/status with
+  `unknown` for historical/discovered children.
+- `lastAssistantMessage` is forwarded verbatim (DSH `ContentBlock[]`).
+- Real DSH behavior is not yet tested; payloads follow installed
+  `@deepseek-ai/dsh-subagent` 0.2.2-rc.5 types.
+
+**`subagents.list`** (`subagents/list` alias) — request
+`{ "parentSessionId": "session-root", "recursive"?: true }` (`sessionId` is
+accepted as an alias for `parentSessionId`; `recursive: false` filters to
+depth 1). Result:
 
 ```json
 {
   "sessionId": "session-root",
+  "parentSessionId": "session-root",
   "entries": [
     {
       "kind": "child",
       "id": "session-child",
+      "sessionId": "session-child",
       "parentId": "session-root",
+      "parentSessionId": "session-root",
+      "rootSessionId": "session-root",
       "depth": 1,
       "path": "agent-1",
-      "activity": "running",
+      "activity": "inactive",
       "mode": "continuable",
       "label": "Investigate tests",
       "name": "agent-1",
+      "title": "Investigate tests",
+      "description": "Investigate tests",
+      "state": "idle",
+      "cwd": "/work",
+      "capabilities": { "prompt": true, "interrupt": true, "cancel": true, "transcript": true },
+      "updatedAt": 1760000000000,
+      "seq": 14,
       "hasChildren": false
     },
     {
       "kind": "diagnostic",
       "id": "session-broken",
+      "sessionId": "session-broken",
       "parentId": "session-child",
+      "parentSessionId": "session-child",
       "depth": 2,
-      "reason": "corrupt"
+      "reason": "corrupt",
+      "state": "unknown"
     }
   ]
 }
 ```
 
-Maps `ctx.subagents.listDescendants(rootSessionId, signal)` (stable pre-order;
+Maps `ctx.subagents.listDescendants(parentSessionId)` (stable pre-order;
 `activity` is `running` or `inactive`; diagnostic `reason` is `corrupt`,
-`unsupported`, or `unavailable`). Works without resuming/cold-loading child
-Agents; missing `sessionQuery`, projections, or sessions -> `-32003`.
+`unsupported`, or `unavailable`), enriching local children from tracked state,
+live session headers, and `sessions`/`sessionQuery` metadata when available.
+It never resumes/replays a child Agent. Missing `ctx.subagents` ->
+`-32003` (`services: ["subagents"]`); DSH
+`SUBAGENT_CONTROL_*_UNAVAILABLE` errors map to `-32003` with the missing
+service (`sessionQuery`, `sessionProjections`, or `sessions`); cancellation
+maps `-32006`; other failures `-32603` with `data.code`.
 
-**`subagents/transcript`** — request:
+**`subagents.transcript`** (`subagents/transcript` alias) — request:
 
 ```json
-{ "parentSessionId": "session-root", "childSessionId": "session-child", "afterSeq": 0, "maxMessages": 100 }
+{
+  "parentSessionId": "session-root",
+  "childSessionId": "session-child",
+  "view": "log",
+  "afterSeq": 0,
+  "beforeSeq": 50,
+  "throughSeq": 49,
+  "maxMessages": 100
+}
 ```
 
-Result has the same shape as `session/transcript` (§7.6) for the child
-Session. The parent/child catalog membership is validated; a child that does
-not belong to the supplied parent or mismatched mode returns `-32005`
-(`SUBAGENT_NOT_FOUND` / `SUBAGENT_UNAUTHORIZED` as appropriate).
+Result has the same shape as `sessions.transcript` (§7.6) for the child
+Session (`live` included). `parentSessionId` is optional; when supplied, the
+plugin verifies child membership via `ctx.subagents.listDescendants` and
+returns `-32005` `data.code = "SUBAGENT_NOT_FOUND"` for a non-member, or
+`-32003` if `ctx.subagents` is absent. Without `parentSessionId`, the child
+transcript is read directly from the live Session or `ctx.sessionQuery`;
+missing Session -> `-32005` `SESSION_NOT_FOUND`, no usable read source ->
+`-32003` (`services: ["sessionQuery"]`). It is cold-safe (no Agent resume).
 
-**`subagents/prompt`** — request:
+**`subagents.prompt`** (`subagents/prompt` alias) — request:
 
 ```json
 {
   "childSessionId": "session-child",
   "requestId": "req-1",
   "delivery": "queue",
-  "content": [{ "type": "text", "text": "Also run the integration tests." }],
-  "clientTimeZone": "Asia/Shanghai"
+  "clientTimeZone": "Asia/Shanghai",
+  "content": [{ "type": "text", "text": "Also run the integration tests." }]
 }
 ```
 
-- `requestId` is required, client-minted and persisted on the accepted
-  message; `delivery` is `"queue"` (later turn) or `"steer"` (nearest step).
-- `content` is `PromptContentPart[]`: text `{type:"text", text}` and optional
-  image `{type:"image", mediaType, data, name?}` admitted/persisted by the
-  Host attachment store before delivery.
-- `clientTimeZone` optional UTC/IANA zone validated by the Host.
+- Calls `ctx.subagents.prompt(request, signal)` with the exact DSH
+  `SubagentPromptRequest`: `{requestId, childSessionId, delivery, content,
+  clientTimeZone?}`. `requestId` is client-minted in DSH; when omitted the
+  sideband generates `sideband-<base36-time>-<hex>`. `delivery` is `"queue"`
+  (default; later turn) or `"steer"` (nearest step); `mode` is accepted as an
+  alias when its value is `"queue"`/`"steer"` (a disagreement returns
+  `-32602`). Subagent-mode strings (`"continuable"`, `"one-shot"`,
+  `"external"`, `"unknown"`) are accepted for compatibility and not forwarded
+  (DSH `SubagentPromptRequest` has no `mode` field; the DSH tree validates
+  resumability). Other `mode` values return `-32602`.
+- `content` is `PromptContentPart[]`: text `{type:"text", text}` and image
+  `{type:"image", mediaType, data, name?}`. A non-empty string is accepted as
+  a convenience and sent as one text part. Invalid/empty content returns
+  `-32602` without calling DSH. DSH admits/persists images through
+  `ctx.attachments` before inbox delivery.
+- `clientTimeZone` is optional UTC/IANA zone; DSH validates it.
+- Result: `{ "messageId": "msg-..." }` (DSH `SubagentPromptReceipt`).
+  `$/cancel_request` (or connection close) aborts the signal and returns
+  `-32006` `CANCELLED`.
+- Error mapping (DSH `RemoteError`/`SubagentError` codes preserved in
+  `error.data.code` plus `childSessionId`/details):
+  `gateway/bad-request`, `subagent/invalid-time-zone`,
+  `subagent/attachment-invalid`, `MODEL_DOES_NOT_SUPPORT_IMAGES` -> `-32602`;
+  `subagent/not-resumable`, `subagent/delivery-unavailable`,
+  `NOT_RESUMABLE`/`DRAINING`/`ACTIVATION_CLOSING`/
+  `ACTIVATION_LIMIT_REACHED`/`CONTINUATION_UNAVAILABLE`/
+  `PERSISTENCE_UNAVAILABLE` -> `-32007` `CONFLICT`;
+  `subagent/unauthorized`/`UNAUTHORIZED` -> `-32005` `NOT_FOUND`;
+  `gateway/cancelled`/`CANCELLED` -> `-32006`; unknown/internal ->
+  `-32603` with `data.code` (`SUBAGENT_FAILED` when uncoded). Missing
+  `ctx.subagents`/`prompt` -> `-32003` (`services: ["subagents"]`).
 
-Result: `{ "messageId": "msg-..." }` (DSH `SubagentPromptReceipt`). Errors map
-DSH codes: invalid zone/attachments `-32602`, not resumable/unauthorized/
-delivery-unavailable `-32005`/`-32007`, cancellation `-32006`.
+**`subagents.interrupt`** (`subagents/interrupt` alias) — request
+`{ "childSessionId": "session-child" }`. Result: `{ "accepted": true }`.
+Prefers `ctx.subagents.interruptByUser(childSessionId)`, falling back to
+`ctx.subagents.interrupt(childSessionId, { kind: "user" })` (validate by
+shape probe). DSH treats absent/idle/unowned targets as accepted no-ops and
+issues the cancel signal without dropping unclaimed inbox work or destroying
+the Activation. Missing service/methods -> `-32003`
+(`services: ["subagents"]`); `UNAUTHORIZED`/`subagent/unauthorized` maps
+`-32005`, cancelled/other errors map like prompt.
 
-**`subagents/interrupt`** — request `{ "childSessionId": "session-child" }`.
-Result: `{ "accepted": true }`. Maps
-`ctx.subagents.interrupt(childSessionId, { kind: 'user' })` (or
-`interruptByUser`); fire-and-return no-op for absent/idle targets. It issues
-the cancel signal without dropping unclaimed inbox work or destroying the
-Activation.
+### 7.5 Compaction (`compaction`, P1, ready)
 
-### 7.5 Compaction (`compaction`, P1)
-
-DSH pieces: `ctx.compaction` (compaction engine; automatic/manual compaction),
-durable session events `compaction/start`, `compaction/summary`,
-`compaction/end`, `compaction/prune`.
+DSH pieces: optional `ctx.compaction` (`CompactionEngine`), durable session
+events `compaction/start`, `compaction/summary`, `compaction/end`,
+`compaction/prune` (exact payloads from `@deepseek-ai/dsh-compaction/types`),
+and the `llm/stream` waterfall for live compaction summary token deltas
+(`options.purpose === "compaction"` and `options.sessionId`). The sideband
+observes all compaction durable events via `session/event` independent of
+`ctx.compaction` presence; `compaction.summary` reads the session log
+(live snapshot or cold-safe `ctx.sessionQuery.readSession`/`observeSession`).
+Manifest: `state: "ready"`, `services: ["compaction", "sessionQuery"]`,
+methods `compaction.summary`, `compaction/update`,
+`compaction/summaryChunk`. `compaction/summary` alias is accepted. The
+manifest `servicesAvailable` reports both optional services, but observation
+still works from `session/event` and `compaction.summary` works from a live
+Session or `sessionQuery` even when `ctx.compaction` is absent; absent read
+source returns `-32003`.
 
 **Notification `compaction/update`** (channel `"compaction"`), mapped from
-those session events:
+those session events. Every patch includes `sessionId`, `type`
+(`start | summary | end | prune`), `status` (`in_progress | completed |
+failed | cancelled`), `seq` (event seq when present), and `time`:
 
 ```json
-{ "sessionId": "session-a", "type": "start", "compactionId": "cmp-1", "turn": 3, "sourceCommandId": "cmd-...", "seq": 20, "time": 1760000000000 }
+{ "sessionId": "session-a", "type": "start", "compactionId": "cmp-1", "status": "in_progress",
+  "turn": 3, "sourceCommandId": "cmd-...", "seq": 20, "time": 1760000000000, "updatedAt": 1760000000000 }
 ```
 
 ```json
@@ -1329,6 +1534,7 @@ those session events:
   "sessionId": "session-a",
   "type": "summary",
   "compactionId": "cmp-1",
+  "status": "in_progress",
   "summary": [{ "type": "text", "text": "Summary of the earlier work..." }],
   "shadowedRange": { "start": 2, "end": 18 },
   "shadowedSeqs": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
@@ -1337,40 +1543,74 @@ those session events:
   "model": "deepseek-v4-flash",
   "maxTokens": 2048,
   "usage": { "inputTokens": 1000, "outputTokens": 200 },
-  "seq": 21
+  "seq": 21,
+  "time": 1760000000000
 }
 ```
 
 ```json
-{ "sessionId": "session-a", "type": "end", "compactionId": "cmp-1", "turn": 3, "error": "optional message", "seq": 22, "time": 1760000001000 }
+{ "sessionId": "session-a", "type": "end", "compactionId": "cmp-1", "status": "completed",
+  "turn": 3, "seq": 22, "time": 1760000001000, "updatedAt": 1760000001000 }
 ```
 
 ```json
-{ "sessionId": "session-a", "type": "prune", "shadowedRange": { "start": 2, "end": 5 }, "shadowedSeqs": [2, 3, 4, 5], "shadowedTokenCount": 300, "seq": 30, "time": 1760000002000 }
+{ "sessionId": "session-a", "type": "end", "compactionId": "cmp-1", "status": "failed",
+  "turn": 3, "error": "optional message", "seq": 22, "time": 1760000001000, "updatedAt": 1760000001000 }
 ```
 
-Semantics from DSH: `compaction/start` opens the lock (`turn: null` for a
-standalone manual compaction, otherwise the enclosing turn);
-`compaction/summary` is log-only and is immediately followed by the surface
-replacement `user/message` that carries the summary; `compaction/end` closes
-the lock and carries `error?` on failure; `compaction/prune` is the model-free
-variant paired with its replacement. The exact durable events also arrive via
-`session/event`.
+```json
+{ "sessionId": "session-a", "type": "prune", "status": "completed",
+  "shadowedRange": { "start": 2, "end": 5 }, "shadowedSeqs": [2, 3, 4, 5],
+  "shadowedTokenCount": 300, "seq": 30, "time": 1760000002000 }
+```
 
-**`compaction/summary`** — request `{ "sessionId": "session-a", "compactionId"?: "cmp-1" }`.
-Result (latest matching compaction, active or finished):
+Status mapping: `start` -> `in_progress`; `summary` -> `in_progress`;
+`end` without `error` -> `completed`; `end` with an error string matching
+`/cancel|abort/i` -> `cancelled`, otherwise `failed` (error included);
+`prune` (model-free variant, no `compactionId`) -> `completed`. Semantics from
+DSH: `compaction/start` opens the lock (`turn: null` for a standalone manual
+compaction, otherwise the enclosing turn); `compaction/summary` is log-only
+and immediately followed by the surface replacement `user/message` carrying
+the summary; `compaction/end` closes the lock; `compaction/prune` is paired
+with its replacement. The exact durable events also arrive verbatim via
+`session/event`. When no compaction exists (or for unrelated sessions/events),
+the plugin emits nothing and stays silent.
+
+**Notification `compaction/summaryChunk`** (channel `"compaction"`): live
+summary token deltas observed from the `llm/stream` waterfall while a
+`compaction/start` transaction is active for that session. The plugin wraps
+the returned stream without changing chunks/order/errors and emits only
+`text-delta` chunks:
+
+```json
+{ "sessionId": "session-a", "compactionId": "cmp-1", "index": 0, "text": "Sum", "time": 1760000000500 }
+```
+
+`index` is a dense zero-based counter of emitted chunk notifications within
+that stream. Non-compaction `llm/stream` calls and streams without an active
+compaction pass through untouched. If DSH changes the `llm/stream` waterfall
+signature or a compaction engine streams without `purpose: "compaction"`,
+chunk notifications are absent/partial; durable `compaction/summary` still
+arrives.
+
+**`compaction.summary`** (`compaction/summary` alias) — request
+`{ "sessionId": "session-a", "compactionId"?: "cmp-1" }`. Result (latest
+matching compaction by transaction start order, or exact `compactionId` when
+supplied; active or finished):
 
 ```json
 {
   "sessionId": "session-a",
   "active": false,
   "compactionId": "cmp-1",
+  "status": "completed",
   "summary": [{ "type": "text", "text": "Summary..." }],
   "shadowedRange": { "start": 2, "end": 18 },
   "shadowedSeqs": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
   "shadowedTokenCount": 12345,
   "provider": "deepseek-official",
   "model": "deepseek-v4-flash",
+  "maxTokens": 2048,
   "usage": { "inputTokens": 1000, "outputTokens": 200 },
   "seq": 21,
   "startedAt": 1760000000000,
@@ -1379,100 +1619,158 @@ Result (latest matching compaction, active or finished):
 }
 ```
 
-If no compaction exists, `{ "sessionId": "...", "active": false, "compactionId": null }`.
-Cold-safe read from the session log/projection; `compactionId` selects an
-exact historical transaction when supplied.
+`turn`, `sourceCommandId`, `status`, `summary` (empty array before a summary
+event), `startedAt`/`endedAt`, and `lastError` are included when known; `seq`
+is the summary seq, else end seq, else start seq. If no compaction exists on
+the session, or a supplied `compactionId` matches no transaction, the result
+is exactly `{ "sessionId": "...", "active": false, "compactionId": null }`.
+Cold-safe via live Session snapshot or `ctx.sessionQuery.readSession`/
+`observeSession`; validation errors are `-32602`, missing Session `-32005`
+`SESSION_NOT_FOUND`, unavailable read source `-32003`
+(`services: ["sessionQuery"]`). The session log is authoritative; malformed
+compaction events are ignored.
 
-### 7.6 Session metadata, title, rename, fork, transcript (`sessions`, P1)
+### 7.6 Session metadata, title, rename, list, transcript (`sessions`, P1, ready)
 
-DSH pieces: `ctx.sessions`, `ctx.agents`, `ctx.sessionQuery`
-(`listSessions`, `observeSession`, `readSession`, `readSurface`,
-`readTitle`), `ctx.sessionTitle` (`get`, `rename`), `ctx.sessionProjections`
-(`snapshot`), and Host session-controller behavior for fork semantics.
+DSH pieces: `ctx.sessions` (`get`, `list`, `flush`), `ctx.agents`,
+`ctx.sessionQuery` (`listSessions`, `readSession`, `observeSession`,
+`readSurface`, `readTitleSnapshots`/`readTitle`), `ctx.sessionTitle` (`get`,
+`rename`), `ctx.sessionProjections` (`snapshot` values `title`, subagent
+projections), `ctx.workspaceRegistry.archivedSessionIds` (optional), durable
+`session/title` events, Cordis `session/created` / `session/disposed` /
+`session/flush` and `agent/created` / `agent/disposed` / `agent/status` /
+`agent/error`. Manifest: `state: "ready"`, `services: ["sessions",
+"sessionQuery", "sessionTitle"]`, methods `sessions.list`,
+`sessions.metadata`, `sessions.rename`, `sessions.transcript`,
+`sessions/updated`. Slash/singular aliases `sessions/list`, `session/list`,
+`sessions/metadata`, `session/metadata`, `sessions/rename`,
+`session/rename`, `sessions/transcript`, `session/transcript` are accepted.
+`session/fork`, `session/cancel`, and rewind are **not implemented** in this
+batch and are no longer advertised in the ready `sessions` manifest.
 
-**`session/list`** — request `{ "cursor"?: string, "cwd"?: string, "includeSubagents"?: boolean }`.
-Result:
+**SessionSummary** (used by list, metadata, resync, and notifications):
 
 ```json
 {
-  "sessions": [
-    {
-      "sessionId": "session-a",
-      "title": "Fix the build",
-      "createdAt": 1760000000000,
-      "updatedAt": 1760000005000,
-      "cwd": "/work",
-      "parentSessionId": "session-root",
-      "origin": "subagent",
-      "live": true,
-      "running": false,
-      "blank": false
-    }
-  ],
-  "nextCursor": "opaque-page-token"
+  "sessionId": "session-a",
+  "title": "Fix the build",
+  "titleSnapshot": {
+    "title": "Fix the build",
+    "messageSeqs": [1],
+    "source": { "kind": "provider", "provider": "first-prompt",
+      "model": { "provider": "deepseek-official", "model": "deepseek-v4-flash" } },
+    "eventSeq": 5,
+    "updatedAt": 1760000000100
+  },
+  "createdAt": 1760000000000,
+  "updatedAt": 1760000005000,
+  "cwd": "/work",
+  "parentSessionId": "session-root",
+  "origin": "subagent",
+  "live": true,
+  "running": false,
+  "blank": false,
+  "agentAvailable": true,
+  "archived": false,
+  "seq": 42
 }
 ```
 
-Cold-safe: reads `ctx.sessionQuery.listSessions()` and folds titles; never
-resumes Agents. `origin` is present only for subagent Sessions; `parentSessionId`
-is omitted unless the header records one. `running` is true only for a live
-Agent in `running` status. `nextCursor` is omitted on the last page.
+- `title` is `string | null`: live `ctx.sessionTitle.get(session)` first,
+  else fold of the latest durable `session/title` event, else projection
+  `title`; `titleSnapshot` is the full snapshot or `null`. `updatedAt` is the
+  maximum of `header.createdAt`, last durable event time, and
+  `titleSnapshot.updatedAt`. `blank` is true only when the log has no
+  `user/message` event (`assistant/message`-only/cold sessions can be blank).
+- `live` is true for a live Session (store/Agent), `running` is true only for
+  a live Agent with `status === "running"`, `agentAvailable` is true only
+  when `ctx.agents.get(sessionId)` resolves. `cwd`, `parentSessionId`
+  (`header.parentSession`), `origin` (only `"subagent"`), `isSeeded`,
+  `delegationDepth`, `agentPreset` are copied when present. `archived` is
+  included only when `ctx.workspaceRegistry.archivedSessionIds` is readable.
+  `seq` is the last durable event seq when known.
 
-**`session/metadata`** — request `{ "sessionId": "session-a" }`. Result:
+**`sessions.list`** (`sessions/list`, `session/list` aliases) — request
+`{ "cursor"?: string, "cwd"?: string, "includeSubagents"?: boolean }`.
+Result: `{ "sessions": [SessionSummary, ...] }` sorted by `updatedAt` desc
+then `createdAt` desc. `includeSubagents` defaults `false` (subagent-origin
+sessions excluded); `cwd` filters exact header `cwd`; `cursor` is accepted
+for forward compatibility but pagination/`nextCursor` is not implemented yet
+(one complete page returned). Reads live Sessions directly and cold Sessions
+through `ctx.sessionQuery` (live `listSessions` + `readSession`/
+`observeSession`, no Agent resume). Unreadable/corrupt rows still surface
+header-only facts best effort. Requires a live store or `ctx.sessionQuery`;
+neither -> `-32003` (`services: ["sessions", "sessionQuery"]`).
+
+**`sessions.metadata`** (`sessions/metadata` alias) — request
+`{ "sessionIds"?: ["session-a", ...] }` (`sessionId` singular also accepted as
+a one-element selection). Result: `{ "sessions": [SessionSummary, ...] }`.
+With explicit ids, preserves input order and reports a missing id as
+`-32005` `data.code = "SESSION_NOT_FOUND"`; with no selection, returns all
+logical sessions (including subagents) sorted newest first. Requires storage
+as above; absent -> `-32003`.
+
+**`session/metadata`** — request `{ "sessionId": "session-a" }`. Detailed
+single-session result:
 
 ```json
 {
   "sessionId": "session-a",
   "header": { "version": 4, "id": "session-a", "createdAt": 1760000000000, "cwd": "/work", "isSeeded": false },
-  "title": {
-    "title": "Fix the build",
-    "messageSeqs": [1],
-    "source": { "kind": "provider", "provider": "first-prompt", "model": { "provider": "deepseek-official", "model": "deepseek-v4-flash" } },
-    "eventSeq": 5,
-    "updatedAt": 1760000000100
-  },
+  "title": { "title": "Fix the build", "messageSeqs": [1],
+    "source": { "kind": "provider", "provider": "first-prompt" }, "eventSeq": 5, "updatedAt": 1760000000100 },
   "live": true,
   "liveAgent": true,
+  "agentAvailable": true,
   "running": false,
+  "blank": false,
+  "updatedAt": 1760000005000,
+  "cwd": "/work",
+  "parentSessionId": "session-root",
+  "origin": "subagent",
+  "archived": false,
+  "seq": 42,
   "model": { "provider": "deepseek-official", "model": "deepseek-v4-flash", "reasoningEffort": "medium" },
-  "permissions": { "current": "workspace-write" },
-  "queue": { "nextTurn": [], "nextStep": [] }
+  "permissions": { "current": "workspace-write", "sandbox": "workspace-write", "approval": "ask" },
+  "queue": { "nextTurn": [], "nextStep": [] },
+  "summary": { /* SessionSummary */ }
 }
 ```
 
-`title`, `model`, `permissions`, and `queue` are `null`/absent when
-unavailable or no live Agent exists. `header` matches DSH `SessionHeader`
-(`version` is the current session format version, `isSeeded`, optional
-`parentSession`, `origin: "subagent"`, `delegationDepth`, `agentPreset`).
+`title` is the title snapshot or `null`; `model` comes from the latest
+`request/header` config when present; `permissions` is best-effort from
+`permissionPresets`/durable events for a live Session; `queue` is present
+only when live `agent.inbox.nextTurn`/`nextStep` arrays exist. Optional
+fields are omitted when unavailable. Cold-safe; missing Session ->
+`-32005` `SESSION_NOT_FOUND`; no storage -> `-32003`
+(`services: ["sessionQuery"]`).
 
-**`session/rename`** — request `{ "sessionId": "session-a", "title": "New title" }`.
-Result: `{ "sessionId": "session-a", "title": "New title", "seq": 42 }`.
-Maps to `ctx.sessionTitle.rename(liveSession, title)`: appends a
-`session/title` event with `source: { kind: "user" }` and pins the title
-(automatic title generation stops). Empty/whitespace-only normalized title ->
-`-32602` with `data.code = "SESSION_TITLE_INVALID"`. Requires the Session to
-be live in `ctx.sessions`; otherwise `-32005`. Invalid title bytes ->
-`-32602`.
-
-**`session/fork`** — request:
+**`sessions.rename`** (`sessions/rename`, `session/rename` aliases) — request
+`{ "sessionId": "session-a", "title": "New title" }`. Result:
 
 ```json
-{ "sessionId": "session-a", "atSeq": 17, "title": "Fork of Fix the build" }
+{
+  "sessionId": "session-a",
+  "title": "New title",
+  "seq": 42,
+  "metadata": { /* resulting SessionSummary */ }
+}
 ```
 
-Result: `{ "sessionId": "session-child-new" }`. Semantics mirror the Host
-session controller's fork: `atSeq` is an inclusive source-event seq; omitted
-selects the latest completed-turn prefix (synthetic fork closers are appended
-for an open cut by `buildForkSeed`); the child is created through
-`ctx.agents.create` with `seed`, `inheritedEventCount = boundary + 1`,
-`meta.isSeeded = true`, same `cwd`/preset, and optional workspace attach;
-optional `title` renames the child. `atSeq` out of range or no completed turn
--> `-32007` (`SESSION_FORK_UNAVAILABLE`); source not found -> `-32005`;
-session not composed for fork (missing agents/workspace/preset plumbing) ->
-`-32003`. Durable source lineage remains in the child header (`isSeeded`,
-event prefix `session/end-seed { inherited: true }`).
+Requires `ctx.sessionTitle.rename(session, title)` and the Session to be live
+in `ctx.agents`/`ctx.sessions` (renames append a durable `session/title` event
+with `source: { "kind": "user" }` and pin the title so automatic generation
+stops). Whitespace-only or normalize-empty title -> `-32602` with
+`data.code = "SESSION_TITLE_INVALID"` (DSH `SessionTitleInvalidError` maps the
+same); non-live Session -> `-32005` `data.code = "SESSION_NOT_LIVE"`; missing
+`ctx.sessionTitle`/`rename` -> `-32003` (`services: ["sessionTitle"]`). The
+appended `session/title` event flows through `session/event` and produces
+`sessions/updated` (`kind: "title"`); clients must not require a second
+rename-specific notification. Other DSH rename failures map to `-32603` with
+`data.code` when available.
 
-**`session/transcript`** — request:
+**`sessions.transcript`** (`sessions/transcript`, `session/transcript`
+aliases) — request:
 
 ```json
 {
@@ -1493,45 +1791,60 @@ Result:
   "header": { "version": 4, "id": "session-a", "createdAt": 1760000000000, "cwd": "/work", "isSeeded": false },
   "cursor": 49,
   "inheritedEventCount": 0,
+  "live": false,
   "events": [ /* SessionEvent envelopes in ascending seq order */ ],
   "hasMore": false
 }
 ```
 
-- `view`: `"log"` (default) returns raw contiguous log events; `"surface"`
-  returns current model-surface events (`readSurface`, with `surfaceOp`
-  projection and `capturedThroughSeq` as `cursor`). `inheritedEventCount` is
-  the fork-inherited prefix length.
-- `throughSeq` is an inclusive cut (default latest); `afterSeq` is an
-  exclusive lower bound; `beforeSeq` is an exclusive upper bound for backward
-  pages; `maxMessages` bounds message-aligned pages. Invalid bounds ->
-  `-32602`. Cold-safe via `ctx.sessionQuery.observeSession` (does not resume
-  or mutate the Session). Missing Session -> `-32005`.
-- For subagent child transcripts, use the same shape through
-  `subagents/transcript`.
+- `view`: `"log"` (default) returns raw durable log events from the live
+  Session snapshot or cold-safe `ctx.sessionQuery.readSession`/
+  `observeSession`; `"surface"` uses `ctx.sessionQuery.readSurface` and
+  returns current surface events with `capturedThroughSeq` as `cursor`
+  (requires `sessionQuery`).
+- `afterSeq` is an exclusive lower bound; `beforeSeq` is an exclusive upper
+  bound for backward pages; `throughSeq` is an inclusive upper cut. Invalid
+  non-integer/negative bounds or other views -> `-32602`.
+- `maxMessages` is a positive event-count page limit in this implementation
+  (not strictly DSH message-aligned paging): with `afterSeq` it keeps the
+  earliest page after the bound (forward catch-up), otherwise it keeps the
+  newest page; `hasMore` is true only when that limit truncated the result.
+  `cursor` is the last returned event seq, else the bound/snapshot cursor.
+- Cold-safe (does not resume or mutate a Session). Missing Session ->
+  `-32005` `SESSION_NOT_FOUND`; no live/query source -> `-32003`
+  (`services: ["sessionQuery"]`).
 
-**`session/cancel`** — request `{ "sessionId": "session-a" }`. Result:
-`{ "accepted": true }`. Calls `agent.cancel({ kind: "user" })` on the live
-Agent: aborts the active turn/task but retains pending inbox work (use
-`queue/update` to remove pending items; cancel with `keepInbox` semantics
-matches the DSH session controller). No live Agent -> `-32005`.
-
-**Notification `session/updated`** (channel `"session-meta"`), convenience
-union mapped from `session/created`, `session/disposed`, `agent/status`,
-`session/title`, and `agent/error`:
+**Notification `sessions/updated`** (channel `"session-meta"`), routed to the
+session id and, for subagent children, the parent/root session ids. Union
+mapped from `session/created`, `session/disposed`, `agent/created`,
+`agent/disposed`, `agent/status`, `agent/error`, `session/title`, and
+`session/flush`:
 
 ```json
-{ "kind": "created", "session": { /* SessionSummary */ } }
+{ "kind": "created", "sessionId": "session-a", "session": { /* SessionSummary */ } }
 { "kind": "disposed", "sessionId": "session-a" }
-{ "kind": "status", "sessionId": "session-a", "running": true }
-{ "kind": "title", "sessionId": "session-a", "title": "Fix the build", "seq": 5, "source": { "kind": "user" } }
-{ "kind": "error", "sessionId": "session-a", "message": "provider failure" }
+{ "kind": "status", "sessionId": "session-a", "running": true, "liveAgent": true,
+  "session": { /* SessionSummary */ } }
+{ "kind": "title", "sessionId": "session-a", "title": "Fix the build", "seq": 5,
+  "source": { "kind": "user" }, "updatedAt": 1760000000100, "session": { /* SessionSummary */ } }
+{ "kind": "error", "sessionId": "session-a", "message": "provider failure",
+  "session": { /* SessionSummary */ } }
+{ "kind": "flushed", "sessionId": "session-a", "seq": 42,
+  "session": { /* SessionSummary */ } }
 ```
 
-`title` may be `null` before the first title. Durable facts remain the
-authoritative `session/event` stream.
+- `kind: "status"` also carries raw `source` (`agent/created`,
+  `agent/disposed`, `agent/status`) for subagent tracking on `subagents/update`;
+  session-meta status events omit `source`. `liveAgent` is true for live
+  Agent status/created events and false for disposal.
+- `title` may be absent before the first title; title events are the durable
+  source of truth (`session/event`) and also emit `sessions/updated`.
+  Child session title events additionally update the tracked subagent patch.
+- `session/flush` is observed synchronously (the observer returns undefined and
+  never delays or vetoes the awaited DSH flush); `kind: "flushed"` reports the
+  current cursor. No synthetic disposable/rename notifications are fabricated.
 
-### 7.7 Queue and steer (`queue`, P1)
+### 7.7 Queue and steer (`queue`, P1, planned)
 
 DSH pieces: `agent.followup(message)` / `agent.steer(message)` /
 `agent.inbox` (`nextTurn`, `nextStep`, `append`, `prepend`, `replace`,
@@ -1774,11 +2087,14 @@ the consuming `jobs.read` API. If `ctx.jobs` is absent, all methods return
 3. Cordis resolves the row's `inject`, imports `index.js`, and calls
    `apply(ctx, config)`.
 4. `apply` registers one `ctx.effect`:
-   - subscribes `agent/assistant-stream`, `session/event`, `commands/change`,
-     `permission-presets/catalog-changed`, and `user-questions/request`
-     (prepended waterfall answerer) with `{ global: true }`, and registers the
-     prepended `approval/request` observer that publishes metadata then calls
-     `next()`;
+   - subscribes with `{ global: true }`: `agent/assistant-stream`,
+     `session/event`, `subagent/start`, `subagent/end`, `agent/created`,
+     `agent/disposed`, `agent/status`, `agent/error`, `session/created`,
+     `session/disposed`, `session/flush` (sync observer),
+     `llm/stream` (observer waterfall wrapper for compaction summary chunks),
+     `commands/change`, `permission-presets/catalog-changed`, the
+     `user-questions/request` prepended waterfall answerer, and the prepended
+     `approval/request` metadata observer that always calls `next()`;
    - lazily subscribes to `ctx.jobs.events` when `ctx.jobs` is mounted;
    - creates the loopback server (Unix socket or TCP), binds it, sets
      `0600` on the socket, writes the discovery file atomically with `0600`;
@@ -1798,18 +2114,21 @@ idempotently:
 1. Cancel/reject every pending user question (with sideband-local
    `UserQuestionError` `ASK_CANCELLED`), clearing pending indexes, timers, and
    abort listeners. Unsubscribe all Cordis listeners (`agent/assistant-stream`,
-   `session/event`, `commands/change`, `permission-presets/catalog-changed`,
-   `user-questions/request`, `approval/request`) and the `ctx.jobs.events`
-   subscription.
+   `session/event`, `subagent/start`, `subagent/end`, `agent/created`,
+   `agent/disposed`, `agent/status`, `agent/error`, `session/created`,
+   `session/disposed`, `session/flush`, `llm/stream`, `commands/change`,
+   `permission-presets/catalog-changed`, `user-questions/request`,
+   `approval/request`) and the `ctx.jobs.events` subscription.
 2. Destroy all client sockets (aborting each connection's in-flight abortable
-   requests and clearing subscriptions).
+   requests, including `commands.execute` and `subagents.prompt`, and clearing
+   subscriptions).
 3. Close the listening server (accepting no new connections) and unlink the
    Unix socket path it owned.
 4. Remove the discovery file only if it still contains this process's `pid`
    and `token` (never delete a newer process's discovery file).
-5. All question timers, approval observers, job event subscriptions, and
-   in-flight command signals are owned by the same effect; no work runs after
-   disposal.
+5. All question timers, approval observers, job event subscriptions,
+   compaction stream wrappers, and in-flight command/subagent-prompt signals
+   are owned by the same effect; no work runs after disposal.
 
 ### 8.3 Client connect/reconnect/resync
 
@@ -1826,12 +2145,16 @@ idempotently:
 4. **Subscribe:** send `subscribe` with session filter and channels. The
    result's `subscriptionId` scopes notifications on this connection; `cursors`
    is advisory only.
-5. **Resync (planned):** for sessions the UI already knows, discard live
-   drafts and call `session/resync` with the last applied durable `seq`
-   (`afterSeq`) and `assistantStream: true`; apply returned snapshot/events,
-   set the cursor to `result.cursor`, and process subsequent notifications with
-   `event.seq > cursor`. Deduplicate durable events by `(sessionId, seq)`;
-   handle assistant-stream baselines as in §5.4.
+5. **Resync (basic snapshot):** discard live assistant-stream drafts and call
+   `resync` with optional `sessions`/`channels` for current subagent,
+   compaction, and session metadata snapshots, and/or `session/resync` with
+   `sessionId` and optional `afterSeq` for a per-session metadata/event
+   snapshot. Set the cursor to `result.cursor` (or `cursors[sessionId]`), and
+   process subsequent notifications with `event.seq > cursor`. Deduplicate
+   durable events by `(sessionId, seq)`. Results declare
+   `limits.assistantStreamBaseline: false` and `limits.fullJournalReplay:
+   false`; there is no active-attempt baseline or replay of missed events
+   before `afterSeq`/current snapshot.
 6. **Reconnect:** on socket close, remove in-flight requests, keep or mark
    live drafts stale, and loop from step 1 with bounded exponential backoff.
    Discovery file disappearance usually means the DSH process exited; retry
@@ -1855,9 +2178,10 @@ idempotently:
   close after flushing the error.
 - Feature handlers translate DSH errors to the error table with stable
   `data.code` values (for example `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`,
+  `SESSION_NOT_FOUND`, `SESSION_TITLE_INVALID`, `SUBAGENT_NOT_FOUND`,
   `UNKNOWN_PRESET`, `BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`,
-  `COMMAND_FAILED`, `JOB_NOT_FOUND`) and do not leak stack traces or tokens.
-  Planned feature handlers must follow the same rule.
+  `COMMAND_FAILED`, `JOB_NOT_FOUND`, `CANCELLED`) and do not leak stack
+  traces or tokens. Planned feature handlers must follow the same rule.
 - No stdout/stderr logging anywhere in the plugin. Use no `console.*`, no
   `process.stdout.write`, and no DSH logger that writes to stdout.
 
@@ -1877,14 +2201,14 @@ idempotently:
 
 ### P1 — complete session surfaces
 
-| Feature | Integration point |
-|---|---|
-| Resync (`session/resync`) | Reconnect path: baseline transcript + projections + active stream accumulator; gap detection and re-snapshot. |
-| Subagents | Sidebar/agent tree: `subagents/update` for lifecycle, `subagents/list` for tree/catalog, `subagents/transcript` for child conversation view, `subagents/prompt`/`interrupt` for continuable children. |
-| Compaction | Status/spinner and summary card: `compaction/update` (start/summary/end/prune) and `compaction/summary` for the latest transaction; correlate with replacement `user/message` surface event. |
-| Goals | Goal panel: `goals/state` notifications, `goals/get`, `goals/control` with compare-and-set `GoalRef` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`); display stale-revision conflicts and re-fetch. |
-| Sessions metadata/title/fork/transcript | Session picker/list, title editing (`session/rename` + `session/title` events), transcript viewer/history paging (`session/transcript`), fork action (`session/fork`), `session/updated` notifications; keep ACP session lifecycle intact unless a later slice explicitly migrates it. |
-| Queue/steer | Composer queue UI: `queue/list`, `queue/submit` (queue vs steer), `queue/update` (edit/remove/steer), `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort. |
+| Feature | DSH side / state | Integration point |
+|---|---|---|
+| Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; gap detection/full stream baseline pending. |
+| Subagents | Ready: `ctx.subagents` (`listDescendants`, `prompt`, `interruptByUser`/`interrupt`), `subagent/start|end`, durable `subagent/catalog|descriptor`, projections `subagentCatalog|subagentTiming|subagent`, child agent status events. | Sidebar/agent tree: `subagents/update` for lifecycle/state/capabilities, `subagents.list` for tree/catalog (including `origin: subagent` children excluded from ACP), `subagents.transcript` for child conversation view, `subagents.prompt`/`interrupt` for continuable children. |
+| Compaction | Ready: durable `compaction/start|summary|end|prune`, `llm/stream` summary chunk observer, `compaction.summary` log fold. | Status/spinner and summary card: `compaction/update` (start/summary/end/prune + ACP-style status), `compaction/summaryChunk` live deltas, `compaction.summary` for latest/exact transaction; correlate with replacement `user/message` surface event. |
+| Sessions metadata/title/list/rename/transcript | Ready for `sessions.list`, `sessions.metadata`, `session/metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated` (session/title/agent/session lifecycle); `session/fork`, `session/cancel`, rewind **planned**. | Session picker/list (including archived/agentAvailable/blank/origin/parent), title editing (`sessions.rename` + `sessions/updated` `kind: "title"`), transcript viewer/history paging (`sessions.transcript` log/surface), and sideband browsing of subagent-origin sessions; keep ACP session lifecycle intact. |
+| Goals | Planned; contract below still future. | Goal panel: `goals/state` notifications, `goals/get`, `goals/control` with compare-and-set `GoalRef` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`); display stale-revision conflicts and re-fetch. |
+| Queue/steer | Planned; contract below still future. | Composer queue UI: `queue/list`, `queue/submit` (queue vs steer), `queue/update` (edit/remove/steer), `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort. |
 
 ### P2 — jobs (read/control foundation delivered)
 
@@ -1942,6 +2266,40 @@ plugin stdout bytes; P0 feature behaviors with a mock ctx:
   `job/registered`/`job/settled` `jobs/event`, and absent-service
   `FEATURE_UNAVAILABLE` with `servicesAvailable: false`.
 
+P1 feature behaviors with the mock ctx:
+
+- subagents: `subagent/start`/`subagent/end` notifications with
+  state/capabilities/label/cwd/seq/routing, continuable epoch reset and stale
+  error end state `needs_action`, parent `subagent/catalog` notification,
+  child `agent/created|status|disposed` updates, `subagents.list` (child +
+  alias, mode/label/name/path/state/capabilities), `subagents.transcript`
+  membership validation and paging (`maxMessages`, `hasMore`), `subagents.prompt`
+  string/part content, `mode`/`delivery`, explicit/generated `requestId`,
+  typed not-resumable error, and `$/cancel_request` abort; `subagents.interrupt`
+  receipt and validation;
+- compaction: `compaction/start|summary|end|prune` `compaction/update`
+  start/summary/end/prune with in_progress/completed/failed/cancelled status
+  mapping, live `compaction/summaryChunk` from the `llm/stream` wrapper with
+  non-compaction passthrough, `compaction.summary` active/completed/exact
+  transaction/unknown-id/no-compaction silence, and no updates for a session
+  without compaction;
+- sessions metadata/title/list/rename/transcript: `sessions.list` with
+  cwd/includeSubagents filtering and cold `sessionQuery` title/updatedAt/blank/
+  archived metadata, `sessions.metadata` batch order/presence, detailed
+  `session/metadata` (model/permissions/queue), `session/title` event ->
+  `sessions/updated` title notification, empty-title rejection, successful
+  `sessions.rename`/`session/rename` metadata and user-title notification,
+  missing-live rename, cold `sessions.transcript` log/surface paging and
+  bounds/invalid view errors, plus `sessions/updated` created/disposed/status/
+  error/flushed lifecycle notifications;
+- resync: full `resync` snapshot (subagent entries, compaction snapshots,
+  session-meta summaries, cursors, limits flags), channel/session filtering,
+  invalid-channel rejection, `session/resync` per-session snapshot with
+  `afterSeq` filtering and no active-stream baseline, and missing-id errors;
+- absent-service typed `FEATURE_UNAVAILABLE` paths for every new RPC with the
+  expected `data.services`, plus listener/socket/discovery cleanup after each
+  scenario and zero plugin stdout bytes.
+
 The test uses synthetic payload shapes and mock services matching DSH
 0.2.2-rc.5 APIs, not a live DSH process.
 
@@ -1963,10 +2321,18 @@ The test uses synthetic payload shapes and mock services matching DSH
 5. Verify jobs against the real `dsh-jobs-local` registry (owner fencing,
    streaming output cursor, kill/settlement events) and permission
    catalog/session-event folds.
-6. Confirm cleanup on ACP disconnect/SIGTERM cancels pending questions,
-   unsubscribes jobs/listeners, removes the socket and discovery file, and
-   leaves ACP stdout pure.
-7. Check plugin display metadata/icon rendering in the Plugin Manager
+6. Verify P1 against real DSH services/events: `subagent/start|end` payloads
+   and scoped carrier delivery for local one-shot/continuable and external
+   children; `subagent/catalog`/`descriptor` and permission-scoped
+   `subagents.prompt`/`interruptByUser`; real child Session transcripts
+   (including `origin: "subagent"` children excluded from ACP); real
+   `compaction/start|summary|end|prune` and `llm/stream` summary deltas;
+   `session/title`/rename and `session/created|disposed|flush` notifications;
+   `resync`/`session/resync` against a real live/cold history.
+7. Confirm cleanup on ACP disconnect/SIGTERM cancels pending questions and
+   in-flight subagent prompts, unsubscribes new listeners/`llm/stream`,
+   removes the socket and discovery file, and leaves ACP stdout pure.
+8. Check plugin display metadata/icon rendering in the Plugin Manager
    (locale files and SVG are present; visual rendering not verified).
 
 **Residual risks / open points:**
@@ -1974,10 +2340,61 @@ The test uses synthetic payload shapes and mock services matching DSH
 - **Real DSH loader/module shape:** the package exports named `name`,
   `inject`, `apply`; the loader unwraps module namespace/default and resolves
   row `inject`. This follows DSH source but was not executed in a real DSH.
-- **No e2e coverage of P0 features:** their contracts derive from installed
+- **No e2e coverage of P0/P1 features:** their contracts derive from installed
   0.2.2-rc.5 source APIs and mock tests; service names/methods/events could
   change across DSH versions. `engines.dsh` is pinned to
-  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. P1 features remain planned.
+  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. Goals, queue/steer, and session
+  fork/cancel/rewind remain planned; full journal/assistant-stream resync is
+  not implemented.
+- **P1 real-event assumptions:** `subagent/start|end` are scoped to the tree
+  root carrier in DSH; the plugin observes globally and reads
+  `parentSessionId`/`id` from the payload, resolving root by walking live
+  `SessionHeader.parentSession`. Cold/missing headers fall back to the direct
+  parent. `subagentCatalog`/`subagentTiming`/`subagent` projections are read
+  when `ctx.sessionProjections` is mounted; otherwise durable events/headers
+  are used. Verify on a real multi-level tree and continuable child resume.
+- **Subagent prompt authority:** DSH `subagents.prompt` authorizes on the
+  target Session/active tree; the sideband is same-user trusted and does not
+  add its own authorization. `requestId` generation is sideband-local when the
+  client omits it; duplicate/echo behavior on retry must be handled by clients
+  using their own idempotent `requestId`. `subagents.interrupt` accepts idle/
+  absent targets per DSH and only acknowledges admission.
+- **Compaction observation:** durable event folding is authoritative. Live
+  `compaction/summaryChunk` depends on DSH's `llm/stream` waterfall exposing
+  `options.purpose === "compaction"` and `options.sessionId`; if the engine
+  changes its stream metadata, chunks are absent while durable summary
+  notifications still work. `compaction/prune` has no `compactionId`;
+  `compaction/end` cancellation is inferred from `/cancel|abort/i` in the
+  error string, otherwise failed. On `session/disposed` the active lock is
+  cleared without fabricating an end notification.
+- **Resync is snapshot-only:** `resync`/`session/resync` do not replay a full
+  journal page series, do not track gaps, and do not seed an active assistant
+  stream attempt (`limits.assistantStreamBaseline: false`). `cursors` from
+  `resync` are snapshot-derived and partial when `session-meta` is not
+  requested. `resync` subagent/compaction snapshots are best-effort over live
+  sessions/requested ids and `listDescendants`; they are not a cross-process
+  durable journal. Clients must re-read transcripts/surfaces and discard live
+  drafts after reconnect.
+- **Transcript paging caveat:** `maxMessages` is an event-count window in this
+  batch (forward earliest page with `afterSeq`, otherwise newest page), not
+  DSH's message-aligned grouping; `session/list` does not yet paginate
+  (`cursor` accepted, no `nextCursor`). `sessions.metadata` requires a live
+  store or `ctx.sessionQuery`; cold reads use `readSession`/`observeSession`
+  and never resume Agents. Titles for cold sessions come from folded
+  `session/title` events (no background title recovery like the TUI).
+- **Session metadata/rename timing:** rename relies on DSH
+  `sessionTitle.rename` appending `session/title`; the resulting
+  `sessions/updated` notification is produced by the `session/event`
+  observer (clients must not assume a second rename method notification).
+  `sessions/updated` for child sessions is routed to parent/root subscribers
+  as well as child subscribers; clients deduplicate by `(sessionId, seq/kind)`
+  where needed. `session/flush` observation is synchronous and non-blocking.
+- **Subagent child metadata:** child sessions originate from
+  `sessions.list(includeSubagents: true)`/`sessions.metadata`/`subagents.list`
+  and are excluded by default from `sessions.list`; clients must pass
+  `includeSubagents` or use subagent endpoints to show them. `origin` is only
+  emitted for `"subagent"` headers; ordinary forks that retain
+  `parentSession` are not classified as subagents by DSH or this plugin.
 - **Question answerer semantics:** cancel/abort reject with a locally created
   `UserQuestionError` shape (`name`/`message`/`code`) rather than importing
   `@deepseek-ai/dsh-user-questions`, to keep the plugin dependency-free. DSH's

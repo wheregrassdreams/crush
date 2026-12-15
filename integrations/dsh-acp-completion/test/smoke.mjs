@@ -23,6 +23,25 @@ import { apply } from '../index.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+const PLUGIN_EVENTS = [
+  'agent/assistant-stream',
+  'session/event',
+  'subagent/start',
+  'subagent/end',
+  'agent/created',
+  'agent/disposed',
+  'agent/status',
+  'agent/error',
+  'session/created',
+  'session/disposed',
+  'session/flush',
+  'llm/stream',
+  'commands/change',
+  'permission-presets/catalog-changed',
+  'user-questions/request',
+  'approval/request',
+]
+
 function createMockCtx(services = {}) {
   const listeners = new Map()
   const disposers = []
@@ -85,6 +104,9 @@ function createMockCtx(services = {}) {
     },
     listenerCount(event) {
       return (listeners.get(event) ?? []).length
+    },
+    handlers(event) {
+      return [...(listeners.get(event) ?? [])].map(entry => entry.handler)
     },
     async dispose() {
       for (const dispose of disposers.splice(0).reverse()) {
@@ -324,7 +346,7 @@ async function runUnixScenario(root) {
     assert.equal(initialized.protocolVersion, 1)
     assert.equal(initialized.server.name, '@local/dsh-acp-completion')
     assert.equal(initialized.authenticated, true)
-    assert.deepEqual(initialized.negotiatedFeatures, ['streaming', 'session-events', 'commands'])
+    assert.deepEqual(initialized.negotiatedFeatures, ['streaming', 'session-events', 'resync', 'commands'])
     assert.equal(initialized.features.streaming.state, 'ready')
     assert.equal(initialized.features['session-events'].state, 'ready')
     assert.equal(initialized.features.commands.state, 'ready')
@@ -335,7 +357,15 @@ async function runUnixScenario(root) {
     assert.equal(initialized.features.permissions.servicesAvailable, false)
     assert.equal(initialized.features.jobs.state, 'ready')
     assert.equal(initialized.features.jobs.servicesAvailable, false)
-    assert.equal(initialized.features.resync.state, 'planned')
+    assert.equal(initialized.features.resync.state, 'ready')
+    assert.equal(initialized.features.resync.servicesAvailable, false)
+    assert.equal(initialized.features.subagents.state, 'ready')
+    assert.equal(initialized.features.subagents.servicesAvailable, false)
+    assert.equal(initialized.features.compaction.state, 'ready')
+    assert.equal(initialized.features.compaction.servicesAvailable, false)
+    assert.equal(initialized.features.sessions.state, 'ready')
+    assert.equal(initialized.features.sessions.servicesAvailable, false)
+    assert.equal(initialized.features.goals.state, 'planned')
     assert.equal(initialized.features.goals.servicesAvailable, false)
     assert.equal(initialized.limits.maxMessageBytes, 16 * 1024 * 1024)
 
@@ -459,14 +489,7 @@ async function runUnixScenario(root) {
     )
 
     await mock.dispose()
-    for (const event of [
-      'agent/assistant-stream',
-      'session/event',
-      'commands/change',
-      'permission-presets/catalog-changed',
-      'user-questions/request',
-      'approval/request',
-    ]) {
+    for (const event of PLUGIN_EVENTS) {
       assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
     }
     await assert.rejects(access(socketPath), error => error.code === 'ENOENT')
@@ -783,9 +806,16 @@ async function runFeatureScenario(root) {
     assert.equal(initialized.features.permissions.servicesAvailable, true)
     assert.equal(initialized.features.jobs.state, 'ready')
     assert.equal(initialized.features.jobs.servicesAvailable, true)
-    assert.equal(initialized.features.resync.state, 'planned')
+    assert.equal(initialized.features.resync.state, 'ready')
+    assert.equal(initialized.features.subagents.state, 'ready')
+    assert.equal(initialized.features.subagents.servicesAvailable, false)
+    assert.equal(initialized.features.compaction.state, 'ready')
+    assert.equal(initialized.features.compaction.servicesAvailable, false)
+    assert.equal(initialized.features.sessions.state, 'ready')
+    assert.equal(initialized.features.sessions.servicesAvailable, false)
     assert.deepEqual(initialized.negotiatedFeatures, [
-      'streaming', 'session-events', 'commands', 'user-questions', 'permissions', 'jobs',
+      'streaming', 'session-events', 'resync', 'commands', 'user-questions', 'permissions',
+      'subagents', 'compaction', 'sessions', 'jobs',
     ])
 
     const subscribed = await peer.request('subscribe', {
@@ -1251,14 +1281,7 @@ async function runFeatureScenario(root) {
     await closingRejected
     assert.equal(feature.jobSubscriptions.every(entry => entry.active === false), true)
     assert.equal(feature.jobSubscriptionsDisposed(), 1)
-    for (const event of [
-      'agent/assistant-stream',
-      'session/event',
-      'commands/change',
-      'permission-presets/catalog-changed',
-      'user-questions/request',
-      'approval/request',
-    ]) {
+    for (const event of PLUGIN_EVENTS) {
       assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
     }
     await peer.waitClose()
@@ -1296,7 +1319,10 @@ async function runNoServicesScenario(root) {
     const peer = await connectPeer(discovery)
     peers.push(peer)
     const initialized = await initializePeer(peer, token)
-    for (const feature of ['commands', 'user-questions', 'permissions', 'jobs']) {
+    for (const feature of [
+      'commands', 'user-questions', 'permissions', 'jobs',
+      'subagents', 'compaction', 'sessions', 'resync',
+    ]) {
       assert.equal(initialized.features[feature].state, 'ready')
       assert.equal(initialized.features[feature].servicesAvailable, false, `${feature} servicesAvailable`)
     }
@@ -1326,6 +1352,28 @@ async function runNoServicesScenario(root) {
       'userQuestions continued answer unavailable',
     )
     assert.equal(questionError.data?.code, 'FEATURE_UNAVAILABLE')
+
+    // P1 absent-service paths return typed FEATURE_UNAVAILABLE.
+    const absentCases = [
+      ['subagents.list', { parentSessionId: 'session-a' }, ['subagents']],
+      ['subagents.prompt', { childSessionId: 'session-child', content: 'hello' }, ['subagents']],
+      ['subagents.interrupt', { childSessionId: 'session-child' }, ['subagents']],
+      ['subagents.transcript', { childSessionId: 'session-child' }, ['sessionQuery']],
+      ['compaction.summary', { sessionId: 'session-a' }, ['sessionQuery']],
+      ['sessions.list', {}, ['sessions', 'sessionQuery']],
+      ['sessions.metadata', {}, ['sessions', 'sessionQuery']],
+      ['sessions.rename', { sessionId: 'session-a', title: 'New title' }, ['sessionTitle']],
+      ['sessions.transcript', { sessionId: 'session-a' }, ['sessionQuery']],
+      ['session/metadata', { sessionId: 'session-a' }, ['sessionQuery']],
+      ['resync', {}, ['sessions', 'sessionQuery']],
+      ['session/resync', { sessionId: 'session-a' }, ['sessionQuery']],
+    ]
+    for (const [method, params, services] of absentCases) {
+      const response = await peer.request(method, params)
+      const error = assertRpcError(response, -32003, `${method} unavailable`)
+      assert.equal(error.data?.code, 'FEATURE_UNAVAILABLE', `${method} code`)
+      assert.deepEqual(error.data?.services, services, `${method} services`)
+    }
     assert.equal((await peer.request('ping')).result.pong, true)
 
     // A pending question is cancelled when its only eligible connection drops.
@@ -1355,6 +1403,1118 @@ async function runNoServicesScenario(root) {
     await disconnectRejected
 
     await mock.dispose()
+    for (const event of PLUGIN_EVENTS) {
+      assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
+    }
+    await assert.rejects(access(socketPath), error => error.code === 'ENOENT')
+    await assert.rejects(access(discoveryFile), error => error.code === 'ENOENT')
+  } finally {
+    process.stdout.write = originalWrite
+    for (const peer of peers) {
+      try {
+        peer.close()
+      } catch {
+        // Already closed.
+      }
+    }
+    await mock.dispose().catch(() => {})
+  }
+  assert.equal(capturedStdout, '', 'plugin must not write stdout')
+}
+
+function createP1Mock() {
+  const calls = {
+    names: [],
+    subagentsPrompt: [],
+    subagentsPromptSignals: [],
+    subagentsInterrupt: [],
+    subagentList: [],
+    rename: [],
+  }
+  const makeSession = (id, headerInput, events = []) => {
+    const header = { version: 4, id, ...headerInput }
+    const session = {
+      id,
+      header,
+      events,
+      seq: events.reduce((max, event) => Math.max(max, (event.seq ?? -1) + 1), 0),
+      inheritedEventCount: 0,
+      snapshotEvents() {
+        return this.events
+      },
+    }
+    return session
+  }
+  const parentSession = makeSession('session-a', { createdAt: 1000, cwd: '/work', isSeeded: false }, [
+    { type: 'permission/preset', seq: 0, time: 1000, data: { preset: 'workspace-write' } },
+    { type: 'sandbox/mode', seq: 1, time: 1001, data: { mode: 'workspace-write' } },
+    { type: 'approval/policy', seq: 2, time: 1002, data: { policy: 'ask' } },
+    {
+      type: 'user/message', seq: 3, time: 1010,
+      data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Hello' }] },
+    },
+    {
+      type: 'request/header', seq: 4, time: 1100,
+      data: {
+        header: {
+          config: {
+            provider: 'deepseek-official',
+            model: 'deepseek-v4-flash',
+            reasoningEffort: 'medium',
+          },
+        },
+      },
+    },
+  ])
+  const childSession = makeSession('session-child', {
+    createdAt: 2000,
+    cwd: '/work',
+    isSeeded: false,
+    origin: 'subagent',
+    parentSession: 'session-a',
+    delegationDepth: 1,
+  }, [
+    {
+      type: 'subagent/descriptor', seq: 0, time: 2000,
+      data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'Investigate tests' },
+    },
+    {
+      type: 'user/message', seq: 1, time: 2050,
+      data: { id: 'cu1', role: 'user', content: [{ type: 'text', text: 'Check tests' }] },
+    },
+    {
+      type: 'assistant/message', seq: 2, time: 2100,
+      data: {
+        turn: 1, step: 1,
+        message: { id: 'ca1', role: 'assistant', content: [{ type: 'text', text: 'Tests pass' }] },
+        stream: [],
+      },
+    },
+  ])
+  const coldSession = makeSession('session-cold', { createdAt: 1500, cwd: '/work', isSeeded: false }, [
+    {
+      type: 'session/title', seq: 0, time: 1600,
+      data: { title: 'Cold Session', messageSeqs: [], source: { kind: 'user' } },
+    },
+    {
+      type: 'assistant/message', seq: 1, time: 1700,
+      data: {
+        turn: 1, step: 1,
+        message: { id: 'c1', role: 'assistant', content: [{ type: 'text', text: 'cold' }] },
+        stream: [],
+      },
+    },
+  ])
+  const sessionsMap = new Map([['session-a', parentSession], ['session-child', childSession]])
+  const allSessions = new Map([
+    ['session-a', parentSession],
+    ['session-child', childSession],
+    ['session-cold', coldSession],
+  ])
+  const parentAgent = {
+    id: 'session-a',
+    session: parentSession,
+    status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] },
+  }
+  const childAgent = { id: 'session-child', session: childSession, status: 'idle' }
+  const agentsMap = new Map([['session-a', parentAgent]])
+  let mock
+  const appendEvent = (target, type, data, timeOverride) => {
+    const nextSeq = target.events.reduce((max, event) => Math.max(max, (event.seq ?? -1) + 1), 0)
+    const event = {
+      type,
+      seq: nextSeq,
+      time: timeOverride ?? Date.now(),
+      data,
+    }
+    target.events.push(event)
+    target.seq = Math.max(target.seq ?? 0, nextSeq + 1)
+    if (mock !== undefined) mock.emit('session/event', target, event)
+    return event
+  }
+  const titleSnapshotOf = session => {
+    for (let index = session.events.length - 1; index >= 0; index -= 1) {
+      const event = session.events[index]
+      if (event.type !== 'session/title') continue
+      return {
+        title: event.data.title,
+        messageSeqs: [...event.data.messageSeqs],
+        source: { ...event.data.source },
+        eventSeq: event.seq,
+        updatedAt: event.time,
+      }
+    }
+    return undefined
+  }
+  const sessionTitle = {
+    get(session) {
+      return titleSnapshotOf(session)
+    },
+    rename(session, title) {
+      calls.rename.push([session.id, title])
+      const normalized = typeof title === 'string'
+        ? title
+          .replace(/\u001B\[[0-?]*[ -/]*[@-~]/gu, '')
+          .replace(/[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu, '')
+          .replace(/\s+/gu, ' ')
+          .trim()
+        : ''
+      if (normalized === '') {
+        const error = new Error('session title must contain visible characters')
+        error.name = 'SessionTitleInvalidError'
+        throw error
+      }
+      const event = appendEvent(session, 'session/title', {
+        title: normalized,
+        messageSeqs: [],
+        source: { kind: 'user' },
+      })
+      return {
+        title: normalized,
+        messageSeqs: [],
+        source: { kind: 'user' },
+        eventSeq: event.seq,
+        updatedAt: event.time,
+      }
+    },
+  }
+  const sessionQuery = {
+    async listSessions() {
+      return [...allSessions.values()]
+        .map(session => ({
+          header: structuredClone(session.header),
+          live: sessionsMap.has(session.id),
+          persisted: true,
+        }))
+        .sort((left, right) => right.header.createdAt - left.header.createdAt)
+    },
+    async readSession(id) {
+      const session = allSessions.get(id)
+      if (session === undefined) {
+        throw codedError(`session "${id}" not found`, 'SESSION_QUERY_SESSION_NOT_FOUND')
+      }
+      return {
+        session: structuredClone(session.header),
+        inheritedEventCount: 0,
+        events: session.events.map(event => structuredClone(event)),
+      }
+    },
+    async readSurface(id) {
+      const session = allSessions.get(id)
+      if (session === undefined) {
+        throw codedError(`session "${id}" not found`, 'SESSION_QUERY_SESSION_NOT_FOUND')
+      }
+      return {
+        session: structuredClone(session.header),
+        inheritedEventCount: 0,
+        capturedThroughSeq: session.events.at(-1)?.seq ?? null,
+        events: session.events.map(event => structuredClone(event)),
+      }
+    },
+  }
+  const subagents = {
+    async listDescendants(rootSessionId) {
+      calls.subagentList.push(rootSessionId)
+      if (rootSessionId === 'session-a') {
+        return [
+          {
+            kind: 'child',
+            id: 'session-child',
+            parentId: 'session-a',
+            depth: 1,
+            path: 'agent-1',
+            mode: 'continuable',
+            label: 'Investigate tests',
+            name: 'agent-1',
+            activity: agentsMap.get('session-child')?.status === 'running' ? 'running' : 'inactive',
+            hasChildren: false,
+          },
+        ]
+      }
+      return []
+    },
+    async prompt(request, signal) {
+      calls.subagentsPrompt.push(request)
+      calls.subagentsPromptSignals.push(signal)
+      if (request.childSessionId === 'session-bad') {
+        const error = codedError('subagent cannot be resumed', 'subagent/not-resumable')
+        error.details = { childSessionId: request.childSessionId }
+        throw error
+      }
+      if (request.childSessionId === 'session-slow') {
+        return await new Promise((resolve, reject) => {
+          const onAbort = () => reject(codedError('cancelled', 'gateway/cancelled'))
+          if (signal.aborted) {
+            onAbort()
+            return
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      return { messageId: `msg-${request.requestId}` }
+    },
+    interruptByUser(childSessionId) {
+      calls.subagentsInterrupt.push(childSessionId)
+      return { accepted: true }
+    },
+  }
+  const services = {
+    acpAppStartup: { accepted: true },
+    sessions: {
+      get: id => sessionsMap.get(id),
+      list: () => [...sessionsMap.values()],
+      async flush() {
+        return true
+      },
+    },
+    agents: {
+      get: id => agentsMap.get(id),
+      list: () => [...agentsMap.values()],
+    },
+    sessionQuery,
+    sessionTitle,
+    subagents,
+    compaction: { compactNow() {} },
+    sessionProjections: {
+      snapshot(session) {
+        if (session.id === 'session-child') {
+          return {
+            asOfSeq: session.seq - 1,
+            values: {
+              subagent: { mode: 'continuable', label: 'Investigate tests', seq: 0 },
+              subagentTiming: { settledMs: 0, active: { since: 2500, through: 2600 } },
+              title: null,
+            },
+          }
+        }
+        return {
+          asOfSeq: session.seq - 1,
+          values: { title: titleSnapshotOf(session)?.title ?? null },
+        }
+      },
+    },
+    workspaceRegistry: { archivedSessionIds: ['session-cold'] },
+  }
+  mock = createMockCtx(services)
+  return {
+    mock,
+    sessionsMap,
+    agentsMap,
+    parentSession,
+    childSession,
+    coldSession,
+    parentAgent,
+    childAgent,
+    calls,
+    appendEvent,
+  }
+}
+
+async function consumeLlmStream(mock, options, chunks) {
+  let makeStream = () => (async function* () {
+    for (const chunk of chunks) yield chunk
+  })()
+  for (const handler of [...mock.handlers('llm/stream')].reverse()) {
+    const next = makeStream
+    makeStream = () => handler(options, next)
+  }
+  const received = []
+  for await (const chunk of makeStream()) received.push(chunk)
+  return received
+}
+
+async function runP1Scenario(root) {
+  const socketPath = path.join(root, 'p1.sock')
+  const discoveryFile = path.join(root, 'p1-discovery.json')
+  const token = 'p1-smoke-token'
+  let capturedStdout = ''
+  const originalWrite = process.stdout.write
+  process.stdout.write = function (chunk) {
+    capturedStdout += String(chunk)
+    return true
+  }
+  const feature = createP1Mock()
+  const mock = feature.mock
+  const peers = []
+  try {
+    apply(mock.ctx, { socketPath, discoveryFile, token })
+    const discovery = await waitForDiscovery(discoveryFile)
+    const peer = await connectPeer(discovery)
+    peers.push(peer)
+    const initialized = await initializePeer(peer, token, [
+      'subagents', 'compaction', 'sessions', 'resync',
+    ])
+    for (const name of ['subagents', 'compaction', 'sessions', 'resync']) {
+      assert.equal(initialized.features[name].state, 'ready')
+      assert.equal(initialized.features[name].servicesAvailable, true, `${name} servicesAvailable`)
+    }
+    assert.deepEqual(initialized.negotiatedFeatures, ['resync', 'subagents', 'compaction', 'sessions'])
+
+    const subscribed = await peer.request('subscribe', {
+      sessions: ['session-a', 'session-new'],
+      channels: ['stream', 'session', 'subagents', 'compaction', 'session-meta'],
+    })
+    assert.deepEqual(subscribed.result.sessions, ['session-a', 'session-new'])
+    assert.deepEqual(subscribed.result.channels, [
+      'stream', 'session', 'subagents', 'compaction', 'session-meta',
+    ])
+
+    // ── Subagents: lifecycle, catalog, list, transcript, prompt, interrupt ──
+    const startInfo = {
+      runId: 'run-1',
+      provider: 'spawn',
+      parentSessionId: 'session-a',
+      id: 'session-child',
+      local: true,
+    }
+    mock.emit('subagent/start', startInfo)
+    const started = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'started' && params.sessionId === 'session-child',
+      'subagents/update started',
+    )
+    assert.equal(started.params.childSessionId, 'session-child')
+    assert.equal(started.params.parentSessionId, 'session-a')
+    assert.equal(started.params.rootSessionId, 'session-a')
+    assert.equal(started.params.state, 'working')
+    assert.equal(started.params.mode, 'continuable')
+    assert.equal(started.params.label, 'Investigate tests')
+    assert.equal(started.params.description, 'Investigate tests')
+    assert.equal(started.params.cwd, '/work')
+    assert.equal(started.params.runId, 'run-1')
+    assert.equal(started.params.provider, 'spawn')
+    assert.equal(started.params.local, true)
+    assert.equal(started.params.capabilities.cancel, true)
+    assert.equal(started.params.capabilities.prompt, true)
+    assert.equal(started.params.capabilities.transcript, true)
+    assert.equal(typeof started.params.updatedAt, 'number')
+
+    feature.agentsMap.set('session-child', feature.childAgent)
+    feature.childAgent.status = 'running'
+    mock.emit('agent/created', { agent: feature.childAgent, source: 'startup' })
+    const createdChild = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'status' && params.source === 'agent/created'
+        && params.sessionId === 'session-child',
+      'subagents/update agent/created',
+    )
+    assert.equal(createdChild.params.state, 'working')
+    const childMetaCreated = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'status' && params.sessionId === 'session-child',
+      'sessions/updated child status',
+    )
+    assert.equal(childMetaCreated.params.session.live, true)
+    assert.equal(childMetaCreated.params.session.title, null)
+
+    feature.childAgent.status = 'idle'
+    mock.emit('agent/status', { agent: feature.childAgent, status: 'idle' })
+    const childIdle = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'status' && params.source === 'agent/status'
+        && params.sessionId === 'session-child',
+      'subagents/update child idle',
+    )
+    assert.equal(childIdle.params.state, 'idle')
+    const childMetaIdle = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'status' && params.sessionId === 'session-child'
+        && params.running === false,
+      'sessions/updated child idle',
+    )
+    assert.equal(childMetaIdle.params.session.running, false)
+
+    const catalogEvent = feature.appendEvent(feature.parentSession, 'subagent/catalog', {
+      version: 3,
+      childId: 'session-child',
+      childCreatedAt: 2000,
+      mode: 'continuable',
+      label: 'Investigate tests',
+      name: 'agent-1',
+    })
+    const catalogNotification = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'catalog' && params.sessionId === 'session-child'
+        && params.source === 'subagent/catalog',
+      'subagents/update catalog',
+    )
+    assert.equal(catalogNotification.params.parentSessionId, 'session-a')
+    assert.equal(catalogNotification.params.mode, 'continuable')
+    assert.equal(catalogNotification.params.label, 'Investigate tests')
+    assert.equal(catalogNotification.params.name, 'agent-1')
+    assert.equal(catalogNotification.params.seq, catalogEvent.seq)
+
+    mock.emit('subagent/end', {
+      ...startInfo,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'Done' }],
+    })
+    const ended = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'ended' && params.sessionId === 'session-child'
+        && params.runId === 'run-1',
+      'subagents/update ended',
+    )
+    assert.equal(ended.params.state, 'idle')
+    assert.equal(ended.params.stopReason, 'completed')
+    assert.deepEqual(ended.params.lastAssistantMessage, [{ type: 'text', text: 'Done' }])
+
+    mock.emit('subagent/start', { ...startInfo, runId: 'run-2' })
+    await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'started' && params.sessionId === 'session-child'
+        && params.runId === 'run-2',
+      'subagents/update run-2 started',
+    )
+    mock.emit('subagent/end', {
+      runId: 'run-2',
+      provider: 'spawn',
+      parentSessionId: 'session-a',
+      id: 'session-child',
+      local: true,
+      stopReason: 'error',
+    })
+    const errorEnd = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'ended' && params.sessionId === 'session-child'
+        && params.runId === 'run-2',
+      'subagents/update run-2 error ended',
+    )
+    assert.equal(errorEnd.params.state, 'needs_action')
+    assert.equal(errorEnd.params.stopReason, 'error')
+
+    feature.agentsMap.delete('session-child')
+    mock.emit('agent/disposed', { agent: feature.childAgent })
+    const disposedChild = await peer.waitNotification(
+      'subagents/update',
+      params => params.kind === 'status' && params.source === 'agent/disposed'
+        && params.sessionId === 'session-child',
+      'subagents/update agent/disposed',
+    )
+    assert.equal(disposedChild.params.state, 'needs_action')
+
+    const list = await peer.request('subagents.list', { parentSessionId: 'session-a' })
+    assert.equal(list.result.sessionId, 'session-a')
+    assert.equal(list.result.parentSessionId, 'session-a')
+    const listChild = list.result.entries.find(entry => entry.id === 'session-child')
+    assert.ok(listChild, 'subagents.list should include session-child')
+    assert.equal(listChild.kind, 'child')
+    assert.equal(listChild.sessionId, 'session-child')
+    assert.equal(listChild.parentSessionId, 'session-a')
+    assert.equal(listChild.rootSessionId, 'session-a')
+    assert.equal(listChild.depth, 1)
+    assert.equal(listChild.path, 'agent-1')
+    assert.equal(listChild.name, 'agent-1')
+    assert.equal(listChild.mode, 'continuable')
+    assert.equal(listChild.label, 'Investigate tests')
+    assert.equal(listChild.cwd, '/work')
+    assert.equal(listChild.state, 'needs_action')
+    assert.equal(listChild.description, 'Investigate tests')
+    assert.equal(listChild.capabilities.cancel, true)
+    assert.equal(listChild.capabilities.prompt, true)
+    assert.equal(listChild.capabilities.transcript, true)
+    assert.equal(listChild.hasChildren, false)
+
+    const listedSlash = await peer.request('subagents/list', { sessionId: 'session-a' })
+    assert.equal(listedSlash.result.entries[0].id, 'session-child')
+
+    const transcriptPage = await peer.request('subagents.transcript', {
+      parentSessionId: 'session-a',
+      childSessionId: 'session-child',
+      maxMessages: 2,
+    })
+    assert.equal(transcriptPage.result.sessionId, 'session-child')
+    assert.equal(transcriptPage.result.events.length, 2)
+    assert.deepEqual(transcriptPage.result.events.map(event => event.seq), [1, 2])
+    assert.equal(transcriptPage.result.cursor, 2)
+    assert.equal(transcriptPage.result.hasMore, true)
+    const transcriptFull = await peer.request('subagents/transcript', {
+      childSessionId: 'session-child',
+    })
+    assert.equal(transcriptFull.result.events.length, 3)
+    assert.deepEqual(transcriptFull.result.events.map(event => event.seq), [0, 1, 2])
+    assert.equal(transcriptFull.result.hasMore, false)
+    assert.equal(transcriptFull.result.header.origin, 'subagent')
+    const transcriptMissing = await peer.request('subagents.transcript', {
+      parentSessionId: 'session-a',
+      childSessionId: 'session-other',
+    })
+    const transcriptMissingError = assertRpcError(transcriptMissing, -32005, 'subagents.transcript unknown child')
+    assert.equal(transcriptMissingError.data?.code, 'SUBAGENT_NOT_FOUND')
+
+    const prompt = await peer.request('subagents.prompt', {
+      childSessionId: 'session-child',
+      mode: 'steer',
+      content: 'Run the integration tests',
+    })
+    const promptRequest = feature.calls.subagentsPrompt.at(-1)
+    assert.equal(prompt.result.messageId, `msg-${promptRequest.requestId}`)
+    assert.match(promptRequest.requestId, /^sideband-/u)
+    assert.equal(promptRequest.childSessionId, 'session-child')
+    assert.equal(promptRequest.delivery, 'steer')
+    assert.deepEqual(promptRequest.content, [{ type: 'text', text: 'Run the integration tests' }])
+    const explicitPrompt = await peer.request('subagents/prompt', {
+      childSessionId: 'session-child',
+      requestId: 'req-1',
+      delivery: 'queue',
+      clientTimeZone: 'Asia/Shanghai',
+      content: [
+        { type: 'text', text: 'Also check images' },
+        { type: 'image', mediaType: 'image/png', data: 'AAAA', name: 'shot.png' },
+      ],
+    })
+    assert.equal(explicitPrompt.result.messageId, 'msg-req-1')
+    assert.deepEqual(feature.calls.subagentsPrompt.at(-1), {
+      requestId: 'req-1',
+      childSessionId: 'session-child',
+      delivery: 'queue',
+      clientTimeZone: 'Asia/Shanghai',
+      content: [
+        { type: 'text', text: 'Also check images' },
+        { type: 'image', mediaType: 'image/png', data: 'AAAA', name: 'shot.png' },
+      ],
+    })
+    const badContent = await peer.request('subagents.prompt', {
+      childSessionId: 'session-child',
+      content: [],
+    })
+    assertRpcError(badContent, -32602, 'subagents.prompt invalid content')
+    const badPrompt = await peer.request('subagents.prompt', {
+      childSessionId: 'session-bad',
+      content: 'hello',
+    })
+    const badPromptError = assertRpcError(badPrompt, -32007, 'subagents.prompt not resumable')
+    assert.equal(badPromptError.data?.code, 'subagent/not-resumable')
+    assert.equal(badPromptError.data?.childSessionId, 'session-bad')
+
+    const slowPrompt = peer.startRequest('subagents.prompt', {
+      childSessionId: 'session-slow',
+      content: 'wait forever',
+    })
+    const promptDeadline = Date.now() + 1000
+    while (feature.calls.subagentsPrompt.every(request => request.childSessionId !== 'session-slow')
+      && Date.now() < promptDeadline) await sleep(5)
+    const slowIndex = feature.calls.subagentsPrompt.findIndex(request => request.childSessionId === 'session-slow')
+    assert.notEqual(slowIndex, -1, 'slow subagent prompt should reach the service')
+    await peer.notify('$/cancel_request', { id: slowPrompt.id })
+    const cancelledPrompt = assertRpcError(await slowPrompt.response, -32006, 'subagents.prompt cancelled')
+    assert.equal(cancelledPrompt.data?.code, 'CANCELLED')
+    assert.equal(feature.calls.subagentsPromptSignals[slowIndex].aborted, true)
+
+    const interrupted = await peer.request('subagents.interrupt', { childSessionId: 'session-child' })
+    assert.deepEqual(interrupted.result, { accepted: true })
+    assert.equal(feature.calls.subagentsInterrupt.at(-1), 'session-child')
+    assertRpcError(
+      await peer.request('subagents.interrupt', {}),
+      -32602,
+      'subagents.interrupt missing childSessionId',
+    )
+
+    // ── Compaction: update notifications, live chunks, summary RPC ─────────
+    const compactionStart = feature.appendEvent(feature.parentSession, 'compaction/start', {
+      compactionId: 'cmp-1',
+      turn: 3,
+      sourceCommandId: 'cmd-compact',
+    })
+    const compactionStarted = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'start' && params.compactionId === 'cmp-1',
+      'compaction/update start',
+    )
+    assert.equal(compactionStarted.params.sessionId, 'session-a')
+    assert.equal(compactionStarted.params.status, 'in_progress')
+    assert.equal(compactionStarted.params.turn, 3)
+    assert.equal(compactionStarted.params.sourceCommandId, 'cmd-compact')
+    assert.equal(compactionStarted.params.seq, compactionStart.seq)
+
+    const streamedChunks = await consumeLlmStream(
+      mock,
+      { purpose: 'compaction', sessionId: 'session-a' },
+      [
+        { type: 'text-delta', index: 0, text: 'Sum' },
+        { type: 'reasoning-delta', index: 1, text: 'thinking' },
+        { type: 'text-delta', index: 2, text: 'mary' },
+        { type: 'finish', reason: { kind: 'completed' } },
+      ],
+    )
+    assert.equal(streamedChunks.length, 4)
+    assert.equal(streamedChunks[0].text, 'Sum')
+    assert.equal(streamedChunks[3].type, 'finish')
+    const chunkOne = await peer.waitNotification(
+      'compaction/summaryChunk',
+      params => params.text === 'Sum',
+      'compaction/summaryChunk Sum',
+    )
+    assert.equal(chunkOne.params.sessionId, 'session-a')
+    assert.equal(chunkOne.params.compactionId, 'cmp-1')
+    assert.equal(chunkOne.params.index, 0)
+    const chunkTwo = await peer.waitNotification(
+      'compaction/summaryChunk',
+      params => params.text === 'mary',
+      'compaction/summaryChunk mary',
+    )
+    assert.equal(chunkTwo.params.index, 1)
+    const nonCompactionChunks = await consumeLlmStream(
+      mock,
+      { purpose: 'chat', sessionId: 'session-a' },
+      [{ type: 'text-delta', index: 0, text: 'normal' }],
+    )
+    assert.equal(nonCompactionChunks.length, 1)
+    assert.equal(nonCompactionChunks[0].text, 'normal')
+
+    const compactionSummaryEvent = feature.appendEvent(feature.parentSession, 'compaction/summary', {
+      compactionId: 'cmp-1',
+      summary: [{ type: 'text', text: 'Summary' }],
+      shadowedRange: { start: 0, end: 2 },
+      shadowedSeqs: [0, 1, 2],
+      shadowedTokenCount: 123,
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      maxTokens: 2048,
+      usage: { inputTokens: 1000, outputTokens: 200 },
+    })
+    const compactionSummaryNotification = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'summary' && params.compactionId === 'cmp-1',
+      'compaction/update summary',
+    )
+    assert.equal(compactionSummaryNotification.params.status, 'in_progress')
+    assert.deepEqual(compactionSummaryNotification.params.summary, [{ type: 'text', text: 'Summary' }])
+    assert.deepEqual(compactionSummaryNotification.params.shadowedRange, { start: 0, end: 2 })
+    assert.equal(compactionSummaryNotification.params.shadowedTokenCount, 123)
+    assert.equal(compactionSummaryNotification.params.provider, 'deepseek-official')
+    assert.equal(compactionSummaryNotification.params.model, 'deepseek-v4-flash')
+    assert.equal(compactionSummaryNotification.params.maxTokens, 2048)
+    assert.deepEqual(compactionSummaryNotification.params.usage, { inputTokens: 1000, outputTokens: 200 })
+    assert.equal(compactionSummaryNotification.params.seq, compactionSummaryEvent.seq)
+
+    const liveCompaction = await peer.request('compaction.summary', { sessionId: 'session-a' })
+    assert.equal(liveCompaction.result.sessionId, 'session-a')
+    assert.equal(liveCompaction.result.active, true)
+    assert.equal(liveCompaction.result.status, 'in_progress')
+    assert.equal(liveCompaction.result.compactionId, 'cmp-1')
+    assert.deepEqual(liveCompaction.result.summary, [{ type: 'text', text: 'Summary' }])
+    assert.equal(liveCompaction.result.seq, compactionSummaryEvent.seq)
+    assert.equal(typeof liveCompaction.result.startedAt, 'number')
+
+    feature.appendEvent(feature.parentSession, 'compaction/end', {
+      compactionId: 'cmp-1',
+      turn: 3,
+    })
+    const compactionEnded = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'end' && params.compactionId === 'cmp-1',
+      'compaction/update end',
+    )
+    assert.equal(compactionEnded.params.status, 'completed')
+    assert.equal(Object.hasOwn(compactionEnded.params, 'error'), false)
+    const finishedCompaction = await peer.request('compaction/summary', { sessionId: 'session-a' })
+    assert.equal(finishedCompaction.result.active, false)
+    assert.equal(finishedCompaction.result.status, 'completed')
+    assert.equal(finishedCompaction.result.compactionId, 'cmp-1')
+    assert.deepEqual(finishedCompaction.result.summary, [{ type: 'text', text: 'Summary' }])
+    assert.equal(typeof finishedCompaction.result.endedAt, 'number')
+    assert.equal(Object.hasOwn(finishedCompaction.result, 'lastError'), false)
+
+    const pruneEvent = feature.appendEvent(feature.parentSession, 'compaction/prune', {
+      shadowedRange: { start: 3, end: 4 },
+      shadowedSeqs: [3, 4],
+      shadowedTokenCount: 50,
+    })
+    const pruned = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'prune',
+      'compaction/update prune',
+    )
+    assert.equal(pruned.params.status, 'completed')
+    assert.equal(pruned.params.sessionId, 'session-a')
+    assert.deepEqual(pruned.params.shadowedRange, { start: 3, end: 4 })
+    assert.deepEqual(pruned.params.shadowedSeqs, [3, 4])
+    assert.equal(pruned.params.shadowedTokenCount, 50)
+    assert.equal(pruned.params.seq, pruneEvent.seq)
+
+    feature.appendEvent(feature.parentSession, 'compaction/start', {
+      compactionId: 'cmp-2',
+      turn: null,
+    })
+    await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'start' && params.compactionId === 'cmp-2',
+    )
+    feature.appendEvent(feature.parentSession, 'compaction/end', {
+      compactionId: 'cmp-2',
+      turn: null,
+      error: 'summarizer failed',
+    })
+    const failedEnd = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'end' && params.compactionId === 'cmp-2',
+    )
+    assert.equal(failedEnd.params.status, 'failed')
+    assert.equal(failedEnd.params.error, 'summarizer failed')
+    const failedSummary = await peer.request('compaction.summary', { sessionId: 'session-a' })
+    assert.equal(failedSummary.result.compactionId, 'cmp-2')
+    assert.equal(failedSummary.result.status, 'failed')
+    assert.equal(failedSummary.result.lastError, 'summarizer failed')
+    const exactSummary = await peer.request('compaction.summary', {
+      sessionId: 'session-a',
+      compactionId: 'cmp-1',
+    })
+    assert.equal(exactSummary.result.compactionId, 'cmp-1')
+    assert.equal(exactSummary.result.status, 'completed')
+
+    feature.appendEvent(feature.parentSession, 'compaction/start', {
+      compactionId: 'cmp-3',
+      turn: null,
+    })
+    await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'start' && params.compactionId === 'cmp-3',
+    )
+    feature.appendEvent(feature.parentSession, 'compaction/end', {
+      compactionId: 'cmp-3',
+      turn: null,
+      error: 'user cancelled compaction',
+    })
+    const cancelledEnd = await peer.waitNotification(
+      'compaction/update',
+      params => params.type === 'end' && params.compactionId === 'cmp-3',
+    )
+    assert.equal(cancelledEnd.params.status, 'cancelled')
+
+    const noCompaction = await peer.request('compaction.summary', { sessionId: 'session-cold' })
+    assert.deepEqual(noCompaction.result, {
+      sessionId: 'session-cold',
+      active: false,
+      compactionId: null,
+    })
+    const unknownCompaction = await peer.request('compaction.summary', {
+      sessionId: 'session-a',
+      compactionId: 'cmp-missing',
+    })
+    assert.deepEqual(unknownCompaction.result, {
+      sessionId: 'session-a',
+      active: false,
+      compactionId: null,
+    })
+    await sleep(40)
+    assert.equal(
+      peer.messages.some(message => message.method === 'compaction/update'
+        && message.params?.sessionId === 'session-cold'),
+      false,
+      'sessions without compaction must not emit compaction/update',
+    )
+
+    // ── Session metadata, list, title events, rename, transcript ───────────
+    const listDefault = await peer.request('sessions.list', { cwd: '/work' })
+    const defaultIds = listDefault.result.sessions.map(session => session.sessionId)
+    assert.equal(defaultIds.includes('session-a'), true)
+    assert.equal(defaultIds.includes('session-cold'), true)
+    assert.equal(defaultIds.includes('session-child'), false)
+    const coldSummary = listDefault.result.sessions.find(session => session.sessionId === 'session-cold')
+    assert.equal(coldSummary.title, 'Cold Session')
+    assert.equal(coldSummary.live, false)
+    assert.equal(coldSummary.running, false)
+    assert.equal(coldSummary.blank, true)
+    assert.equal(coldSummary.agentAvailable, false)
+    assert.equal(coldSummary.archived, true)
+    assert.equal(coldSummary.cwd, '/work')
+    assert.equal(coldSummary.updatedAt, 1700)
+    assert.equal(coldSummary.createdAt, 1500)
+    assert.equal(coldSummary.seq, 1)
+    const parentSummary = listDefault.result.sessions.find(session => session.sessionId === 'session-a')
+    assert.equal(parentSummary.title, null)
+    assert.equal(parentSummary.live, true)
+    assert.equal(parentSummary.agentAvailable, true)
+    assert.equal(parentSummary.blank, false)
+    assert.equal(parentSummary.archived, false)
+    assert.equal(parentSummary.parentSessionId, undefined)
+    assert.equal(parentSummary.origin, undefined)
+
+    const listAll = await peer.request('session/list', { includeSubagents: true, cwd: '/work' })
+    const childSummary = listAll.result.sessions.find(session => session.sessionId === 'session-child')
+    assert.equal(childSummary.parentSessionId, 'session-a')
+    assert.equal(childSummary.origin, 'subagent')
+    assert.equal(childSummary.live, true)
+    assert.equal(childSummary.agentAvailable, false)
+    assert.equal(childSummary.blank, false)
+
+    const metadataBatch = await peer.request('sessions.metadata', {
+      sessionIds: ['session-a', 'session-cold', 'session-child'],
+    })
+    assert.deepEqual(
+      metadataBatch.result.sessions.map(session => session.sessionId),
+      ['session-a', 'session-cold', 'session-child'],
+    )
+    const batchCold = metadataBatch.result.sessions.find(session => session.sessionId === 'session-cold')
+    assert.equal(batchCold.title, 'Cold Session')
+    assert.equal(batchCold.archived, true)
+    const batchChild = metadataBatch.result.sessions.find(session => session.sessionId === 'session-child')
+    assert.equal(batchChild.parentSessionId, 'session-a')
+    assert.equal(batchChild.origin, 'subagent')
+    assert.equal(batchChild.agentAvailable, false)
+
+    const metadata = await peer.request('session/metadata', { sessionId: 'session-a' })
+    assert.equal(metadata.result.sessionId, 'session-a')
+    assert.equal(metadata.result.header.id, 'session-a')
+    assert.equal(metadata.result.title, null)
+    assert.equal(metadata.result.live, true)
+    assert.equal(metadata.result.liveAgent, true)
+    assert.equal(metadata.result.agentAvailable, true)
+    assert.equal(metadata.result.running, false)
+    assert.equal(metadata.result.blank, false)
+    assert.equal(metadata.result.cwd, '/work')
+    assert.deepEqual(metadata.result.model, {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      reasoningEffort: 'medium',
+    })
+    assert.equal(metadata.result.permissions.current, 'workspace-write')
+    assert.equal(metadata.result.permissions.sandbox, 'workspace-write')
+    assert.equal(metadata.result.permissions.approval, 'ask')
+    assert.deepEqual(metadata.result.queue, { nextTurn: [], nextStep: [] })
+    assert.equal(metadata.result.summary.sessionId, 'session-a')
+
+    const titleEvent = feature.appendEvent(feature.parentSession, 'session/title', {
+      title: 'Fix the build',
+      messageSeqs: [3],
+      source: {
+        kind: 'provider',
+        provider: 'first-prompt',
+        model: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      },
+    })
+    const titleUpdated = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'title' && params.sessionId === 'session-a'
+        && params.title === 'Fix the build',
+      'sessions/updated title',
+    )
+    assert.equal(titleUpdated.params.seq, titleEvent.seq)
+    assert.equal(titleUpdated.params.source.kind, 'provider')
+    assert.equal(titleUpdated.params.session.title, 'Fix the build')
+    assert.equal(titleUpdated.params.session.updatedAt >= titleEvent.time, true)
+
+    const invalidRename = await peer.request('sessions.rename', {
+      sessionId: 'session-a',
+      title: '   ',
+    })
+    const invalidRenameError = assertRpcError(invalidRename, -32602, 'sessions.rename empty title')
+    assert.equal(invalidRenameError.data?.code, 'SESSION_TITLE_INVALID')
+    assert.equal(feature.calls.rename.length, 0)
+
+    const renamed = await peer.request('sessions.rename', {
+      sessionId: 'session-a',
+      title: 'Renamed Session',
+    })
+    assert.equal(renamed.result.sessionId, 'session-a')
+    assert.equal(renamed.result.title, 'Renamed Session')
+    assert.equal(typeof renamed.result.seq, 'number')
+    assert.equal(renamed.result.metadata.title, 'Renamed Session')
+    const renameNotification = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'title' && params.sessionId === 'session-a'
+        && params.title === 'Renamed Session',
+      'sessions/updated rename title',
+    )
+    assert.equal(renameNotification.params.source.kind, 'user')
+    assert.equal(renameNotification.params.session.title, 'Renamed Session')
+    assert.deepEqual(feature.calls.rename.at(-1), ['session-a', 'Renamed Session'])
+    const aliasRenamed = await peer.request('session/rename', {
+      sessionId: 'session-a',
+      title: 'Alias Title',
+    })
+    assert.equal(aliasRenamed.result.title, 'Alias Title')
+    assert.equal(aliasRenamed.result.metadata.title, 'Alias Title')
+    await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'title' && params.title === 'Alias Title',
+    )
+    const missingRename = await peer.request('sessions.rename', {
+      sessionId: 'missing-session',
+      title: 'Nope',
+    })
+    const missingRenameError = assertRpcError(missingRename, -32005, 'sessions.rename missing session')
+    assert.equal(missingRenameError.data?.code, 'SESSION_NOT_LIVE')
+
+    const coldTranscript = await peer.request('sessions.transcript', {
+      sessionId: 'session-cold',
+      maxMessages: 1,
+    })
+    assert.equal(coldTranscript.result.sessionId, 'session-cold')
+    assert.equal(coldTranscript.result.live, false)
+    assert.equal(coldTranscript.result.header.id, 'session-cold')
+    assert.deepEqual(coldTranscript.result.events.map(event => event.seq), [1])
+    assert.equal(coldTranscript.result.cursor, 1)
+    assert.equal(coldTranscript.result.hasMore, true)
+    const coldBefore = await peer.request('sessions.transcript', {
+      sessionId: 'session-cold',
+      beforeSeq: 1,
+    })
+    assert.deepEqual(coldBefore.result.events.map(event => event.seq), [0])
+    assert.equal(coldBefore.result.hasMore, false)
+    assert.equal(coldBefore.result.cursor, 0)
+    const coldSurface = await peer.request('session/transcript', {
+      sessionId: 'session-cold',
+      view: 'surface',
+      throughSeq: 0,
+    })
+    assert.equal(coldSurface.result.sessionId, 'session-cold')
+    assert.deepEqual(coldSurface.result.events.map(event => event.seq), [0])
+    assert.equal(coldSurface.result.cursor, 0)
+    const missingTranscript = await peer.request('sessions.transcript', { sessionId: 'missing-session' })
+    const missingTranscriptError = assertRpcError(missingTranscript, -32005, 'sessions.transcript missing')
+    assert.equal(missingTranscriptError.data?.code, 'SESSION_NOT_FOUND')
+    assertRpcError(
+      await peer.request('sessions.transcript', { sessionId: 'session-a', view: 'bogus' }),
+      -32602,
+      'sessions.transcript invalid view',
+    )
+
+    // ── Agent/session lifecycle notifications ──────────────────────────────
+    feature.parentAgent.status = 'running'
+    mock.emit('agent/status', { agent: feature.parentAgent, status: 'running' })
+    const parentRunning = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'status' && params.sessionId === 'session-a'
+        && params.running === true,
+      'sessions/updated parent running',
+    )
+    assert.equal(parentRunning.params.session.running, true)
+    feature.parentAgent.status = 'idle'
+    mock.emit('agent/status', { agent: feature.parentAgent, status: 'idle' })
+    const parentIdle = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'status' && params.sessionId === 'session-a'
+        && params.running === false,
+      'sessions/updated parent idle',
+    )
+    assert.equal(parentIdle.params.session.running, false)
+
+    mock.emit('agent/error', {
+      agent: feature.parentAgent,
+      turn: 1,
+      step: 1,
+      error: new Error('provider failure'),
+    })
+    const sessionError = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'error' && params.sessionId === 'session-a',
+      'sessions/updated error',
+    )
+    assert.equal(sessionError.params.message, 'provider failure')
+    assert.equal(sessionError.params.session.sessionId, 'session-a')
+
+    const newSession = {
+      id: 'session-new',
+      header: { version: 4, id: 'session-new', createdAt: 5000, cwd: '/work', isSeeded: false },
+      events: [],
+      seq: 0,
+      inheritedEventCount: 0,
+      snapshotEvents() {
+        return this.events
+      },
+    }
+    feature.sessionsMap.set('session-new', newSession)
+    mock.emit('session/created', newSession)
+    const createdNotification = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'created' && params.sessionId === 'session-new',
+      'sessions/updated created',
+    )
+    assert.equal(createdNotification.params.session.blank, true)
+    assert.equal(createdNotification.params.session.live, true)
+    feature.sessionsMap.delete('session-new')
+    mock.emit('session/disposed', newSession)
+    const disposedNotification = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'disposed' && params.sessionId === 'session-new',
+      'sessions/updated disposed',
+    )
+    assert.equal(disposedNotification.params.sessionId, 'session-new')
+
+    mock.emit('session/flush', feature.parentSession)
+    const flushed = await peer.waitNotification(
+      'sessions/updated',
+      params => params.kind === 'flushed' && params.sessionId === 'session-a',
+      'sessions/updated flushed',
+    )
+    assert.equal(typeof flushed.params.seq, 'number')
+
+    // ── Resync snapshots ───────────────────────────────────────────────────
+    const resync = await peer.request('resync', {})
+    assert.match(resync.result.resyncId, /^rs-/u)
+    assert.equal(typeof resync.result.generatedAt, 'number')
+    assert.deepEqual(resync.result.sessions, ['*'])
+    assert.equal(Array.isArray(resync.result.channels.subagents.entries), true)
+    assert.equal(
+      resync.result.channels.subagents.entries.some(entry => entry.sessionId === 'session-child'),
+      true,
+    )
+    assert.equal(
+      resync.result.channels.compaction.snapshots.some(snapshot => snapshot.sessionId === 'session-a'
+        && snapshot.compactionId === 'cmp-3' && snapshot.status === 'cancelled'),
+      true,
+    )
+    assert.equal(
+      resync.result.channels['session-meta'].sessions.some(session => session.sessionId === 'session-cold'),
+      true,
+    )
+    assert.equal(typeof resync.result.cursors['session-a'], 'number')
+    assert.equal(resync.result.cursors['session-cold'], 1)
+    assert.deepEqual(resync.result.limits, {
+      snapshotOnly: true,
+      fullJournalReplay: false,
+      assistantStreamBaseline: false,
+    })
+
+    const filteredResync = await peer.request('resync', {
+      sessions: ['session-a'],
+      channels: ['subagents', 'compaction'],
+    })
+    assert.deepEqual(filteredResync.result.sessions, ['session-a'])
+    assert.deepEqual(Object.keys(filteredResync.result.channels).sort(), ['compaction', 'subagents'])
+    assert.equal(
+      filteredResync.result.channels.compaction.snapshots.every(snapshot => snapshot.sessionId === 'session-a'),
+      true,
+    )
+    const badResync = await peer.request('resync', { channels: ['bogus'] })
+    assertRpcError(badResync, -32602, 'resync unsupported channel')
+
+    const sessionResync = await peer.request('session/resync', {
+      sessionId: 'session-a',
+      afterSeq: 4,
+    })
+    assert.equal(sessionResync.result.sessionId, 'session-a')
+    assert.equal(sessionResync.result.header.id, 'session-a')
+    assert.equal(sessionResync.result.title, 'Alias Title')
+    assert.equal(sessionResync.result.titleSnapshot.title, 'Alias Title')
+    assert.equal(sessionResync.result.metadata.title, 'Alias Title')
+    assert.equal(sessionResync.result.events.every(event => event.seq > 4), true)
+    assert.equal(sessionResync.result.events.some(event => event.type === 'session/title'), true)
+    assert.equal(typeof sessionResync.result.cursor, 'number')
+    assert.equal(sessionResync.result.hasMore, false)
+    assert.equal(sessionResync.result.channels.compaction.snapshot.compactionId, 'cmp-3')
+    assert.equal(
+      sessionResync.result.channels.subagents.entries.some(entry => entry.sessionId === 'session-child'),
+      true,
+    )
+    assert.equal(sessionResync.result.channels['session-meta'].session.sessionId, 'session-a')
+    assert.equal(Object.hasOwn(sessionResync.result, 'assistantStream'), false)
+    assert.deepEqual(sessionResync.result.limits, {
+      snapshotOnly: true,
+      fullJournalReplay: false,
+      assistantStreamBaseline: false,
+    })
+    const invalidResync = await peer.request('session/resync', {})
+    assertRpcError(invalidResync, -32602, 'session/resync missing sessionId')
+
+    await mock.dispose()
+    for (const event of PLUGIN_EVENTS) {
+      assert.equal(mock.listenerCount(event), 0, `${event} listener should be disposed`)
+    }
+    await peer.waitClose()
     await assert.rejects(access(socketPath), error => error.code === 'ENOENT')
     await assert.rejects(access(discoveryFile), error => error.code === 'ENOENT')
   } finally {
@@ -1422,9 +2582,10 @@ const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-acp-completion-smoke-'))
 try {
   await runUnixScenario(root)
   await runFeatureScenario(root)
+  await runP1Scenario(root)
   await runNoServicesScenario(root)
   await runTcpScenario(root)
-  console.log('dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, stdout silent)')
+  console.log('dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)')
 } finally {
   await rm(root, { recursive: true, force: true })
 }

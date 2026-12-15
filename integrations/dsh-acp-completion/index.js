@@ -30,7 +30,18 @@ const PLUGIN_VERSION = '0.1.0'
 const PROTOCOL_VERSION = 1
 const DISCOVERY_SCHEMA_VERSION = 1
 const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
-const KNOWN_CHANNELS = new Set(['stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs'])
+const KNOWN_CHANNELS = new Set([
+  'stream',
+  'session',
+  'commands',
+  'user-questions',
+  'permissions',
+  'jobs',
+  'subagents',
+  'compaction',
+  'session-meta',
+])
+const RESYNC_CHANNELS = new Set(['subagents', 'compaction', 'session-meta'])
 
 /**
  * Feature manifest advertised during initialize. `ready` features are
@@ -53,8 +64,8 @@ const FEATURES = [
   {
     name: 'resync',
     version: 1,
-    state: 'planned',
-    methods: ['subscribe', 'session/resync'],
+    state: 'ready',
+    methods: ['resync', 'session/resync'],
     services: ['sessions', 'sessionQuery'],
   },
   {
@@ -94,16 +105,22 @@ const FEATURES = [
   {
     name: 'subagents',
     version: 1,
-    state: 'planned',
-    methods: ['subagents/update', 'subagents/list', 'subagents/transcript', 'subagents/prompt', 'subagents/interrupt'],
-    services: ['subagents', 'sessionQuery'],
+    state: 'ready',
+    methods: [
+      'subagents.list',
+      'subagents.transcript',
+      'subagents.prompt',
+      'subagents.interrupt',
+      'subagents/update',
+    ],
+    services: ['subagents', 'sessionQuery', 'sessions'],
   },
   {
     name: 'compaction',
     version: 1,
-    state: 'planned',
-    methods: ['compaction/update', 'compaction/summary'],
-    services: ['compaction'],
+    state: 'ready',
+    methods: ['compaction.summary', 'compaction/update', 'compaction/summaryChunk'],
+    services: ['compaction', 'sessionQuery'],
   },
   {
     name: 'goals',
@@ -115,15 +132,13 @@ const FEATURES = [
   {
     name: 'sessions',
     version: 1,
-    state: 'planned',
+    state: 'ready',
     methods: [
-      'session/list',
-      'session/metadata',
-      'session/rename',
-      'session/fork',
-      'session/transcript',
-      'session/cancel',
-      'session/updated',
+      'sessions.list',
+      'sessions.metadata',
+      'sessions.rename',
+      'sessions.transcript',
+      'sessions/updated',
     ],
     services: ['sessions', 'sessionQuery', 'sessionTitle'],
   },
@@ -415,6 +430,308 @@ function mapCodedError(error, fallbackCode, fallbackMessage, mapping = {}) {
   return new RpcError(fallbackCode, error?.message ?? fallbackMessage, {
     ...(code === undefined ? {} : { code }),
   })
+}
+
+/** Validate an optional non-negative safe integer parameter. */
+function optionalNonNegativeInteger(params, field) {
+  if (params === undefined || params === null || !Object.hasOwn(params, field) || params[field] === undefined) {
+    return undefined
+  }
+  const value = params[field]
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new RpcError(ERRORS.INVALID_PARAMS, `${field} must be a non-negative safe integer`, {
+      code: 'INVALID_PARAMS',
+      field,
+    })
+  }
+  return value
+}
+
+/** Validate an optional positive safe integer parameter. */
+function optionalPositiveInteger(params, field) {
+  if (params === undefined || params === null || !Object.hasOwn(params, field) || params[field] === undefined) {
+    return undefined
+  }
+  const value = params[field]
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new RpcError(ERRORS.INVALID_PARAMS, `${field} must be a positive safe integer`, {
+      code: 'INVALID_PARAMS',
+      field,
+    })
+  }
+  return value
+}
+
+/** Read a plain session header object from a Session-like value. */
+function sessionHeaderOf(session) {
+  return isRecord(session?.header) ? session.header : undefined
+}
+
+/** Read the durable parent session id from a Session-like value or header. */
+function parentSessionIdOf(session) {
+  const header = sessionHeaderOf(session) ?? (isRecord(session) ? session : undefined)
+  const parent = header?.parentSession ?? header?.parentSessionId
+  return typeof parent === 'string' && parent !== '' ? parent : undefined
+}
+
+/** Walk live session headers to a top-level session id, with cycle protection. */
+function resolveRootSessionId(ctx, startId) {
+  if (typeof startId !== 'string' || startId === '') return undefined
+  let current = startId
+  const seen = new Set()
+  while (!seen.has(current)) {
+    seen.add(current)
+    const session = getSession(ctx, current)
+    const parent = parentSessionIdOf(session)
+    if (parent === undefined || seen.has(parent)) break
+    current = parent
+  }
+  return current
+}
+
+/** Fold the latest durable `session/title` event into a title snapshot. */
+function foldTitleSnapshot(events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'session/title' || !isRecord(event.data)) continue
+    const title = event.data.title
+    if (typeof title !== 'string' || title === '') continue
+    return {
+      title,
+      messageSeqs: Array.isArray(event.data.messageSeqs) ? [...event.data.messageSeqs] : [],
+      source: isRecord(event.data.source) ? { ...event.data.source } : { kind: 'fallback' },
+      eventSeq: typeof event.seq === 'number' ? event.seq : 0,
+      updatedAt: typeof event.time === 'number' ? event.time : 0,
+    }
+  }
+  return undefined
+}
+
+/** Read live projection values for a session without mutating it. */
+function projectionValuesOf(ctx, session) {
+  if (session === undefined || session === null) return undefined
+  try {
+    const service = safeGet(ctx, 'sessionProjections')
+    if (service === undefined || typeof service.snapshot !== 'function') return undefined
+    const snapshot = service.snapshot(session)
+    if (isRecord(snapshot?.values)) return snapshot.values
+    return isRecord(snapshot) ? snapshot : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Resolve the title snapshot from the title service, projection, or durable events. */
+function titleSnapshotFor(ctx, session, events, projections) {
+  if (session !== undefined && session !== null) {
+    try {
+      const service = safeGet(ctx, 'sessionTitle')
+      if (service !== undefined && typeof service.get === 'function') {
+        const value = service.get(session)
+        if (isRecord(value) && typeof value.title === 'string' && value.title !== '') {
+          return value
+        }
+      }
+    } catch {
+      // Fall through to the durable fold.
+    }
+  }
+  const folded = foldTitleSnapshot(events)
+  if (folded !== undefined) return folded
+  const projected = projections?.title
+  if (typeof projected === 'string' && projected !== '') {
+    return {
+      title: projected,
+      messageSeqs: [],
+      source: { kind: 'fallback' },
+      eventSeq: typeof events?.at(-1)?.seq === 'number' ? events.at(-1).seq : 0,
+      updatedAt: typeof events?.at(-1)?.time === 'number' ? events.at(-1).time : 0,
+    }
+  }
+  return undefined
+}
+
+/** Read the archived session id set when workspaceRegistry is available. */
+function archivedSessionSet(ctx) {
+  try {
+    const registry = safeGet(ctx, 'workspaceRegistry')
+    if (registry === undefined || !Array.isArray(registry.archivedSessionIds)) return undefined
+    return new Set(registry.archivedSessionIds.map(String))
+  } catch {
+    return undefined
+  }
+}
+
+/** Last durable event seq of an event array, or undefined for an empty log. */
+function lastEventSeq(events) {
+  const value = Array.isArray(events) ? events.at(-1)?.seq : undefined
+  return typeof value === 'number' ? value : undefined
+}
+
+/** Build one SessionSummary from resolved live/cold facts. */
+function buildSessionSummary({
+  ctx,
+  sessionId,
+  header,
+  events,
+  live,
+  agent,
+  running,
+  titleSnapshot,
+  archivedSet,
+  seq,
+}) {
+  const list = Array.isArray(events) ? events : []
+  const createdAt = typeof header?.createdAt === 'number' ? header.createdAt : undefined
+  const lastEvent = list.length > 0 ? list[list.length - 1] : undefined
+  const lastTime = typeof lastEvent?.time === 'number' ? lastEvent.time : 0
+  const titleTime = typeof titleSnapshot?.updatedAt === 'number' ? titleSnapshot.updatedAt : 0
+  const updatedAt = Math.max(createdAt ?? 0, lastTime, titleTime)
+  const lastSeq = seq ?? lastEventSeq(list)
+  const isRunning = running === true || (agent !== undefined && agent.status === 'running')
+  const summary = {
+    sessionId,
+    title: typeof titleSnapshot?.title === 'string' ? titleSnapshot.title : null,
+    titleSnapshot: titleSnapshot ?? null,
+    createdAt: createdAt ?? updatedAt,
+    updatedAt,
+    live: live === true,
+    running: isRunning,
+    blank: !list.some(event => event?.type === 'user/message'),
+    agentAvailable: agent !== undefined,
+    ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+    ...(parentSessionIdOf(header) === undefined ? {} : { parentSessionId: parentSessionIdOf(header) }),
+    ...(header?.origin === 'subagent' ? { origin: 'subagent' } : {}),
+    ...(header?.isSeeded === true ? { isSeeded: true } : {}),
+    ...(typeof header?.delegationDepth === 'number' ? { delegationDepth: header.delegationDepth } : {}),
+    ...(typeof header?.agentPreset === 'string' ? { agentPreset: header.agentPreset } : {}),
+    ...(archivedSet === undefined ? {} : { archived: archivedSet.has(sessionId) }),
+  }
+  if (lastSeq !== undefined) summary.seq = lastSeq
+  return summary
+}
+
+/** Default subagent capability flags from mounted services. */
+function subagentCapabilities(ctx, record = {}) {
+  const service = safeGet(ctx, 'subagents')
+  const canInterrupt = typeof service?.interrupt === 'function'
+    || typeof service?.interruptByUser === 'function'
+  const mode = record.mode
+  const canPrompt = typeof service?.prompt === 'function'
+    && mode !== 'one-shot'
+    && mode !== 'external'
+    && (mode === 'continuable' || (mode === undefined && record.local !== false))
+  return {
+    prompt: canPrompt,
+    interrupt: canInterrupt,
+    cancel: canInterrupt,
+    transcript: record.mode !== 'external'
+      && (safeGet(ctx, 'sessionQuery') !== undefined
+        || getSession(ctx, record.sessionId) !== undefined
+        || getSession(ctx, record.childSessionId) !== undefined),
+  }
+}
+
+/** Map a SessionQueryError / session lookup failure to a typed sideband error. */
+function mapSessionQueryError(error, fallbackMessage) {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : fallbackMessage
+  if (code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+    return new RpcError(ERRORS.NOT_FOUND, message, { code: 'SESSION_NOT_FOUND' })
+  }
+  if (code === 'SESSION_QUERY_ABORTED') {
+    return new RpcError(ERRORS.CANCELLED, message, { code: 'CANCELLED' })
+  }
+  if (code === 'SESSION_QUERY_CORRUPT_SESSION' || code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+    return new RpcError(ERRORS.CONFLICT, message, { code: code ?? 'SESSION_CORRUPT' })
+  }
+  if (code === 'SESSION_QUERY_PERSISTENCE_FAILED') {
+    return new RpcError(ERRORS.INTERNAL, message, { code })
+  }
+  return mapCodedError(error, ERRORS.INTERNAL, fallbackMessage)
+}
+
+/** Map a DSH subagent/prompt failure to a typed sideband error. */
+function mapSubagentError(error, childSessionId, fallbackMessage = 'Subagent operation failed') {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : fallbackMessage
+  const details = isRecord(error?.details) ? { ...error.details } : {}
+  const detail = {
+    ...details,
+    ...(code === undefined ? {} : { code }),
+    ...(childSessionId === undefined ? {} : { childSessionId }),
+  }
+  switch (code) {
+    case 'gateway/bad-request':
+    case 'subagent/invalid-time-zone':
+    case 'subagent/attachment-invalid':
+    case 'MODEL_DOES_NOT_SUPPORT_IMAGES':
+    case 'ATTACHMENT_INVALID':
+      return new RpcError(ERRORS.INVALID_PARAMS, message, {
+        ...detail,
+        code: code ?? 'INVALID_PARAMS',
+      })
+    case 'subagent/unauthorized':
+    case 'UNAUTHORIZED':
+      return new RpcError(ERRORS.NOT_FOUND, message, {
+        ...detail,
+        code: code ?? 'subagent/unauthorized',
+      })
+    case 'subagent/not-resumable':
+    case 'subagent/delivery-unavailable':
+    case 'NOT_RESUMABLE':
+    case 'DRAINING':
+    case 'ACTIVATION_CLOSING':
+    case 'ACTIVATION_LIMIT_REACHED':
+    case 'CONTINUATION_UNAVAILABLE':
+    case 'PERSISTENCE_UNAVAILABLE':
+      return new RpcError(ERRORS.CONFLICT, message, {
+        ...detail,
+        code: code ?? 'subagent/delivery-unavailable',
+      })
+    case 'gateway/cancelled':
+    case 'CANCELLED':
+      return new RpcError(ERRORS.CANCELLED, message, {
+        ...detail,
+        code: 'CANCELLED',
+      })
+    case 'SUBAGENT_CONTROL_QUERY_UNAVAILABLE':
+      return new RpcError(ERRORS.FEATURE_UNAVAILABLE, message, {
+        ...detail,
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'subagents',
+        services: ['sessionQuery'],
+      })
+    case 'SUBAGENT_CONTROL_PROJECTIONS_UNAVAILABLE':
+      return new RpcError(ERRORS.FEATURE_UNAVAILABLE, message, {
+        ...detail,
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'subagents',
+        services: ['sessionProjections'],
+      })
+    case 'SUBAGENT_CONTROL_SESSION_STORE_UNAVAILABLE':
+      return new RpcError(ERRORS.FEATURE_UNAVAILABLE, message, {
+        ...detail,
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'subagents',
+        services: ['sessions'],
+      })
+    default:
+      return new RpcError(ERRORS.INTERNAL, message, {
+        ...detail,
+        code: code ?? 'SUBAGENT_FAILED',
+      })
+  }
+}
+
+/** Map a compaction end error string to an ACP-style transaction status. */
+function compactionStatusForError(error) {
+  if (typeof error !== 'string' || error === '') return 'completed'
+  return /cancel|abort/iu.test(error) ? 'cancelled' : 'failed'
 }
 
 /** Resolve transport, socket, discovery, token, and limit options. */
@@ -891,6 +1208,75 @@ class Connection {
         this.sendResult(id, this.sideband.handleJobsKill(params))
         return
       }
+      case 'resync': {
+        this.sendResult(id, await this.sideband.handleResync(params))
+        return
+      }
+      case 'session/resync':
+      case 'sessions.resync':
+      case 'sessions/resync': {
+        this.sendResult(id, await this.sideband.handleSessionResync(params))
+        return
+      }
+      case 'subagents.list':
+      case 'subagents/list': {
+        this.sendResult(id, await this.sideband.handleSubagentsList(params))
+        return
+      }
+      case 'subagents.transcript':
+      case 'subagents/transcript': {
+        this.sendResult(id, await this.sideband.handleSubagentsTranscript(params))
+        return
+      }
+      case 'subagents.prompt':
+      case 'subagents/prompt': {
+        const controller = new AbortController()
+        if (id !== undefined && id !== null) this.inflight.set(id, controller)
+        try {
+          const result = await this.sideband.handleSubagentsPrompt(params, controller.signal)
+          this.sendResult(id, result)
+        } finally {
+          if (id !== undefined && id !== null) this.inflight.delete(id)
+        }
+        return
+      }
+      case 'subagents.interrupt':
+      case 'subagents/interrupt': {
+        this.sendResult(id, this.sideband.handleSubagentsInterrupt(params))
+        return
+      }
+      case 'compaction.summary':
+      case 'compaction/summary': {
+        this.sendResult(id, await this.sideband.handleCompactionSummary(params))
+        return
+      }
+      case 'sessions.list':
+      case 'sessions/list':
+      case 'session/list': {
+        this.sendResult(id, await this.sideband.handleSessionsList(params))
+        return
+      }
+      case 'sessions.metadata':
+      case 'sessions/metadata': {
+        this.sendResult(id, await this.sideband.handleSessionsMetadata(params))
+        return
+      }
+      case 'session/metadata': {
+        this.sendResult(id, await this.sideband.handleSessionMetadata(params))
+        return
+      }
+      case 'sessions.rename':
+      case 'sessions/rename':
+      case 'session/rename': {
+        this.sendResult(id, await this.sideband.handleSessionsRename(params))
+        return
+      }
+      case 'sessions.transcript':
+      case 'sessions/transcript':
+      case 'session/transcript': {
+        this.sendResult(id, await this.sideband.handleSessionsTranscript(params))
+        return
+      }
       default:
         this.sendError(id, ERRORS.METHOD_NOT_FOUND, `Method not found: ${method}`)
     }
@@ -1051,6 +1437,10 @@ class Sideband {
     this.pendingByCallId = new Map()
     this.pendingByQuestionId = new Map()
     this.jobsSubscribed = false
+    this.subagents = new Map()
+    this.compactions = new Map()
+    this.titleSeqs = new Map()
+    this.resyncSeq = 0
   }
 
   nextSubscriptionId() {
@@ -1067,6 +1457,16 @@ class Sideband {
   subscribe() {
     this.subscribeEvent('agent/assistant-stream', payload => this.handleStream(payload), { global: true })
     this.subscribeEvent('session/event', (session, event) => this.handleSessionEvent(session, event), { global: true })
+    this.subscribeEvent('subagent/start', info => this.handleSubagentStart(info), { global: true })
+    this.subscribeEvent('subagent/end', info => this.handleSubagentEnd(info), { global: true })
+    this.subscribeEvent('agent/created', payload => this.handleAgentCreated(payload), { global: true })
+    this.subscribeEvent('agent/disposed', payload => this.handleAgentDisposed(payload), { global: true })
+    this.subscribeEvent('agent/status', payload => this.handleAgentStatus(payload), { global: true })
+    this.subscribeEvent('agent/error', payload => this.handleAgentError(payload), { global: true })
+    this.subscribeEvent('session/created', session => this.handleSessionLifecycle('created', session), { global: true })
+    this.subscribeEvent('session/disposed', session => this.handleSessionLifecycle('disposed', session), { global: true })
+    this.subscribeEvent('session/flush', session => this.handleSessionLifecycle('flushed', session), { global: true })
+    this.subscribeEvent('llm/stream', (options, next) => this.observeLlmStream(options, next), { global: true })
     this.subscribeEvent('commands/change', () => this.handleCommandsChange(), { global: true })
     this.subscribeEvent(
       'permission-presets/catalog-changed',
@@ -1155,6 +1555,18 @@ class Sideband {
           ...(event.time === undefined ? {} : { time: event.time }),
           data: event.data,
         })
+      }
+      if (typeof event.type === 'string' && event.type.startsWith('compaction/')) {
+        this.handleCompactionEvent(sessionId, event)
+      }
+      if (event.type === 'subagent/catalog') {
+        this.handleSubagentCatalog(session, sessionId, event)
+      } else if (event.type === 'subagent/descriptor') {
+        this.handleSubagentDescriptor(session, sessionId, event)
+      } else if (event.type === 'session/title') {
+        this.handleSessionTitleEvent(session, sessionId, event)
+      } else {
+        this.noteSubagentSessionEvent(session, sessionId, event)
       }
     } catch {
       // Contain mapping/serialization failures.
@@ -1281,6 +1693,35 @@ class Sideband {
     for (const connection of this.connections) {
       if (!connection.matches(sessionId, channel)) continue
       if (connection.destroyed || connection.socket.destroyed) continue
+      try {
+        connection.socket.write(payload)
+      } catch {
+        // Per-connection write failures are contained.
+      }
+    }
+  }
+
+  /** Routing ids for session metadata notifications (child updates reach parent/root). */
+  sessionMetaTargets(sessionId, session) {
+    const parent = parentSessionIdOf(session) ?? this.subagents.get(sessionId)?.parentSessionId
+    if (parent === undefined) return [sessionId]
+    return [sessionId, parent, resolveRootSessionId(this.ctx, parent)]
+  }
+
+  /** Broadcast one notification to connections matching any of several session ids. */
+  broadcastAny(channel, sessionIds, method, params) {
+    if (this.closed) return
+    const ids = [...new Set((sessionIds ?? []).filter(id => typeof id === 'string' && id !== ''))]
+    const targets = ids.length === 0 ? [undefined] : ids
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`
+    } catch {
+      return
+    }
+    for (const connection of this.connections) {
+      if (connection.destroyed || connection.socket.destroyed) continue
+      if (!targets.some(id => connection.matches(id, channel))) continue
       try {
         connection.socket.write(payload)
       } catch {
@@ -2072,6 +2513,1883 @@ class Sideband {
       return
     }
     this.broadcast('jobs', sessionId, 'jobs/event', params)
+  }
+
+  // ── P1: session snapshots, subagents, compaction, metadata, resync ───────
+
+  /** Read a live-preferred session log without resuming a cold Agent. */
+  async readSessionSnapshot(sessionId, feature = 'sessions') {
+    const liveSession = getSession(this.ctx, sessionId)
+    if (liveSession !== undefined) {
+      return {
+        sessionId,
+        header: sessionHeaderOf(liveSession) ?? { id: sessionId },
+        events: sessionEvents(liveSession),
+        live: true,
+        source: 'live',
+        inheritedEventCount: typeof liveSession.inheritedEventCount === 'number'
+          ? liveSession.inheritedEventCount
+          : 0,
+      }
+    }
+    const query = safeGet(this.ctx, 'sessionQuery')
+    if (query !== undefined && typeof query.readSession === 'function') {
+      try {
+        const snapshot = await query.readSession(sessionId)
+        const header = isRecord(snapshot?.session)
+          ? snapshot.session
+          : isRecord(snapshot?.header) ? snapshot.header : { id: sessionId }
+        return {
+          sessionId,
+          header,
+          events: Array.isArray(snapshot?.events) ? snapshot.events : [],
+          live: false,
+          source: 'sessionQuery',
+          inheritedEventCount: typeof snapshot?.inheritedEventCount === 'number'
+            ? snapshot.inheritedEventCount
+            : 0,
+        }
+      } catch (error) {
+        throw mapSessionQueryError(error, `Failed to read session ${sessionId}`)
+      }
+    }
+    if (query !== undefined && typeof query.observeSession === 'function') {
+      let observation
+      try {
+        observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+        const header = isRecord(observation?.header) ? observation.header : { id: sessionId }
+        const events = Array.isArray(observation?.events) ? observation.events : []
+        return {
+          sessionId,
+          header,
+          events,
+          live: observation?.source === 'live',
+          source: 'sessionQuery',
+          inheritedEventCount: typeof observation?.inheritedEventCount === 'number'
+            ? observation.inheritedEventCount
+            : 0,
+          cursor: observation?.cursor,
+        }
+      } catch (error) {
+        throw mapSessionQueryError(error, `Failed to read session ${sessionId}`)
+      } finally {
+        try {
+          observation?.[Symbol.dispose]?.()
+        } catch {
+          // Lease disposal is best effort.
+        }
+      }
+    }
+    throw featureUnavailable(feature, ['sessionQuery'])
+  }
+
+  /** List logical sessions through sessionQuery or the live store. */
+  async listDiscoveredSessions() {
+    const query = safeGet(this.ctx, 'sessionQuery')
+    if (query !== undefined && typeof query.listSessions === 'function') {
+      let records
+      try {
+        records = await query.listSessions()
+      } catch (error) {
+        throw mapSessionQueryError(error, 'Failed to list sessions')
+      }
+      return (Array.isArray(records) ? records : []).filter(isRecord).map(record => ({
+        header: isRecord(record.header)
+          ? record.header
+          : isRecord(record.session) ? record.session : { id: String(record.id ?? '') },
+        live: record.live === true,
+        persisted: record.persisted === true,
+      }))
+    }
+    const sessions = safeGet(this.ctx, 'sessions')
+    if (sessions !== undefined && typeof sessions.list === 'function') {
+      const list = sessions.list()
+      return (Array.isArray(list) ? list : []).filter(isRecord).map(session => ({
+        header: sessionHeaderOf(session) ?? { id: sessionIdOf(session) },
+        live: true,
+        persisted: false,
+        session,
+      }))
+    }
+    const agents = safeGet(this.ctx, 'agents')
+    if (agents !== undefined && typeof agents.list === 'function') {
+      const list = agents.list()
+      return (Array.isArray(list) ? list : []).map(agent => {
+        const session = agent?.session
+        return {
+          header: sessionHeaderOf(session) ?? { id: sessionIdOf(agent) },
+          live: true,
+          persisted: false,
+          session,
+        }
+      }).filter(record => typeof record.header?.id === 'string')
+    }
+    return undefined
+  }
+
+  /** Build a synchronous SessionSummary from live objects when possible. */
+  liveSummarySync(sessionId, options = {}) {
+    const { session, live = true, running, titleSnapshot } = options
+    const hasAgentOption = Object.hasOwn(options, 'agent')
+    const liveSession = session ?? getSession(this.ctx, sessionId)
+    const liveAgent = hasAgentOption ? options.agent : getAgent(this.ctx, sessionId)
+    const header = sessionHeaderOf(liveSession) ?? sessionHeaderOf(liveAgent?.session)
+    if (header === undefined) return undefined
+    const events = sessionEvents(liveSession ?? liveAgent?.session)
+    const projections = projectionValuesOf(this.ctx, liveSession ?? liveAgent?.session)
+    const resolvedTitle = titleSnapshot
+      ?? titleSnapshotFor(this.ctx, liveSession ?? liveAgent?.session, events, projections)
+    return buildSessionSummary({
+      ctx: this.ctx,
+      sessionId,
+      header,
+      events,
+      live: live && liveSession !== undefined,
+      agent: live ? liveAgent : undefined,
+      running: running === true || (live && liveAgent?.status === 'running'),
+      titleSnapshot: resolvedTitle,
+      archivedSet: archivedSessionSet(this.ctx),
+      seq: lastEventSeq(events),
+    })
+  }
+
+  /** Build an async SessionSummary from live or cold session data. */
+  async sessionSummaryFor(sessionId, archivedSet) {
+    const snapshot = await this.readSessionSnapshot(sessionId, 'sessions')
+    const liveSession = getSession(this.ctx, sessionId)
+    const agent = getAgent(this.ctx, sessionId)
+    const projections = projectionValuesOf(this.ctx, liveSession)
+    const titleSnapshot = titleSnapshotFor(this.ctx, liveSession, snapshot.events, projections)
+    return buildSessionSummary({
+      ctx: this.ctx,
+      sessionId,
+      header: snapshot.header,
+      events: snapshot.events,
+      live: snapshot.live || liveSession !== undefined,
+      agent,
+      running: agent?.status === 'running',
+      titleSnapshot,
+      archivedSet,
+      seq: lastEventSeq(snapshot.events),
+    })
+  }
+
+  /** Collect SessionSummaries for requested ids or the whole logical corpus. */
+  async collectSessionSummaries({
+    sessionIds,
+    includeSubagents = false,
+    cwd,
+    skipMissing = false,
+    sort = true,
+  } = {}) {
+    const archivedSet = archivedSessionSet(this.ctx)
+    const summaries = []
+    if (sessionIds !== undefined) {
+      for (const sessionId of sessionIds) {
+        try {
+          const summary = await this.sessionSummaryFor(sessionId, archivedSet)
+          if (cwd !== undefined && summary.cwd !== cwd) continue
+          if (!includeSubagents && summary.origin === 'subagent') continue
+          summaries.push(summary)
+        } catch (error) {
+          if (skipMissing && error instanceof RpcError && error.rpcCode === ERRORS.NOT_FOUND) continue
+          throw error
+        }
+      }
+      return sort
+        ? summaries.sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt)
+        : summaries
+    }
+    const records = await this.listDiscoveredSessions()
+    if (records === undefined) throw featureUnavailable('sessions', ['sessions', 'sessionQuery'])
+    for (const record of records) {
+      const sessionId = typeof record.header?.id === 'string' ? record.header.id : undefined
+      if (sessionId === undefined) continue
+      if (!includeSubagents && record.header?.origin === 'subagent') continue
+      if (cwd !== undefined && record.header?.cwd !== cwd) continue
+      if (record.session !== undefined) {
+        const summary = this.liveSummarySync(sessionId, {
+          session: record.session,
+          live: record.live,
+        })
+        if (summary !== undefined) {
+          summaries.push(summary)
+          continue
+        }
+      }
+      try {
+        summaries.push(await this.sessionSummaryFor(sessionId, archivedSet))
+      } catch (error) {
+        if (skipMissing && error instanceof RpcError && error.rpcCode === ERRORS.NOT_FOUND) continue
+        // A corrupt/unreadable row still surfaces its immutable header facts.
+        const events = []
+        const titleSnapshot = undefined
+        summaries.push(buildSessionSummary({
+          ctx: this.ctx,
+          sessionId,
+          header: record.header,
+          events,
+          live: record.live === true,
+          agent: getAgent(this.ctx, sessionId),
+          running: getAgent(this.ctx, sessionId)?.status === 'running',
+          titleSnapshot,
+          archivedSet,
+        }))
+      }
+    }
+    return sort
+      ? summaries.sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt)
+      : summaries
+  }
+
+  /** Normalize a DSH subagent catalog mode. */
+  normalizeSubagentMode(mode) {
+    return mode === 'one-shot' || mode === 'continuable' || mode === 'external' || mode === 'unknown'
+      ? mode
+      : 'unknown'
+  }
+
+  /** Create or merge one tracked subagent record. */
+  ensureSubagentRecord(childId, patch = {}) {
+    if (typeof childId !== 'string' || childId === '') return undefined
+    const existing = this.subagents.get(childId)
+    const record = {
+      sessionId: childId,
+      childSessionId: childId,
+      ...(existing ?? {}),
+      ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
+    }
+    if (record.parentSessionId !== undefined) {
+      record.rootSessionId = record.rootSessionId
+        ?? resolveRootSessionId(this.ctx, record.parentSessionId)
+    }
+    record.description = record.label
+      ?? record.title
+      ?? record.name
+      ?? record.description
+      ?? `${record.provider ?? 'subagent'} task`
+    record.capabilities = subagentCapabilities(this.ctx, record)
+    this.subagents.set(childId, record)
+    return record
+  }
+
+  /** Refresh derived fields (title/cwd/descriptor/projections) of a subagent record. */
+  refreshSubagentRecord(record) {
+    if (record === undefined) return undefined
+    const sessionId = record.sessionId
+    const childAgent = getAgent(this.ctx, sessionId)
+    const childSession = childAgent?.session ?? getSession(this.ctx, sessionId)
+    const header = sessionHeaderOf(childSession)
+    if (typeof header?.cwd === 'string' && record.cwd === undefined) record.cwd = header.cwd
+    const parentId = parentSessionIdOf(header)
+    if (record.parentSessionId === undefined && parentId !== undefined) {
+      record.parentSessionId = parentId
+      record.rootSessionId = resolveRootSessionId(this.ctx, parentId)
+    }
+    const events = sessionEvents(childSession)
+    const projections = projectionValuesOf(this.ctx, childSession)
+    if (projections !== undefined) {
+      const identity = projections.subagent
+      if (isRecord(identity)) {
+        if (typeof identity.mode === 'string') record.mode = this.normalizeSubagentMode(identity.mode)
+        if (typeof identity.label === 'string' && identity.label !== '') record.label = identity.label
+      }
+      if (isRecord(projections.subagentTiming)) record.timing = projections.subagentTiming
+      if (typeof projections.title === 'string' && projections.title !== '') record.title = projections.title
+    }
+    if (record.mode === undefined || record.label === undefined || record.provider === undefined) {
+      for (const event of events) {
+        if (event?.type !== 'subagent/descriptor' || !isRecord(event.data)) continue
+        if (typeof event.data.mode === 'string') record.mode = this.normalizeSubagentMode(event.data.mode)
+        if (typeof event.data.label === 'string' && event.data.label !== '') record.label = event.data.label
+        if (typeof event.data.provider === 'string' && event.data.provider !== '') record.provider = event.data.provider
+        break
+      }
+    }
+    const titleSnapshot = titleSnapshotFor(this.ctx, childSession, events, projections)
+    if (titleSnapshot !== undefined) record.title = titleSnapshot.title
+    if (childAgent !== undefined) {
+      if (childAgent.status === 'running') record.state = 'working'
+      else if (childAgent.status === 'idle' && record.state === 'unknown') record.state = 'idle'
+    } else if (isRecord(record.timing) && isRecord(record.timing.active) && record.state === 'unknown') {
+      record.state = 'working'
+    }
+    record.description = record.label
+      ?? (typeof record.title === 'string' && record.title !== '' ? record.title : undefined)
+      ?? record.name
+      ?? record.description
+      ?? `${record.provider ?? 'subagent'} task`
+    record.capabilities = subagentCapabilities(this.ctx, record)
+    return record
+  }
+
+  /** Publish one normalized subagents/update patch to parent/root/child subscribers. */
+  publishSubagent(kind, record, extra = {}) {
+    if (record === undefined) return
+    if (record.rootSessionId === undefined && record.parentSessionId !== undefined) {
+      record.rootSessionId = resolveRootSessionId(this.ctx, record.parentSessionId)
+    }
+    if (record.description === undefined) {
+      record.description = record.label
+        ?? (typeof record.title === 'string' && record.title !== '' ? record.title : undefined)
+        ?? record.name
+        ?? `${record.provider ?? 'subagent'} task`
+    }
+    record.capabilities = subagentCapabilities(this.ctx, record)
+    this.subagents.set(record.sessionId, record)
+    const params = {
+      kind,
+      sessionId: record.sessionId,
+      childSessionId: record.sessionId,
+      ...(record.parentSessionId === undefined ? {} : { parentSessionId: record.parentSessionId }),
+      ...(record.rootSessionId === undefined ? {} : { rootSessionId: record.rootSessionId }),
+      ...(record.title === undefined ? {} : { title: record.title }),
+      ...(record.label === undefined ? {} : { label: record.label }),
+      ...(record.name === undefined ? {} : { name: record.name }),
+      ...(record.path === undefined ? {} : { path: record.path }),
+      ...(record.description === undefined ? {} : { description: record.description }),
+      state: record.state ?? 'unknown',
+      ...(record.cwd === undefined ? {} : { cwd: record.cwd }),
+      capabilities: record.capabilities,
+      updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : Date.now(),
+      ...(typeof record.seq === 'number' ? { seq: record.seq } : {}),
+      ...(record.mode === undefined ? {} : { mode: record.mode }),
+      ...(record.runId === undefined ? {} : { runId: record.runId }),
+      ...(record.provider === undefined ? {} : { provider: record.provider }),
+      ...(typeof record.local === 'boolean' ? { local: record.local } : {}),
+      ...(record.timing === undefined ? {} : { timing: record.timing }),
+      ...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
+      ...(record.lastAssistantMessage === undefined ? {} : { lastAssistantMessage: record.lastAssistantMessage }),
+      ...extra,
+    }
+    this.broadcastAny(
+      'subagents',
+      [record.sessionId, record.parentSessionId, record.rootSessionId],
+      'subagents/update',
+      params,
+    )
+    return params
+  }
+
+  /** Handle Cordis `subagent/start`. */
+  handleSubagentStart(info) {
+    try {
+      if (!isRecord(info)) return
+      const childId = typeof info.id === 'string' ? info.id : undefined
+      if (childId === undefined || childId === '') return
+      const existing = this.subagents.get(childId)
+      const freshRun = existing === undefined
+        || (typeof info.runId === 'string' && existing.runId !== info.runId)
+      const patch = {
+        ...(freshRun ? { runId: info.runId, stopReason: undefined, lastAssistantMessage: undefined } : {}),
+        ...(typeof info.runId === 'string' ? { runId: info.runId } : {}),
+        ...(typeof info.provider === 'string' ? { provider: info.provider } : {}),
+        ...(typeof info.local === 'boolean' ? { local: info.local } : {}),
+        ...(typeof info.parentSessionId === 'string' ? { parentSessionId: info.parentSessionId } : {}),
+        state: 'working',
+        updatedAt: Date.now(),
+      }
+      const record = this.ensureSubagentRecord(childId, patch)
+      if (freshRun) {
+        delete record.stopReason
+        delete record.lastAssistantMessage
+      }
+      record.rootSessionId = resolveRootSessionId(this.ctx, record.parentSessionId)
+      this.refreshSubagentRecord(record)
+      record.state = 'working'
+      this.publishSubagent('started', record, {
+        source: 'subagent/start',
+      })
+    } catch {
+      // Observer failures never disturb subagent lifecycle.
+    }
+  }
+
+  /** Handle Cordis `subagent/end`. */
+  handleSubagentEnd(info) {
+    try {
+      if (!isRecord(info)) return
+      const childId = typeof info.id === 'string' ? info.id : undefined
+      if (childId === undefined || childId === '') return
+      const existing = this.subagents.get(childId)
+      if (existing?.runId !== undefined && typeof info.runId === 'string' && existing.runId !== info.runId) {
+        // Stale settlement from an earlier residency epoch.
+        return
+      }
+      const stopReason = typeof info.stopReason === 'string' ? info.stopReason : 'unknown'
+      const state = stopReason === 'error' ? 'needs_action' : 'idle'
+      const record = this.ensureSubagentRecord(childId, {
+        ...(typeof info.runId === 'string' ? { runId: info.runId } : {}),
+        ...(typeof info.provider === 'string' ? { provider: info.provider } : {}),
+        ...(typeof info.local === 'boolean' ? { local: info.local } : {}),
+        ...(typeof info.parentSessionId === 'string' ? { parentSessionId: info.parentSessionId } : {}),
+        stopReason,
+        lastAssistantMessage: Array.isArray(info.lastAssistantMessage)
+          ? info.lastAssistantMessage
+          : undefined,
+        state,
+        updatedAt: Date.now(),
+      })
+      record.rootSessionId = resolveRootSessionId(this.ctx, record.parentSessionId)
+      this.refreshSubagentRecord(record)
+      record.state = state
+      this.publishSubagent('ended', record, {
+        source: 'subagent/end',
+        stopReason,
+      })
+    } catch {
+      // Observer failures never disturb subagent lifecycle.
+    }
+  }
+
+  /** Handle durable `subagent/catalog` on a parent session. */
+  handleSubagentCatalog(session, parentSessionId, event) {
+    try {
+      if (!isRecord(event.data)) return
+      const data = event.data
+      const childId = typeof data.childId === 'string'
+        ? data.childId
+        : typeof data.id === 'string' ? data.id : undefined
+      if (childId === undefined || childId === '') return
+      const existing = this.subagents.get(childId)
+      let state = existing?.state
+      if (state === undefined) {
+        const childAgent = getAgent(this.ctx, childId)
+        state = childAgent?.status === 'running'
+          ? 'working'
+          : childAgent?.status === 'idle' ? 'idle' : 'unknown'
+      }
+      const record = this.ensureSubagentRecord(childId, {
+        parentSessionId,
+        rootSessionId: resolveRootSessionId(this.ctx, parentSessionId),
+        ...(data.mode === undefined ? {} : { mode: this.normalizeSubagentMode(data.mode) }),
+        ...(typeof data.label === 'string' ? { label: data.label } : {}),
+        ...(typeof data.name === 'string' && data.name !== '' ? { name: data.name } : {}),
+        ...(typeof data.createdAt === 'number' ? { createdAt: data.createdAt } : {}),
+        ...(typeof data.childCreatedAt === 'number' ? { createdAt: data.childCreatedAt } : {}),
+        state: state ?? 'unknown',
+        updatedAt: typeof event.time === 'number' ? event.time : Date.now(),
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+      })
+      this.refreshSubagentRecord(record)
+      this.publishSubagent('catalog', record, {
+        source: 'subagent/catalog',
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        ...(typeof event.time === 'number' ? { time: event.time } : {}),
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Handle durable `subagent/descriptor` on a child session. */
+  handleSubagentDescriptor(session, childSessionId, event) {
+    try {
+      if (!isRecord(event.data)) return
+      const data = event.data
+      const existing = this.subagents.get(childSessionId)
+      const header = sessionHeaderOf(session)
+      const parentId = parentSessionIdOf(session) ?? existing?.parentSessionId
+      let state = existing?.state
+      if (state === undefined) {
+        const childAgent = getAgent(this.ctx, childSessionId)
+        state = childAgent?.status === 'running'
+          ? 'working'
+          : childAgent?.status === 'idle' ? 'idle' : 'unknown'
+      }
+      const record = this.ensureSubagentRecord(childSessionId, {
+        ...(parentId === undefined ? {} : { parentSessionId: parentId }),
+        rootSessionId: parentId === undefined
+          ? resolveRootSessionId(this.ctx, childSessionId)
+          : resolveRootSessionId(this.ctx, parentId),
+        ...(data.mode === undefined ? {} : { mode: this.normalizeSubagentMode(data.mode) }),
+        ...(typeof data.label === 'string' && data.label !== '' ? { label: data.label } : {}),
+        ...(typeof data.provider === 'string' && data.provider !== '' ? { provider: data.provider } : {}),
+        ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+        state: state ?? 'unknown',
+        updatedAt: typeof event.time === 'number' ? event.time : Date.now(),
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+      })
+      this.publishSubagent('catalog', record, {
+        source: 'subagent/descriptor',
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        ...(typeof event.time === 'number' ? { time: event.time } : {}),
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Keep child-session projection/status state current from ordinary events. */
+  noteSubagentSessionEvent(session, sessionId, event) {
+    try {
+      const header = sessionHeaderOf(session)
+      const existing = this.subagents.get(sessionId)
+      if (existing === undefined && header?.origin !== 'subagent') return
+      const patch = {
+        ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+        ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        ...(typeof event.time === 'number' ? { updatedAt: event.time } : {}),
+      }
+      const record = this.ensureSubagentRecord(sessionId, patch)
+      this.refreshSubagentRecord(record)
+    } catch {
+      // Projection refresh is best effort.
+    }
+  }
+
+  /** Handle Cordis `agent/created`. */
+  handleAgentCreated(payload) {
+    try {
+      const agent = payload?.agent ?? payload
+      const sessionId = sessionIdOf(agent)
+      if (sessionId === undefined) return
+      const session = agent?.session
+      const header = sessionHeaderOf(session)
+      const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
+      if (isSubagent) {
+        const record = this.ensureSubagentRecord(sessionId, {
+          ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+          ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+          state: agent?.status === 'running'
+            ? 'working'
+            : agent?.status === 'idle' ? 'idle' : this.subagents.get(sessionId)?.state ?? 'unknown',
+          updatedAt: Date.now(),
+        })
+        this.refreshSubagentRecord(record)
+        this.publishSubagent('status', record, {
+          source: 'agent/created',
+          status: agent?.status,
+        })
+      }
+      const summary = this.liveSummarySync(sessionId, { agent, session, live: true })
+      if (summary !== undefined) {
+        this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+          kind: 'status',
+          sessionId,
+          running: summary.running,
+          liveAgent: true,
+          session: summary,
+        })
+      }
+    } catch {
+      // Observer failures never disturb agent creation.
+    }
+  }
+
+  /** Handle Cordis `agent/disposed`. */
+  handleAgentDisposed(payload) {
+    try {
+      const agent = payload?.agent ?? payload
+      const sessionId = sessionIdOf(agent)
+      if (sessionId === undefined) return
+      const session = agent?.session
+      const header = sessionHeaderOf(session)
+      const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
+      if (isSubagent) {
+        const existing = this.subagents.get(sessionId)
+        if (existing !== undefined) {
+          if (existing.state === 'working' && existing.stopReason === undefined) existing.state = 'unknown'
+          existing.updatedAt = Date.now()
+          this.publishSubagent('status', existing, {
+            source: 'agent/disposed',
+            status: 'disposed',
+          })
+        }
+      }
+      const summary = this.liveSummarySync(sessionId, { agent: undefined, session, live: false, running: false })
+      if (summary !== undefined) {
+        this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+          kind: 'status',
+          sessionId,
+          running: false,
+          liveAgent: false,
+          session: summary,
+        })
+      }
+    } catch {
+      // Observer failures never disturb agent disposal.
+    }
+  }
+
+  /** Handle Cordis `agent/status`. */
+  handleAgentStatus(payload) {
+    try {
+      const agent = payload?.agent
+      const status = typeof payload?.status === 'string' ? payload.status : agent?.status
+      const sessionId = sessionIdOf(agent)
+      if (sessionId === undefined) return
+      const session = agent?.session
+      const header = sessionHeaderOf(session)
+      const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
+      if (isSubagent) {
+        const record = this.ensureSubagentRecord(sessionId, {
+          ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+          ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+          state: status === 'running' ? 'working' : status === 'idle' ? 'idle' : undefined,
+          updatedAt: Date.now(),
+        })
+        if (record !== undefined) {
+          this.refreshSubagentRecord(record)
+          if (status === 'running') record.state = 'working'
+          else if (status === 'idle' && record.state !== 'needs_action') record.state = 'idle'
+          this.publishSubagent('status', record, {
+            source: 'agent/status',
+            status,
+          })
+        }
+      }
+      const summary = this.liveSummarySync(sessionId, {
+        agent,
+        session,
+        live: true,
+        running: status === 'running',
+      })
+      if (summary !== undefined) {
+        this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+          kind: 'status',
+          sessionId,
+          running: summary.running,
+          liveAgent: true,
+          session: summary,
+        })
+      }
+    } catch {
+      // Observer failures never disturb status forwarding.
+    }
+  }
+
+  /** Handle Cordis `agent/error`. */
+  handleAgentError(payload) {
+    try {
+      const agent = payload?.agent
+      const sessionId = sessionIdOf(agent)
+      if (sessionId === undefined) return
+      const error = payload?.error
+      const message = error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+          ? error
+          : isRecord(error) && typeof error.message === 'string'
+            ? error.message
+            : 'Agent error'
+      const session = agent?.session
+      const header = sessionHeaderOf(session)
+      const isSubagent = this.subagents.has(sessionId) || header?.origin === 'subagent'
+      if (isSubagent) {
+        const record = this.ensureSubagentRecord(sessionId, {
+          ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+          ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+          state: 'needs_action',
+          updatedAt: Date.now(),
+        })
+        if (record !== undefined) {
+          this.refreshSubagentRecord(record)
+          record.state = 'needs_action'
+          this.publishSubagent('status', record, {
+            source: 'agent/error',
+            status: 'error',
+            error: message,
+          })
+        }
+      }
+      const summary = this.liveSummarySync(sessionId, { agent, session, live: true })
+      this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+        kind: 'error',
+        sessionId,
+        message,
+        ...(summary === undefined ? {} : { session: summary }),
+      })
+    } catch {
+      // Observer failures never disturb error forwarding.
+    }
+  }
+
+  /** Handle Cordis `session/created`, `session/disposed`, and `session/flush`. */
+  handleSessionLifecycle(kind, session) {
+    try {
+      const sessionId = sessionIdOf(session)
+      if (sessionId === undefined) return
+      if (kind === 'disposed') {
+        this.titleSeqs.delete(sessionId)
+        const compaction = this.compactions.get(sessionId)
+        if (compaction !== undefined) compaction.active = undefined
+        const existing = this.subagents.get(sessionId)
+        if (existing !== undefined) {
+          if (existing.state === 'working' && existing.stopReason === undefined) existing.state = 'unknown'
+          existing.updatedAt = Date.now()
+          // Refresh without a synthetic subagents/update; agent/disposed and end own status edges.
+          this.refreshSubagentRecord(existing)
+        }
+        this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+          kind: 'disposed',
+          sessionId,
+        })
+        return
+      }
+      if (kind === 'created') {
+        const header = sessionHeaderOf(session)
+        if (this.subagents.has(sessionId) || header?.origin === 'subagent') {
+          const record = this.ensureSubagentRecord(sessionId, {
+            ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+            ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+            ...(typeof session.seq === 'number' ? { seq: Math.max(0, session.seq - 1) } : {}),
+            updatedAt: Date.now(),
+          })
+          this.refreshSubagentRecord(record)
+        }
+        const summary = this.liveSummarySync(sessionId, { session, live: true })
+        if (summary !== undefined) {
+          this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+            kind: 'created',
+            sessionId,
+            session: summary,
+          })
+        }
+        return
+      }
+      // session/flush: report the durable checkpoint cursor without blocking it.
+      const summary = this.liveSummarySync(sessionId, { session, live: true })
+      this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+        kind: 'flushed',
+        sessionId,
+        ...(summary?.seq === undefined ? {} : { seq: summary.seq }),
+        ...(summary === undefined ? {} : { session: summary }),
+      })
+    } catch {
+      // Observer failures never disturb session lifecycle.
+    }
+  }
+
+  /** Handle durable `session/title` and push sessions/updated metadata. */
+  handleSessionTitleEvent(session, sessionId, event) {
+    try {
+      if (!isRecord(event.data) || typeof event.data.title !== 'string') return
+      const titleSnapshot = {
+        title: event.data.title,
+        messageSeqs: Array.isArray(event.data.messageSeqs) ? [...event.data.messageSeqs] : [],
+        source: isRecord(event.data.source) ? { ...event.data.source } : { kind: 'fallback' },
+        eventSeq: typeof event.seq === 'number' ? event.seq : 0,
+        updatedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      }
+      this.publishSessionTitle(sessionId, session, titleSnapshot)
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Broadcast one deduplicated title update and update child subagent metadata. */
+  publishSessionTitle(sessionId, session, titleSnapshot) {
+    if (titleSnapshot === undefined || typeof titleSnapshot.title !== 'string') return
+    const eventSeq = typeof titleSnapshot.eventSeq === 'number' ? titleSnapshot.eventSeq : undefined
+    const previousSeq = this.titleSeqs.get(sessionId)
+    if (eventSeq !== undefined && previousSeq !== undefined && eventSeq <= previousSeq) return
+    if (eventSeq !== undefined) this.titleSeqs.set(sessionId, eventSeq)
+    const header = sessionHeaderOf(session)
+    if (this.subagents.has(sessionId) || header?.origin === 'subagent') {
+      const record = this.ensureSubagentRecord(sessionId, {
+        ...(parentSessionIdOf(session) === undefined ? {} : { parentSessionId: parentSessionIdOf(session) }),
+        ...(typeof header?.cwd === 'string' ? { cwd: header.cwd } : {}),
+        title: titleSnapshot.title,
+        updatedAt: titleSnapshot.updatedAt,
+      })
+      this.publishSubagent('status', record, {
+        source: 'session/title',
+        title: titleSnapshot.title,
+      })
+    }
+    const summary = this.liveSummarySync(sessionId, {
+      ...(session === undefined ? {} : { session }),
+      live: true,
+      titleSnapshot,
+    })
+    const parentId = parentSessionIdOf(session)
+    const rootId = parentId === undefined ? undefined : resolveRootSessionId(this.ctx, parentId)
+    this.broadcastAny('session-meta', [sessionId, parentId, rootId], 'sessions/updated', {
+      kind: 'title',
+      sessionId,
+      title: titleSnapshot.title,
+      seq: titleSnapshot.eventSeq,
+      source: titleSnapshot.source,
+      updatedAt: titleSnapshot.updatedAt,
+      ...(summary === undefined ? {} : { session: summary }),
+    })
+  }
+
+  /** Observe durable compaction events and emit compaction/update notifications. */
+  handleCompactionEvent(sessionId, event) {
+    if (!isRecord(event.data)) return
+    const data = event.data
+    let state = this.compactions.get(sessionId)
+    if (state === undefined) {
+      state = { active: undefined, transactions: new Map(), lastPrune: undefined }
+      this.compactions.set(sessionId, state)
+    }
+    const time = typeof event.time === 'number' ? event.time : Date.now()
+    const seq = typeof event.seq === 'number' ? event.seq : undefined
+    if (event.type === 'compaction/start') {
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : undefined
+      if (compactionId === undefined) return
+      const transaction = {
+        compactionId,
+        status: 'in_progress',
+        turn: data.turn ?? null,
+        ...(typeof data.sourceCommandId === 'string' ? { sourceCommandId: data.sourceCommandId } : {}),
+        startedAt: time,
+        ...(seq === undefined ? {} : { startSeq: seq }),
+      }
+      state.transactions.set(compactionId, transaction)
+      state.active = { compactionId, turn: data.turn ?? null, startedAt: time, seq }
+      this.broadcast('compaction', sessionId, 'compaction/update', {
+        sessionId,
+        type: 'start',
+        compactionId,
+        status: 'in_progress',
+        turn: data.turn ?? null,
+        ...(typeof data.sourceCommandId === 'string' ? { sourceCommandId: data.sourceCommandId } : {}),
+        ...(seq === undefined ? {} : { seq }),
+        time,
+        updatedAt: time,
+      })
+      return
+    }
+    if (event.type === 'compaction/summary') {
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : undefined
+      if (compactionId === undefined) return
+      const existing = state.transactions.get(compactionId) ?? { compactionId, status: 'in_progress' }
+      const transaction = {
+        ...existing,
+        summary: Array.isArray(data.summary) ? data.summary : [],
+        ...(isRecord(data.shadowedRange) ? { shadowedRange: data.shadowedRange } : {}),
+        ...(Array.isArray(data.shadowedSeqs) ? { shadowedSeqs: data.shadowedSeqs } : {}),
+        ...(typeof data.shadowedTokenCount === 'number' ? { shadowedTokenCount: data.shadowedTokenCount } : {}),
+        ...(typeof data.provider === 'string' ? { provider: data.provider } : {}),
+        ...(typeof data.model === 'string' ? { model: data.model } : {}),
+        ...(typeof data.maxTokens === 'number' ? { maxTokens: data.maxTokens } : {}),
+        ...(isRecord(data.usage) ? { usage: data.usage } : {}),
+        ...(seq === undefined ? {} : { summarySeq: seq }),
+        summaryTime: time,
+      }
+      state.transactions.set(compactionId, transaction)
+      this.broadcast('compaction', sessionId, 'compaction/update', {
+        sessionId,
+        type: 'summary',
+        compactionId,
+        status: 'in_progress',
+        summary: transaction.summary,
+        ...(transaction.shadowedRange === undefined ? {} : { shadowedRange: transaction.shadowedRange }),
+        ...(transaction.shadowedSeqs === undefined ? {} : { shadowedSeqs: transaction.shadowedSeqs }),
+        ...(transaction.shadowedTokenCount === undefined ? {} : { shadowedTokenCount: transaction.shadowedTokenCount }),
+        ...(transaction.provider === undefined ? {} : { provider: transaction.provider }),
+        ...(transaction.model === undefined ? {} : { model: transaction.model }),
+        ...(transaction.maxTokens === undefined ? {} : { maxTokens: transaction.maxTokens }),
+        ...(transaction.usage === undefined ? {} : { usage: transaction.usage }),
+        ...(seq === undefined ? {} : { seq }),
+        time,
+      })
+      return
+    }
+    if (event.type === 'compaction/end') {
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : undefined
+      if (compactionId === undefined) return
+      const error = typeof data.error === 'string' ? data.error : undefined
+      const status = compactionStatusForError(error)
+      const existing = state.transactions.get(compactionId) ?? { compactionId }
+      const transaction = {
+        ...existing,
+        status,
+        ...(error === undefined ? {} : { error }),
+        endedAt: time,
+        ...(seq === undefined ? {} : { endSeq: seq }),
+      }
+      state.transactions.set(compactionId, transaction)
+      if (state.active?.compactionId === compactionId) state.active = undefined
+      this.broadcast('compaction', sessionId, 'compaction/update', {
+        sessionId,
+        type: 'end',
+        compactionId,
+        status,
+        turn: data.turn ?? null,
+        ...(error === undefined ? {} : { error }),
+        ...(seq === undefined ? {} : { seq }),
+        time,
+        updatedAt: time,
+      })
+      return
+    }
+    if (event.type === 'compaction/prune') {
+      const prune = {
+        shadowedRange: isRecord(data.shadowedRange) ? data.shadowedRange : undefined,
+        shadowedSeqs: Array.isArray(data.shadowedSeqs) ? data.shadowedSeqs : undefined,
+        shadowedTokenCount: typeof data.shadowedTokenCount === 'number' ? data.shadowedTokenCount : undefined,
+        seq,
+        time,
+      }
+      state.lastPrune = prune
+      this.broadcast('compaction', sessionId, 'compaction/update', {
+        sessionId,
+        type: 'prune',
+        status: 'completed',
+        ...(prune.shadowedRange === undefined ? {} : { shadowedRange: prune.shadowedRange }),
+        ...(prune.shadowedSeqs === undefined ? {} : { shadowedSeqs: prune.shadowedSeqs }),
+        ...(prune.shadowedTokenCount === undefined ? {} : { shadowedTokenCount: prune.shadowedTokenCount }),
+        ...(seq === undefined ? {} : { seq }),
+        time,
+      })
+    }
+  }
+
+  /** Wrap the compaction LLM stream to forward live summary chunks. */
+  observeLlmStream(options, next) {
+    const stream = next()
+    try {
+      const rawSessionId = options?.sessionId
+      const sessionId = typeof rawSessionId === 'string'
+        ? rawSessionId
+        : rawSessionId === undefined || rawSessionId === null ? undefined : String(rawSessionId)
+      if (options?.purpose !== 'compaction' || sessionId === undefined) return stream
+      const active = this.compactions.get(sessionId)?.active
+      if (active === undefined) return stream
+      const compactionId = active.compactionId
+      const sideband = this
+      return (async function* () {
+        let index = 0
+        for await (const chunk of stream) {
+          try {
+            if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+              sideband.broadcast('compaction', sessionId, 'compaction/summaryChunk', {
+                sessionId,
+                compactionId,
+                index: index++,
+                text: chunk.text,
+                time: Date.now(),
+              })
+            }
+          } catch {
+            // Never disturb the model stream.
+          }
+          yield chunk
+        }
+      })()
+    } catch {
+      return stream
+    }
+  }
+
+  /** Fold compaction transactions from durable session events. */
+  foldCompactionFromEvents(sessionId, events, requestedId) {
+    const transactions = new Map()
+    let activeId
+    for (const event of Array.isArray(events) ? events : []) {
+      if (!isRecord(event) || !isRecord(event.data) || typeof event.type !== 'string') continue
+      const data = event.data
+      const compactionId = typeof data.compactionId === 'string' ? data.compactionId : undefined
+      const time = typeof event.time === 'number' ? event.time : undefined
+      const seq = typeof event.seq === 'number' ? event.seq : undefined
+      if (event.type === 'compaction/start' && compactionId !== undefined) {
+        transactions.set(compactionId, {
+          compactionId,
+          status: 'in_progress',
+          turn: data.turn ?? null,
+          ...(typeof data.sourceCommandId === 'string' ? { sourceCommandId: data.sourceCommandId } : {}),
+          startedAt: time,
+          ...(seq === undefined ? {} : { startSeq: seq }),
+        })
+        activeId = compactionId
+      } else if (event.type === 'compaction/summary' && compactionId !== undefined) {
+        const existing = transactions.get(compactionId) ?? { compactionId, status: 'in_progress' }
+        transactions.set(compactionId, {
+          ...existing,
+          summary: Array.isArray(data.summary) ? data.summary : [],
+          ...(isRecord(data.shadowedRange) ? { shadowedRange: data.shadowedRange } : {}),
+          ...(Array.isArray(data.shadowedSeqs) ? { shadowedSeqs: data.shadowedSeqs } : {}),
+          ...(typeof data.shadowedTokenCount === 'number' ? { shadowedTokenCount: data.shadowedTokenCount } : {}),
+          ...(typeof data.provider === 'string' ? { provider: data.provider } : {}),
+          ...(typeof data.model === 'string' ? { model: data.model } : {}),
+          ...(typeof data.maxTokens === 'number' ? { maxTokens: data.maxTokens } : {}),
+          ...(isRecord(data.usage) ? { usage: data.usage } : {}),
+          ...(seq === undefined ? {} : { summarySeq: seq }),
+          summaryTime: time,
+        })
+      } else if (event.type === 'compaction/end' && compactionId !== undefined) {
+        const existing = transactions.get(compactionId) ?? { compactionId }
+        const error = typeof data.error === 'string' ? data.error : undefined
+        transactions.set(compactionId, {
+          ...existing,
+          status: compactionStatusForError(error),
+          ...(error === undefined ? {} : { error }),
+          endedAt: time,
+          ...(seq === undefined ? {} : { endSeq: seq }),
+        })
+        if (activeId === compactionId) activeId = undefined
+      }
+    }
+    let selected
+    if (requestedId !== undefined) {
+      selected = transactions.get(requestedId)
+    } else {
+      selected = [...transactions.values()].sort((left, right) => (
+        (right.startSeq ?? right.summarySeq ?? right.endSeq ?? -1)
+        - (left.startSeq ?? left.summarySeq ?? left.endSeq ?? -1)
+      ))[0]
+    }
+    if (selected === undefined) {
+      return { sessionId, active: false, compactionId: null }
+    }
+    const active = activeId !== undefined
+      && activeId === selected.compactionId
+      && selected.status === 'in_progress'
+    const seq = selected.summarySeq ?? selected.endSeq ?? selected.startSeq
+    return {
+      sessionId,
+      active,
+      compactionId: selected.compactionId,
+      status: active ? 'in_progress' : selected.status,
+      summary: selected.summary ?? [],
+      ...(selected.shadowedRange === undefined ? {} : { shadowedRange: selected.shadowedRange }),
+      ...(selected.shadowedSeqs === undefined ? {} : { shadowedSeqs: selected.shadowedSeqs }),
+      ...(selected.shadowedTokenCount === undefined ? {} : { shadowedTokenCount: selected.shadowedTokenCount }),
+      ...(selected.provider === undefined ? {} : { provider: selected.provider }),
+      ...(selected.model === undefined ? {} : { model: selected.model }),
+      ...(selected.maxTokens === undefined ? {} : { maxTokens: selected.maxTokens }),
+      ...(selected.usage === undefined ? {} : { usage: selected.usage }),
+      ...(seq === undefined ? {} : { seq }),
+      ...(selected.startedAt === undefined ? {} : { startedAt: selected.startedAt }),
+      ...(selected.endedAt === undefined ? {} : { endedAt: selected.endedAt }),
+      ...(selected.error === undefined ? {} : { lastError: selected.error }),
+      ...(selected.turn === undefined ? {} : { turn: selected.turn }),
+      ...(selected.sourceCommandId === undefined ? {} : { sourceCommandId: selected.sourceCommandId }),
+    }
+  }
+
+  /** Handle compaction.summary / compaction/summary. */
+  async handleCompactionSummary(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'compaction.summary params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const requestedId = optionalString(params, 'compactionId')
+    const snapshot = await this.readSessionSnapshot(sessionId, 'compaction')
+    return this.foldCompactionFromEvents(sessionId, snapshot.events, requestedId)
+  }
+
+  /** Read a bounded transcript snapshot in log or surface view. */
+  async readTranscript(sessionId, params, feature) {
+    const view = params.view === undefined ? 'log' : params.view
+    if (view !== 'log' && view !== 'surface') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'view must be "log" or "surface"', {
+        code: 'INVALID_PARAMS',
+        field: 'view',
+      })
+    }
+    const afterSeq = optionalNonNegativeInteger(params, 'afterSeq')
+    const beforeSeq = optionalNonNegativeInteger(params, 'beforeSeq')
+    const throughSeq = optionalNonNegativeInteger(params, 'throughSeq')
+    const maxMessages = optionalPositiveInteger(params, 'maxMessages')
+    let header
+    let events
+    let inheritedEventCount = 0
+    let sourceCursor
+    let live = false
+    if (view === 'surface') {
+      const query = safeGet(this.ctx, 'sessionQuery')
+      if (query === undefined || typeof query.readSurface !== 'function') {
+        throw featureUnavailable(feature, ['sessionQuery'])
+      }
+      let surface
+      try {
+        surface = await query.readSurface(sessionId)
+      } catch (error) {
+        throw mapSessionQueryError(error, `Failed to read surface for session ${sessionId}`)
+      }
+      header = isRecord(surface?.session) ? surface.session : { id: sessionId }
+      events = Array.isArray(surface?.events) ? surface.events : []
+      inheritedEventCount = typeof surface?.inheritedEventCount === 'number' ? surface.inheritedEventCount : 0
+      sourceCursor = typeof surface?.capturedThroughSeq === 'number' ? surface.capturedThroughSeq : lastEventSeq(events)
+    } else {
+      const snapshot = await this.readSessionSnapshot(sessionId, feature)
+      header = snapshot.header
+      events = snapshot.events
+      inheritedEventCount = snapshot.inheritedEventCount ?? 0
+      live = snapshot.live
+      sourceCursor = lastEventSeq(events) ?? (typeof snapshot.cursor === 'number' ? snapshot.cursor : undefined)
+    }
+    let filtered = events.filter(event => {
+      if (!isRecord(event)) return false
+      const seq = event.seq
+      if (typeof seq !== 'number') return false
+      if (afterSeq !== undefined && seq <= afterSeq) return false
+      if (beforeSeq !== undefined && seq >= beforeSeq) return false
+      if (throughSeq !== undefined && seq > throughSeq) return false
+      return true
+    })
+    filtered = [...filtered].sort((left, right) => left.seq - right.seq)
+    let hasMore = false
+    if (maxMessages !== undefined && filtered.length > maxMessages) {
+      hasMore = true
+      filtered = afterSeq !== undefined
+        ? filtered.slice(0, maxMessages)
+        : filtered.slice(-maxMessages)
+    }
+    const cursor = lastEventSeq(filtered)
+      ?? (throughSeq !== undefined ? throughSeq : sourceCursor ?? -1)
+    return {
+      sessionId,
+      header,
+      cursor,
+      inheritedEventCount,
+      live,
+      events: filtered,
+      hasMore,
+    }
+  }
+
+  /** Handle sessions.list / session/list. */
+  async handleSessionsList(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions.list params must be an object')
+    }
+    const options = params ?? {}
+    if (options.cursor !== undefined && typeof options.cursor !== 'string') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'cursor must be a string', {
+        code: 'INVALID_PARAMS',
+        field: 'cursor',
+      })
+    }
+    const cwd = optionalString(options, 'cwd')
+    if (options.includeSubagents !== undefined && typeof options.includeSubagents !== 'boolean') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'includeSubagents must be a boolean', {
+        code: 'INVALID_PARAMS',
+        field: 'includeSubagents',
+      })
+    }
+    const sessions = await this.collectSessionSummaries({
+      includeSubagents: options.includeSubagents === true,
+      cwd,
+      sort: true,
+      skipMissing: false,
+    })
+    return { sessions }
+  }
+
+  /** Parse an optional sessionIds/sessionId selection. */
+  parseSessionSelection(params) {
+    if (params.sessionIds !== undefined) {
+      if (!Array.isArray(params.sessionIds)
+        || params.sessionIds.some(id => typeof id !== 'string' || id === '')) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'sessionIds must be an array of non-empty strings', {
+          code: 'INVALID_PARAMS',
+          field: 'sessionIds',
+        })
+      }
+      return [...new Set(params.sessionIds)]
+    }
+    if (params.sessionId !== undefined) {
+      return [requiredString(params, 'sessionId')]
+    }
+    return undefined
+  }
+
+  /** Handle sessions.metadata / sessions/metadata. */
+  async handleSessionsMetadata(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions.metadata params must be an object')
+    }
+    const options = params ?? {}
+    const sessionIds = this.parseSessionSelection(options)
+    const sessions = await this.collectSessionSummaries({
+      sessionIds,
+      includeSubagents: true,
+      sort: sessionIds === undefined,
+      skipMissing: false,
+    })
+    return { sessions }
+  }
+
+  /** Handle session/metadata for one detailed session. */
+  async handleSessionMetadata(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'session/metadata params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const snapshot = await this.readSessionSnapshot(sessionId, 'sessions')
+    const liveSession = getSession(this.ctx, sessionId)
+    const agent = getAgent(this.ctx, sessionId)
+    const projections = projectionValuesOf(this.ctx, liveSession)
+    const titleSnapshot = titleSnapshotFor(this.ctx, liveSession, snapshot.events, projections)
+    const archivedSet = archivedSessionSet(this.ctx)
+    const summary = buildSessionSummary({
+      ctx: this.ctx,
+      sessionId,
+      header: snapshot.header,
+      events: snapshot.events,
+      live: snapshot.live || liveSession !== undefined,
+      agent,
+      running: agent?.status === 'running',
+      titleSnapshot,
+      archivedSet,
+      seq: lastEventSeq(snapshot.events),
+    })
+    let model
+    for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+      const event = snapshot.events[index]
+      if (event?.type !== 'request/header' || !isRecord(event.data?.header?.config)) continue
+      const config = event.data.header.config
+      if (typeof config.provider === 'string' && typeof config.model === 'string') {
+        model = {
+          provider: config.provider,
+          model: config.model,
+          ...(typeof config.reasoningEffort === 'string'
+            ? { reasoningEffort: config.reasoningEffort }
+            : {}),
+        }
+        break
+      }
+    }
+    let permissions
+    if (liveSession !== undefined) {
+      try {
+        const state = this.permissionState(liveSession, sessionId, { requirePermissionService: false })
+        const selected = {
+          ...(typeof state.current === 'string' ? { current: state.current } : {}),
+          ...(typeof state.sandbox === 'string' ? { sandbox: state.sandbox } : {}),
+          ...(typeof state.approval === 'string' ? { approval: state.approval } : {}),
+        }
+        if (Object.keys(selected).length > 0) permissions = selected
+      } catch {
+        // Optional permission enrichment.
+      }
+    }
+    let queue
+    const inbox = agent?.inbox
+    if (inbox !== undefined && (Array.isArray(inbox.nextTurn) || Array.isArray(inbox.nextStep))) {
+      queue = {
+        nextTurn: Array.isArray(inbox.nextTurn) ? inbox.nextTurn : [],
+        nextStep: Array.isArray(inbox.nextStep) ? inbox.nextStep : [],
+      }
+    }
+    return {
+      sessionId,
+      header: snapshot.header,
+      title: titleSnapshot ?? null,
+      live: summary.live,
+      liveAgent: agent !== undefined,
+      agentAvailable: agent !== undefined,
+      running: summary.running,
+      blank: summary.blank,
+      updatedAt: summary.updatedAt,
+      ...(summary.cwd === undefined ? {} : { cwd: summary.cwd }),
+      ...(summary.parentSessionId === undefined ? {} : { parentSessionId: summary.parentSessionId }),
+      ...(summary.origin === undefined ? {} : { origin: summary.origin }),
+      ...(summary.archived === undefined ? {} : { archived: summary.archived }),
+      ...(summary.seq === undefined ? {} : { seq: summary.seq }),
+      ...(model === undefined ? {} : { model }),
+      ...(permissions === undefined ? {} : { permissions }),
+      ...(queue === undefined ? {} : { queue }),
+      summary,
+    }
+  }
+
+  /** Handle sessions.rename / session/rename. */
+  async handleSessionsRename(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions.rename params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    if (typeof params.title !== 'string' || params.title.trim() === '') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'session title must contain visible characters', {
+        code: 'SESSION_TITLE_INVALID',
+        field: 'title',
+      })
+    }
+    const title = params.title
+    const service = this.requireService('sessionTitle', ['rename'], 'sessions')
+    const session = getSession(this.ctx, sessionId)
+    if (session === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    let snapshot
+    try {
+      snapshot = await service.rename(session, title)
+    } catch (error) {
+      const code = typeof error?.code === 'string' ? error.code : undefined
+      if (error?.name === 'SessionTitleInvalidError' || code === 'SESSION_TITLE_INVALID') {
+        throw new RpcError(ERRORS.INVALID_PARAMS, error?.message ?? 'Session title is invalid', {
+          code: 'SESSION_TITLE_INVALID',
+        })
+      }
+      if (/not live/iu.test(typeof error?.message === 'string' ? error.message : '')) {
+        throw new RpcError(ERRORS.NOT_FOUND, error.message, {
+          code: 'SESSION_NOT_LIVE',
+          sessionId,
+        })
+      }
+      throw mapCodedError(error, ERRORS.INTERNAL, 'sessionTitle.rename failed')
+    }
+    const snapshotRecord = isRecord(snapshot)
+      ? snapshot
+      : titleSnapshotFor(this.ctx, session, sessionEvents(session))
+        ?? { title, messageSeqs: [], source: { kind: 'user' }, eventSeq: 0, updatedAt: Date.now() }
+    const summary = this.liveSummarySync(sessionId, {
+      session,
+      live: true,
+      titleSnapshot: snapshotRecord,
+    })
+    this.publishSessionTitle(sessionId, session, snapshotRecord)
+    return {
+      sessionId,
+      title: snapshotRecord.title,
+      seq: typeof snapshotRecord.eventSeq === 'number'
+        ? snapshotRecord.eventSeq
+        : summary?.seq ?? 0,
+      metadata: summary,
+    }
+  }
+
+  /** Handle sessions.transcript / session/transcript. */
+  async handleSessionsTranscript(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions.transcript params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    return this.readTranscript(sessionId, params, 'sessions')
+  }
+
+  /** Handle subagents.list / subagents/list. */
+  async handleSubagentsList(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'subagents.list params must be an object')
+    }
+    const options = params ?? {}
+    const parentSessionId = optionalString(options, 'parentSessionId') ?? optionalString(options, 'sessionId')
+    if (parentSessionId === undefined) {
+      throw new RpcError(
+        ERRORS.INVALID_PARAMS,
+        'parentSessionId or sessionId must be a non-empty string',
+        { code: 'INVALID_PARAMS', field: 'parentSessionId' },
+      )
+    }
+    if (options.recursive !== undefined && typeof options.recursive !== 'boolean') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'recursive must be a boolean', {
+        code: 'INVALID_PARAMS',
+        field: 'recursive',
+      })
+    }
+    const service = this.requireService('subagents', ['listDescendants'], 'subagents')
+    let raw
+    try {
+      raw = await service.listDescendants(parentSessionId)
+    } catch (error) {
+      throw mapSubagentError(error, undefined, 'subagents.list failed')
+    }
+    if (!Array.isArray(raw)) {
+      throw new RpcError(ERRORS.INTERNAL, 'subagents.listDescendants returned a non-array result')
+    }
+    const archivedSet = archivedSessionSet(this.ctx)
+    const entries = []
+    for (const entry of raw) {
+      if (!isRecord(entry)) continue
+      const id = typeof entry.id === 'string'
+        ? entry.id
+        : typeof entry.childSessionId === 'string' ? entry.childSessionId : undefined
+      if (id === undefined || id === '') continue
+      const depth = typeof entry.depth === 'number' ? entry.depth : 1
+      if (options.recursive === false && depth > 1) continue
+      if (entry.kind === 'diagnostic') {
+        entries.push({
+          ...entry,
+          id,
+          sessionId: id,
+          parentId: entry.parentId ?? parentSessionId,
+          parentSessionId: entry.parentId ?? parentSessionId,
+          depth,
+          state: 'unknown',
+        })
+        continue
+      }
+      const parentId = typeof entry.parentId === 'string' ? entry.parentId : parentSessionId
+      const existing = this.subagents.get(id)
+      let summary
+      try {
+        summary = await this.sessionSummaryFor(id, archivedSet)
+      } catch {
+        summary = undefined
+      }
+      const childAgent = getAgent(this.ctx, id)
+      let state = existing?.state
+      if (state === undefined) {
+        state = childAgent?.status === 'running'
+          ? 'working'
+          : childAgent?.status === 'idle' ? 'idle' : 'unknown'
+      }
+      const mode = typeof entry.mode === 'string'
+        ? this.normalizeSubagentMode(entry.mode)
+        : existing?.mode
+      const record = this.ensureSubagentRecord(id, {
+        parentSessionId: parentId,
+        rootSessionId: resolveRootSessionId(this.ctx, parentId),
+        ...(mode === undefined ? {} : { mode }),
+        ...(typeof entry.label === 'string' ? { label: entry.label } : {}),
+        ...(typeof entry.name === 'string' && entry.name !== ''
+          ? { name: entry.name }
+          : typeof entry.path === 'string' && entry.path !== '' ? { name: entry.path } : {}),
+        ...(typeof entry.path === 'string' ? { path: entry.path } : {}),
+        ...(typeof entry.provider === 'string' ? { provider: entry.provider } : {}),
+        ...(summary?.title === undefined || summary.title === null ? {} : { title: summary.title }),
+        ...(summary?.cwd === undefined ? {} : { cwd: summary.cwd }),
+        ...(summary?.seq === undefined ? {} : { seq: summary.seq }),
+        ...(typeof entry.createdAt === 'number' ? { createdAt: entry.createdAt } : {}),
+        state: state ?? 'unknown',
+        updatedAt: existing?.updatedAt ?? Date.now(),
+      })
+      this.refreshSubagentRecord(record)
+      const parentForPublish = record.parentSessionId ?? parentId
+      entries.push({
+        ...entry,
+        kind: 'child',
+        id,
+        sessionId: id,
+        parentId: parentForPublish,
+        parentSessionId: parentForPublish,
+        rootSessionId: record.rootSessionId ?? resolveRootSessionId(this.ctx, parentForPublish),
+        depth,
+        ...(record.path === undefined ? {} : { path: record.path }),
+        ...(record.mode === undefined ? {} : { mode: record.mode }),
+        ...(record.label === undefined ? {} : { label: record.label }),
+        ...(record.name === undefined ? {} : { name: record.name }),
+        ...(record.title === undefined ? {} : { title: record.title }),
+        description: record.description,
+        state: record.state ?? 'unknown',
+        activity: typeof entry.activity === 'string'
+          ? entry.activity
+          : record.state === 'working' ? 'running' : 'inactive',
+        ...(record.cwd === undefined ? {} : { cwd: record.cwd }),
+        capabilities: subagentCapabilities(this.ctx, record),
+        updatedAt: record.updatedAt,
+        ...(typeof record.seq === 'number' ? { seq: record.seq } : {}),
+        ...(typeof entry.hasChildren === 'boolean' ? { hasChildren: entry.hasChildren } : {}),
+        ...(record.timing === undefined ? {} : { timing: record.timing }),
+      })
+    }
+    return { sessionId: parentSessionId, parentSessionId, entries }
+  }
+
+  /** Handle subagents.transcript / subagents/transcript. */
+  async handleSubagentsTranscript(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'subagents.transcript params must be an object')
+    }
+    const childSessionId = optionalString(params, 'childSessionId') ?? optionalString(params, 'sessionId')
+    if (childSessionId === undefined) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'childSessionId must be a non-empty string', {
+        code: 'INVALID_PARAMS',
+        field: 'childSessionId',
+      })
+    }
+    const parentSessionId = optionalString(params, 'parentSessionId')
+    if (parentSessionId !== undefined) {
+      const service = this.requireService('subagents', ['listDescendants'], 'subagents')
+      let rows
+      try {
+        rows = await service.listDescendants(parentSessionId)
+      } catch (error) {
+        throw mapSubagentError(error, childSessionId, 'subagents.transcript membership check failed')
+      }
+      const match = (Array.isArray(rows) ? rows : []).find(entry => (
+        isRecord(entry)
+        && (entry.id === childSessionId || entry.childSessionId === childSessionId)
+        && (entry.kind === undefined || entry.kind === 'child')
+      ))
+      if (match === undefined) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Subagent ${childSessionId} is not a child of ${parentSessionId}`, {
+          code: 'SUBAGENT_NOT_FOUND',
+          parentSessionId,
+          childSessionId,
+        })
+      }
+    }
+    return this.readTranscript(childSessionId, params, 'subagents')
+  }
+
+  /** Handle subagents.prompt / subagents/prompt. */
+  async handleSubagentsPrompt(params, signal) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'subagents.prompt params must be an object')
+    }
+    const childSessionId = requiredString(params, 'childSessionId')
+    let delivery = 'queue'
+    const rawMode = params.mode
+    if (params.delivery !== undefined && params.delivery !== 'queue' && params.delivery !== 'steer') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'delivery must be "queue" or "steer"', {
+        code: 'INVALID_PARAMS',
+        field: 'delivery',
+      })
+    }
+    if (rawMode !== undefined && typeof rawMode !== 'string') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'mode must be a string', {
+        code: 'INVALID_PARAMS',
+        field: 'mode',
+      })
+    }
+    if (rawMode === 'queue' || rawMode === 'steer') {
+      if (params.delivery !== undefined && params.delivery !== rawMode) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'delivery and mode disagree', {
+          code: 'INVALID_PARAMS',
+          field: 'delivery',
+        })
+      }
+      delivery = rawMode
+    } else if (rawMode !== undefined
+      && rawMode !== 'continuable'
+      && rawMode !== 'one-shot'
+      && rawMode !== 'external'
+      && rawMode !== 'unknown') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'mode must be "queue" or "steer"', {
+        code: 'INVALID_PARAMS',
+        field: 'mode',
+      })
+    } else if (params.delivery !== undefined) {
+      delivery = params.delivery
+    }
+    let content
+    if (typeof params.content === 'string') {
+      if (params.content.trim() === '') {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'content must be a non-empty string or array', {
+          code: 'INVALID_PARAMS',
+          field: 'content',
+        })
+      }
+      content = [{ type: 'text', text: params.content }]
+    } else if (Array.isArray(params.content) && params.content.length > 0) {
+      content = []
+      for (const part of params.content) {
+        if (!isRecord(part)) {
+          throw new RpcError(ERRORS.INVALID_PARAMS, 'content parts must be objects', {
+            code: 'INVALID_PARAMS',
+            field: 'content',
+          })
+        }
+        if (part.type === 'text' && typeof part.text === 'string') {
+          content.push({ type: 'text', text: part.text })
+        } else if (part.type === 'image' && typeof part.mediaType === 'string' && typeof part.data === 'string') {
+          content.push({
+            type: 'image',
+            mediaType: part.mediaType,
+            data: part.data,
+            ...(typeof part.name === 'string' ? { name: part.name } : {}),
+          })
+        } else {
+          throw new RpcError(ERRORS.INVALID_PARAMS, 'unsupported PromptContentPart', {
+            code: 'INVALID_PARAMS',
+            field: 'content',
+          })
+        }
+      }
+    } else {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'content must be a non-empty string or array', {
+        code: 'INVALID_PARAMS',
+        field: 'content',
+      })
+    }
+    const requestId = optionalString(params, 'requestId')
+      ?? `sideband-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
+    const clientTimeZone = optionalString(params, 'clientTimeZone')
+    const service = safeGet(this.ctx, 'subagents')
+    if (service === undefined || typeof service.prompt !== 'function') {
+      throw featureUnavailable('subagents', ['subagents'])
+    }
+    const request = {
+      requestId,
+      childSessionId,
+      delivery,
+      content,
+      ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+    }
+    let receipt
+    try {
+      receipt = await service.prompt(request, signal ?? new AbortController().signal)
+    } catch (error) {
+      if (signal?.aborted === true || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+        throw new RpcError(ERRORS.CANCELLED, 'Subagent prompt cancelled', { code: 'CANCELLED' })
+      }
+      throw mapSubagentError(error, childSessionId, 'subagents.prompt failed')
+    }
+    if (signal?.aborted === true) {
+      throw new RpcError(ERRORS.CANCELLED, 'Subagent prompt cancelled', { code: 'CANCELLED' })
+    }
+    if (!isRecord(receipt) || typeof receipt.messageId !== 'string' || receipt.messageId === '') {
+      throw new RpcError(ERRORS.INTERNAL, 'subagents.prompt returned an invalid receipt')
+    }
+    return { messageId: receipt.messageId }
+  }
+
+  /** Handle subagents.interrupt / subagents/interrupt. */
+  handleSubagentsInterrupt(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'subagents.interrupt params must be an object')
+    }
+    const childSessionId = requiredString(params, 'childSessionId')
+    const service = safeGet(this.ctx, 'subagents')
+    const hasInterruptByUser = typeof service?.interruptByUser === 'function'
+    const hasInterrupt = typeof service?.interrupt === 'function'
+    if (service === undefined || (!hasInterruptByUser && !hasInterrupt)) {
+      throw featureUnavailable('subagents', ['subagents'])
+    }
+    try {
+      if (hasInterruptByUser) {
+        service.interruptByUser(childSessionId)
+      } else {
+        service.interrupt(childSessionId, { kind: 'user' })
+      }
+    } catch (error) {
+      throw mapSubagentError(error, childSessionId, 'subagents.interrupt failed')
+    }
+    return { accepted: true }
+  }
+
+  /** Collect the current subagent snapshot for resync. */
+  async collectSubagentResyncEntries(sessionFilter) {
+    const entries = new Map()
+    for (const record of this.subagents.values()) {
+      if (sessionFilter !== undefined
+        && !sessionFilter.has(record.sessionId)
+        && !sessionFilter.has(record.parentSessionId)
+        && !sessionFilter.has(record.rootSessionId)) continue
+      entries.set(record.sessionId, { ...record, capabilities: subagentCapabilities(this.ctx, record) })
+    }
+    const service = safeGet(this.ctx, 'subagents')
+    if (service !== undefined && typeof service.listDescendants === 'function') {
+      const roots = sessionFilter !== undefined
+        ? [...sessionFilter]
+        : liveSessionIds(this.ctx)
+      for (const root of roots) {
+        try {
+          const rows = await service.listDescendants(root)
+          for (const row of Array.isArray(rows) ? rows : []) {
+            if (!isRecord(row) || row.kind === 'diagnostic') continue
+            const id = typeof row.id === 'string' ? row.id : undefined
+            if (id === undefined || id === '') continue
+            const existing = entries.get(id) ?? this.subagents.get(id) ?? { sessionId: id, childSessionId: id }
+            const record = {
+              ...existing,
+              parentSessionId: existing.parentSessionId ?? row.parentId ?? root,
+              rootSessionId: existing.rootSessionId ?? resolveRootSessionId(this.ctx, root),
+              ...(existing.mode === undefined && typeof row.mode === 'string'
+                ? { mode: this.normalizeSubagentMode(row.mode) }
+                : {}),
+              ...(existing.label === undefined && typeof row.label === 'string' ? { label: row.label } : {}),
+              ...(existing.name === undefined && typeof row.name === 'string' ? { name: row.name } : {}),
+              ...(existing.path === undefined && typeof row.path === 'string' ? { path: row.path } : {}),
+              state: existing.state ?? 'unknown',
+              updatedAt: existing.updatedAt ?? Date.now(),
+            }
+            record.description = record.description
+              ?? record.label
+              ?? record.name
+              ?? `${record.provider ?? 'subagent'} task`
+            record.capabilities = subagentCapabilities(this.ctx, record)
+            entries.set(id, record)
+          }
+        } catch {
+          // Best-effort tree snapshot; in-memory lifecycle records remain.
+        }
+      }
+    }
+    return [...entries.values()]
+  }
+
+  /** Collect the current compaction snapshot list for resync. */
+  async collectCompactionResyncSnapshots(sessionFilter) {
+    const ids = new Set()
+    if (sessionFilter !== undefined) {
+      for (const id of sessionFilter) ids.add(id)
+    } else {
+      for (const id of liveSessionIds(this.ctx)) ids.add(id)
+      for (const id of this.compactions.keys()) ids.add(id)
+    }
+    const snapshots = []
+    for (const sessionId of ids) {
+      try {
+        const snapshot = await this.readSessionSnapshot(sessionId, 'resync')
+        const folded = this.foldCompactionFromEvents(sessionId, snapshot.events)
+        if (folded.compactionId !== null) snapshots.push(folded)
+      } catch {
+        // Sessions without readable history or without compaction stay silent.
+      }
+    }
+    return snapshots
+  }
+
+  /** Handle resync for a reconnecting client (snapshot only; no journal replay). */
+  async handleResync(params) {
+    if (params !== undefined && !isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'resync params must be an object')
+    }
+    const options = params ?? {}
+    let sessionsFilter
+    if (options.sessions !== undefined) {
+      if (!Array.isArray(options.sessions)
+        || options.sessions.some(id => typeof id !== 'string' || id === '')) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions must be an array of non-empty strings', {
+          code: 'INVALID_PARAMS',
+          field: 'sessions',
+        })
+      }
+      if (!options.sessions.includes('*')) sessionsFilter = new Set(options.sessions)
+    }
+    let channelNames = ['subagents', 'compaction', 'session-meta']
+    if (options.channels !== undefined) {
+      if (!Array.isArray(options.channels)
+        || options.channels.some(channel => typeof channel !== 'string')) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'channels must be an array of strings', {
+          code: 'INVALID_PARAMS',
+          field: 'channels',
+        })
+      }
+      const unsupported = options.channels.filter(channel => !RESYNC_CHANNELS.has(channel))
+      if (unsupported.length > 0) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, `Unsupported resync channel(s): ${unsupported.join(', ')}`, {
+          code: 'INVALID_PARAMS',
+          supported: [...RESYNC_CHANNELS],
+        })
+      }
+      channelNames = [...new Set(options.channels)]
+    }
+    const storageAvailable = (safeGet(this.ctx, 'sessionQuery') !== undefined
+      && typeof safeGet(this.ctx, 'sessionQuery')?.listSessions === 'function')
+      || (safeGet(this.ctx, 'sessions') !== undefined
+        && typeof safeGet(this.ctx, 'sessions')?.list === 'function')
+    if (!storageAvailable) {
+      throw featureUnavailable('resync', ['sessions', 'sessionQuery'])
+    }
+    const channels = {}
+    const cursors = {}
+    if (channelNames.includes('session-meta')) {
+      const sessions = await this.collectSessionSummaries({
+        sessionIds: sessionsFilter === undefined ? undefined : [...sessionsFilter],
+        includeSubagents: true,
+        sort: true,
+        skipMissing: true,
+      })
+      channels['session-meta'] = { sessions }
+      for (const summary of sessions) {
+        if (typeof summary.seq === 'number') cursors[summary.sessionId] = summary.seq
+      }
+    }
+    if (channelNames.includes('subagents')) {
+      channels.subagents = {
+        entries: await this.collectSubagentResyncEntries(sessionsFilter),
+      }
+    }
+    if (channelNames.includes('compaction')) {
+      channels.compaction = {
+        snapshots: await this.collectCompactionResyncSnapshots(sessionsFilter),
+      }
+    }
+    if (sessionsFilter !== undefined) {
+      for (const sessionId of sessionsFilter) {
+        if (cursors[sessionId] !== undefined) continue
+        const live = getSession(this.ctx, sessionId)
+        if (live !== undefined && typeof live.seq === 'number') {
+          cursors[sessionId] = Math.max(0, live.seq - 1)
+        }
+      }
+    }
+    this.resyncSeq += 1
+    return {
+      resyncId: `rs-${this.resyncSeq}`,
+      generatedAt: Date.now(),
+      sessions: sessionsFilter === undefined ? ['*'] : [...sessionsFilter],
+      channels,
+      cursors,
+      limits: {
+        snapshotOnly: true,
+        fullJournalReplay: false,
+        assistantStreamBaseline: false,
+      },
+    }
+  }
+
+  /** Handle session/resync as a per-session snapshot plus feature state. */
+  async handleSessionResync(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'session/resync params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const afterSeq = optionalNonNegativeInteger(params, 'afterSeq')
+    let requestedChannels
+    if (params.channels !== undefined) {
+      if (!Array.isArray(params.channels)
+        || params.channels.some(channel => typeof channel !== 'string')) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'channels must be an array of strings', {
+          code: 'INVALID_PARAMS',
+          field: 'channels',
+        })
+      }
+      const unsupported = params.channels.filter(channel => !RESYNC_CHANNELS.has(channel))
+      if (unsupported.length > 0) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, `Unsupported resync channel(s): ${unsupported.join(', ')}`, {
+          code: 'INVALID_PARAMS',
+          supported: [...RESYNC_CHANNELS],
+        })
+      }
+      requestedChannels = new Set(params.channels)
+    }
+    const snapshot = await this.readSessionSnapshot(sessionId, 'resync')
+    const liveSession = getSession(this.ctx, sessionId)
+    const agent = getAgent(this.ctx, sessionId)
+    const projections = projectionValuesOf(this.ctx, liveSession)
+    const titleSnapshot = titleSnapshotFor(this.ctx, liveSession, snapshot.events, projections)
+    const archivedSet = archivedSessionSet(this.ctx)
+    const metadata = buildSessionSummary({
+      ctx: this.ctx,
+      sessionId,
+      header: snapshot.header,
+      events: snapshot.events,
+      live: snapshot.live || liveSession !== undefined,
+      agent,
+      running: agent?.status === 'running',
+      titleSnapshot,
+      archivedSet,
+      seq: lastEventSeq(snapshot.events),
+    })
+    const events = afterSeq === undefined
+      ? snapshot.events
+      : snapshot.events.filter(event => typeof event?.seq === 'number' && event.seq > afterSeq)
+    const result = {
+      sessionId,
+      header: snapshot.header,
+      cursor: lastEventSeq(events) ?? lastEventSeq(snapshot.events) ?? -1,
+      title: typeof titleSnapshot?.title === 'string' ? titleSnapshot.title : null,
+      titleSnapshot: titleSnapshot ?? null,
+      events,
+      hasMore: false,
+      metadata,
+      limits: {
+        snapshotOnly: true,
+        fullJournalReplay: false,
+        assistantStreamBaseline: false,
+      },
+      channels: {},
+    }
+    if (requestedChannels === undefined || requestedChannels.has('subagents')) {
+      result.channels.subagents = {
+        entries: await this.collectSubagentResyncEntries(new Set([sessionId])),
+      }
+    }
+    if (requestedChannels === undefined || requestedChannels.has('compaction')) {
+      result.channels.compaction = {
+        snapshot: this.foldCompactionFromEvents(sessionId, snapshot.events),
+      }
+    }
+    if (requestedChannels === undefined || requestedChannels.has('session-meta')) {
+      result.channels['session-meta'] = { session: metadata }
+    }
+    return result
   }
 
   accept(socket) {
