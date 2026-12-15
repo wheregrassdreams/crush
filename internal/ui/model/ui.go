@@ -442,6 +442,10 @@ type UI struct {
 	// modal was already open; they are shown in order as the active one
 	// resolves.
 	permissionQueue []permission.PermissionRequest
+	// approvalMetadata caches sideband advisory approval metadata keyed by
+	// callId and approvalId so a pending dialog or a request that arrives
+	// after the metadata is enriched exactly once.
+	approvalMetadata map[string]permission.ApprovalMetadata
 	// custom commands
 	customCommands []commands.CustomCommand
 
@@ -1274,6 +1278,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.handleSessionWarning(msg)...)
 	case workspace.PermissionModeWarning:
 		cmds = append(cmds, m.handlePermissionModeWarning(msg)...)
+	case workspace.PermissionPresetsUpdate:
+		cmds = append(cmds, m.handlePermissionPresetsUpdate(msg)...)
+	case workspace.ApprovalMetadata:
+		cmds = append(cmds, m.handleApprovalMetadata(msg)...)
+	case permissionPresetSetMsg:
+		cmds = append(cmds, m.handlePermissionPresetSet(msg)...)
 	case workspace.FileChangesUpdate:
 		cmds = append(cmds, m.handleFileChanges(msg))
 	case workspace.SubagentsUpdate:
@@ -1283,20 +1293,25 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case workspace.CompactionUpdate:
 		m.syncCompactions(msg.SessionID)
 	case pubsub.Event[permission.PermissionRequest]:
-		m.trackPermissionRequest(msg.Payload)
+		payload := msg.Payload
+		if meta, ok := m.approvalMetadataForRequest(payload); ok {
+			permission.ApplyApprovalMetadata(&payload, meta)
+			m.applyApprovalMetadataToPending(meta)
+		}
+		m.trackPermissionRequest(payload)
 		// The server re-sends a pending request whenever a client reports
 		// its session; keep the dialog or queue entry already holding it, so
 		// its scroll, diff mode, and selected button survive, and don't
 		// notify again.
-		if m.hasPermissionRequest(msg.Payload) {
+		if m.hasPermissionRequest(payload) {
 			break
 		}
-		if cmd := m.openPermissionsDialog(msg.Payload); cmd != nil {
+		if cmd := m.openPermissionsDialog(payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.sendNotification(notification.Notification{
 			Title:   "Crush is waiting...",
-			Message: fmt.Sprintf("Permission required to execute \"%s\"", msg.Payload.ToolName),
+			Message: fmt.Sprintf("Permission required to execute \"%s\"", payload.ToolName),
 		}); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -2510,6 +2525,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.dialog.CloseDialog(dialog.CommandsID)
 		m.dialog.CloseDialog(dialog.PermissionModeID)
 		cmds = append(cmds, m.setPermissionModeAndReport(msg.Mode))
+	case dialog.ActionSetPermissionPreset:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		m.dialog.CloseDialog(dialog.PermissionModeID)
+		cmds = append(cmds, m.setPermissionPresetAndReport(msg.SessionID, msg.PresetID, msg.Name))
 	case dialog.ActionOpenReasoningEffort:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		if cmd := m.openReasoningEffortDialog(); cmd != nil {
@@ -6446,13 +6465,13 @@ func (m *UI) openDialog(id string) tea.Cmd {
 }
 
 // openPermissionModeDialog opens the picker for the session's permission
-// mode.
+// mode or sideband permission presets.
 func (m *UI) openPermissionModeDialog() {
 	if m.dialog.ContainsDialog(dialog.PermissionModeID) {
 		m.dialog.BringToFront(dialog.PermissionModeID)
 		return
 	}
-	m.dialog.OpenDialog(dialog.NewPermissionMode(m.com))
+	m.dialog.OpenDialog(dialog.NewPermissionMode(m.com, m.currentSessionID()))
 }
 
 // openQuitDialog opens the quit confirmation dialog.
@@ -6859,6 +6878,7 @@ func (m *UI) collapsedInlineEditor() (dialog.CollapsibleInlineEditor, bool) {
 func (m *UI) handlePermissionNotification(notification permission.PermissionNotification) tea.Cmd {
 	if notification.Granted || notification.Denied || notification.Cancelled {
 		m.resolvePermissionAttention(notification)
+		m.forgetApprovalMetadata(notification.ToolCallID)
 	}
 	if m.chat != nil {
 		if toolItem := m.chat.MessageItem(notification.ToolCallID); toolItem != nil {

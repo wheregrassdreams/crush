@@ -91,6 +91,9 @@ type Capabilities struct {
 	// ready live-streaming feature. It comes from the sideband capability
 	// observation, never from the agent name.
 	LiveStreaming bool
+	// PermissionPresets reports whether the sideband connection negotiated
+	// the ready permissions feature and subscribed to its channel.
+	PermissionPresets bool
 }
 
 // promptCall is the session/prompt transport used by finishTurn and
@@ -135,8 +138,9 @@ type turnWatcher struct {
 // open until the TUI answers through PermissionSelectOption,
 // PermissionGrant or PermissionDeny.
 type pendingPermission struct {
-	options []acpsdk.PermissionOption
-	result  chan permissionResolution
+	options    []acpsdk.PermissionOption
+	result     chan permissionResolution
+	approvalID string
 }
 
 // acpSessionIO is the slice of the ACP client that owns a session's
@@ -341,6 +345,15 @@ type ACPWorkspace struct {
 	permMode permission.PermissionMode
 	pending  map[string]*pendingPermission
 
+	// permissionsMu guards the cached sideband permission preset catalog,
+	// per-session effective state, and advisory approval metadata.
+	permissionsMu          sync.Mutex
+	permissionCatalog      PermissionPresetCatalog
+	permissionStates       map[string]PermissionState
+	approvalMetadataByCall map[string]ApprovalMetadata
+	approvalMetadataByID   map[string]ApprovalMetadata
+	permissionRefreshGen   uint64
+
 	// permissionTimeout bounds how long a request may block the agent when
 	// the modal is never answered.
 	permissionTimeout time.Duration
@@ -402,33 +415,36 @@ func NewACPWorkspace(ctx context.Context, agentPath string, args []string, store
 		dataDir = cfg.Options.DataDirectory
 	}
 	w := &ACPWorkspace{
-		store:               store,
-		cfg:                 cfg,
-		cwd:                 cwd,
-		bang:                bang.New(dataDir),
-		options:             make(map[string][]acpsdk.SessionConfigOption),
-		commands:            make(map[string][]AgentCommand),
-		modes:               make(map[string]string),
-		compactions:         make(map[string][]Compaction),
-		loaded:              make(map[string]bool),
-		replay:              make(map[string]bool),
-		lastStop:            make(map[string]string),
-		sessions:            make(map[string]session.Session),
-		messages:            make(map[string][]message.Message),
-		busy:                make(map[string]bool),
-		queued:              make(map[string][]queuedPrompt),
-		titleOverride:       make(map[string]string),
-		hidden:              make(map[string]bool),
-		files:               make(map[string]map[string]modifiedFile),
-		usage:               make(map[string]SessionUsage),
-		subagents:           make(map[string]map[string]Subagent),
-		loadLocks:           make(map[string]*sync.Mutex),
-		pending:             make(map[string]*pendingPermission),
-		pendingElicitations: make(map[string]*pendingElicitation),
-		events:              make(chan tea.Msg, 512),
-		agentExitCh:         make(chan struct{}),
-		permissionTimeout:   permissionTimeoutFromEnv(),
-		elicitationTimeout:  elicitationTimeoutFromEnv(),
+		store:                  store,
+		cfg:                    cfg,
+		cwd:                    cwd,
+		bang:                   bang.New(dataDir),
+		options:                make(map[string][]acpsdk.SessionConfigOption),
+		commands:               make(map[string][]AgentCommand),
+		modes:                  make(map[string]string),
+		compactions:            make(map[string][]Compaction),
+		loaded:                 make(map[string]bool),
+		replay:                 make(map[string]bool),
+		lastStop:               make(map[string]string),
+		sessions:               make(map[string]session.Session),
+		messages:               make(map[string][]message.Message),
+		busy:                   make(map[string]bool),
+		queued:                 make(map[string][]queuedPrompt),
+		titleOverride:          make(map[string]string),
+		hidden:                 make(map[string]bool),
+		files:                  make(map[string]map[string]modifiedFile),
+		usage:                  make(map[string]SessionUsage),
+		subagents:              make(map[string]map[string]Subagent),
+		loadLocks:              make(map[string]*sync.Mutex),
+		pending:                make(map[string]*pendingPermission),
+		pendingElicitations:    make(map[string]*pendingElicitation),
+		permissionStates:       make(map[string]PermissionState),
+		approvalMetadataByCall: make(map[string]ApprovalMetadata),
+		approvalMetadataByID:   make(map[string]ApprovalMetadata),
+		events:                 make(chan tea.Msg, 512),
+		agentExitCh:            make(chan struct{}),
+		permissionTimeout:      permissionTimeoutFromEnv(),
+		elicitationTimeout:     elicitationTimeoutFromEnv(),
 	}
 	if dataDir != "" {
 		w.cache = sessioncache.New(dataDir)
@@ -1098,6 +1114,7 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.current = sessionID
 	w.mu.Unlock()
 	w.requestSidebandCommandsRefresh(sessionID)
+	w.requestPermissionStateRefresh(sessionID)
 	return nil
 }
 
@@ -2324,10 +2341,26 @@ func (w *ACPWorkspace) handlePermission(ctx context.Context, req acpsdk.RequestP
 	w.permMu.Lock()
 	w.pending[id] = p
 	w.permMu.Unlock()
+	defer func() {
+		w.permMu.Lock()
+		approvalID := p.approvalID
+		w.permMu.Unlock()
+		w.forgetApprovalMetadata(id, approvalID)
+	}()
+
+	payload := acpPermissionRequest(id, req)
+	if meta, ok := w.approvalMetadataFor(id, ""); ok {
+		permission.ApplyApprovalMetadata(&payload, meta)
+		if meta.ApprovalID != "" {
+			w.permMu.Lock()
+			p.approvalID = meta.ApprovalID
+			w.permMu.Unlock()
+		}
+	}
 
 	w.emit(pubsub.Event[permission.PermissionRequest]{
 		Type:    pubsub.CreatedEvent,
-		Payload: acpPermissionRequest(id, req),
+		Payload: payload,
 	})
 
 	var resolution permissionResolution

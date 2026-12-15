@@ -71,6 +71,13 @@ type (
 	ActionSetPermissionMode   struct {
 		Mode permission.PermissionMode
 	}
+	// ActionSetPermissionPreset selects a sideband permission preset rather
+	// than an ACP permission mode.
+	ActionSetPermissionPreset struct {
+		SessionID string
+		PresetID  string
+		Name      string
+	}
 	ActionOpenReasoningEffort     struct{}
 	ActionToggleNotifications     struct{}
 	ActionSelectNotificationStyle struct {

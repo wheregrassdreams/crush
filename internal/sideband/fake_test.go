@@ -23,6 +23,7 @@ type fakeServerConfig struct {
 	subscribeErr          *RPCError
 	hangMethods           map[string]bool
 	discoveryPath         string
+	callHandler           func(method string, params json.RawMessage) (any, *RPCError)
 }
 
 func defaultFakeFeatures() map[string]Feature {
@@ -432,6 +433,15 @@ func (c *fakeConn) serve() {
 				Features:        features,
 			})
 		default:
+			if c.server.cfg.callHandler != nil {
+				result, rpcErr := c.server.cfg.callHandler(env.Method, env.Params)
+				if rpcErr != nil {
+					c.sendError(env.ID, rpcErr.Code, rpcErr.Message, rawJSON(rpcErr.Data))
+					continue
+				}
+				c.sendResult(env.ID, result)
+				continue
+			}
 			c.sendError(env.ID, CodeMethodNotFound, "Method not found: "+env.Method, nil)
 		}
 	}

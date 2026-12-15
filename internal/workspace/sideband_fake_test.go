@@ -39,6 +39,15 @@ type wsFakeSideband struct {
 
 	mu     sync.Mutex
 	closed bool
+
+	permissionMu            sync.Mutex
+	permissionOptions       []map[string]any
+	permissionDefaultPreset string
+	permissionStates        map[string]map[string]any
+	permissionCatalogCalls  []map[string]any
+	permissionCurrentCalls  []string
+	permissionSetCalls      []map[string]any
+	permissionSetErr        *wsFakeSidebandRPCError
 }
 
 type wsFakeCommandExecute struct {
@@ -99,7 +108,61 @@ func defaultWSFakeFeatures() map[string]any {
 			"services":          []string{"userQuestions"},
 			"servicesAvailable": true,
 		},
+		"permissions": map[string]any{
+			"version": 1,
+			"state":   "ready",
+			"methods": []string{
+				"permissions.catalog",
+				"permissions.current",
+				"permissions.set",
+				"permissions/catalog-changed",
+				"permissions/changed",
+				"approval/request",
+			},
+			"services":          []string{"permissionPresets", "approval"},
+			"servicesAvailable": true,
+		},
 	}
+}
+
+func defaultWSFakePermissionOptions() []map[string]any {
+	descriptions := map[string]string{
+		"read-only":          "Preset read-only",
+		"workspace-write":    "Preset workspace-write",
+		"danger-full-access": "Preset danger-full-access",
+	}
+	order := []string{"read-only", "workspace-write", "danger-full-access"}
+	options := make([]map[string]any, 0, len(order))
+	for _, name := range order {
+		options = append(options, map[string]any{
+			"value":       name,
+			"name":        name,
+			"description": descriptions[name],
+		})
+	}
+	return options
+}
+
+func cloneFakeMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneFakeMaps(in []map[string]any) []map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, len(in))
+	for i, item := range in {
+		out[i] = cloneFakeMap(item)
+	}
+	return out
 }
 
 func startWSFakeSideband(t *testing.T) *wsFakeSideband {
@@ -114,16 +177,19 @@ func startWSFakeSidebandWithFeatures(t *testing.T, features map[string]any) *wsF
 		features = defaultWSFakeFeatures()
 	}
 	s := &wsFakeSideband{
-		t:                 t,
-		token:             "workspace-sideband-token",
-		socketPath:        filepath.Join(dir, "sideband.sock"),
-		discoveryPath:     filepath.Join(dir, "dsh-acp-completion.json"),
-		conns:             make(chan *wsFakeSidebandConn, 16),
-		acceptDone:        make(chan struct{}),
-		features:          features,
-		commandsBySession: make(map[string][]map[string]any),
-		commandLists:      make(chan string, 64),
-		commandExecutes:   make(chan wsFakeCommandExecute, 64),
+		t:                       t,
+		token:                   "workspace-sideband-token",
+		socketPath:              filepath.Join(dir, "sideband.sock"),
+		discoveryPath:           filepath.Join(dir, "dsh-acp-completion.json"),
+		conns:                   make(chan *wsFakeSidebandConn, 16),
+		acceptDone:              make(chan struct{}),
+		features:                features,
+		commandsBySession:       make(map[string][]map[string]any),
+		commandLists:            make(chan string, 64),
+		commandExecutes:         make(chan wsFakeCommandExecute, 64),
+		permissionOptions:       defaultWSFakePermissionOptions(),
+		permissionDefaultPreset: "workspace-write",
+		permissionStates:        make(map[string]map[string]any),
 	}
 	ln, err := net.Listen("unix", s.socketPath)
 	require.NoError(t, err)
@@ -345,6 +411,186 @@ func (c *wsFakeSidebandConn) subscribeChannels() []string {
 	return append([]string(nil), c.subscribed...)
 }
 
+func (s *wsFakeSideband) setPermissionOptions(options []map[string]any, defaultPreset string) {
+	s.permissionMu.Lock()
+	defer s.permissionMu.Unlock()
+	s.permissionOptions = cloneFakeMaps(options)
+	if defaultPreset != "" {
+		s.permissionDefaultPreset = defaultPreset
+	}
+}
+
+func (s *wsFakeSideband) setPermissionState(sessionID, current, sandbox, approval string) {
+	s.permissionMu.Lock()
+	defer s.permissionMu.Unlock()
+	if s.permissionStates == nil {
+		s.permissionStates = make(map[string]map[string]any)
+	}
+	state := map[string]any{
+		"sessionId": sessionID,
+		"current":   current,
+		"sandbox":   sandbox,
+		"approval":  approval,
+	}
+	if option := s.permissionOptionLocked(current); option != nil {
+		state["option"] = option
+	}
+	s.permissionStates[sessionID] = state
+}
+
+func (s *wsFakeSideband) permissionOptionLocked(value string) map[string]any {
+	for _, option := range s.permissionOptions {
+		if option["value"] == value {
+			return cloneFakeMap(option)
+		}
+	}
+	return nil
+}
+
+func (s *wsFakeSideband) permissionStateLocked(sessionID string) map[string]any {
+	if s.permissionStates == nil {
+		s.permissionStates = make(map[string]map[string]any)
+	}
+	state, ok := s.permissionStates[sessionID]
+	if !ok {
+		current := s.permissionDefaultPreset
+		state = map[string]any{
+			"sessionId": sessionID,
+			"current":   current,
+			"sandbox":   current,
+			"approval":  "ask",
+		}
+		if option := s.permissionOptionLocked(current); option != nil {
+			state["option"] = option
+		}
+		s.permissionStates[sessionID] = state
+	}
+	return cloneFakeMap(state)
+}
+
+func (s *wsFakeSideband) permissionSetRequests() []map[string]any {
+	s.permissionMu.Lock()
+	defer s.permissionMu.Unlock()
+	return cloneFakeMaps(s.permissionSetCalls)
+}
+
+func (s *wsFakeSideband) permissionCurrentRequests() []string {
+	s.permissionMu.Lock()
+	defer s.permissionMu.Unlock()
+	return append([]string(nil), s.permissionCurrentCalls...)
+}
+
+func (s *wsFakeSideband) handlePermissionRequest(c *wsFakeSidebandConn, id json.RawMessage, method string, params json.RawMessage) bool {
+	switch method {
+	case "permissions.catalog", "permissions/catalog":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(params, &p)
+		s.permissionMu.Lock()
+		s.permissionCatalogCalls = append(s.permissionCatalogCalls, map[string]any{"sessionId": p.SessionID})
+		catalog := map[string]any{
+			"options":        cloneFakeMaps(s.permissionOptions),
+			"defaultOptions": cloneFakeMaps(s.permissionOptions),
+			"defaultPreset":  s.permissionDefaultPreset,
+		}
+		if p.SessionID != "" {
+			state := s.permissionStateLocked(p.SessionID)
+			catalog["current"] = state["current"]
+		}
+		s.permissionMu.Unlock()
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": catalog})
+		return true
+	case "permissions.current", "permissions/current":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(params, &p)
+		s.permissionMu.Lock()
+		s.permissionCurrentCalls = append(s.permissionCurrentCalls, p.SessionID)
+		if p.SessionID == "" {
+			s.permissionMu.Unlock()
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"error":   map[string]any{"code": -32602, "message": "sessionId is required"},
+			})
+			return true
+		}
+		state := s.permissionStateLocked(p.SessionID)
+		s.permissionMu.Unlock()
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": state})
+		return true
+	case "permissions.set", "permissions/set":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			Preset    string `json:"preset"`
+		}
+		_ = json.Unmarshal(params, &p)
+		s.permissionMu.Lock()
+		s.permissionSetCalls = append(s.permissionSetCalls, map[string]any{
+			"sessionId": p.SessionID,
+			"preset":    p.Preset,
+		})
+		if s.permissionSetErr != nil {
+			rpcErr := *s.permissionSetErr
+			s.permissionMu.Unlock()
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"error": map[string]any{
+					"code":    rpcErr.Code,
+					"message": rpcErr.Message,
+					"data":    rpcErr.Data,
+				},
+			})
+			return true
+		}
+		available := make([]string, 0, len(s.permissionOptions))
+		found := false
+		for _, option := range s.permissionOptions {
+			value, _ := option["value"].(string)
+			if value != "" {
+				available = append(available, value)
+			}
+			if value == p.Preset {
+				found = true
+			}
+		}
+		if p.Preset == "custom" || !found {
+			s.permissionMu.Unlock()
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"error": map[string]any{
+					"code":    -32602,
+					"message": "Unknown or unavailable permission preset: " + p.Preset,
+					"data": map[string]any{
+						"code":      "UNKNOWN_PRESET",
+						"preset":    p.Preset,
+						"available": available,
+					},
+				},
+			})
+			return true
+		}
+		state := s.permissionStateLocked(p.SessionID)
+		state["current"] = p.Preset
+		state["sandbox"] = p.Preset
+		if option := s.permissionOptionLocked(p.Preset); option != nil {
+			state["option"] = option
+		}
+		if _, ok := state["approval"]; !ok {
+			state["approval"] = "ask"
+		}
+		s.permissionStates[p.SessionID] = cloneFakeMap(state)
+		s.permissionMu.Unlock()
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": state})
+		return true
+	}
+	return false
+}
+
 func (c *wsFakeSidebandConn) serve() {
 	defer c.close()
 	reader := bufio.NewReader(c.conn)
@@ -544,6 +790,9 @@ func (c *wsFakeSidebandConn) serve() {
 			})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {
+				if c.server.handlePermissionRequest(c, env.ID, env.Method, env.Params) {
+					continue
+				}
 				_ = c.send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      env.ID,
@@ -603,4 +852,16 @@ func (c *wsFakeSidebandConn) pushSessionEvent(sessionID, eventType string, seq i
 			"data":      map[string]any{"seq": seq},
 		},
 	})
+}
+
+func (c *wsFakeSidebandConn) pushPermissionCatalogChanged(catalog map[string]any) error {
+	return c.notify("permissions/catalog-changed", map[string]any{"catalog": catalog})
+}
+
+func (c *wsFakeSidebandConn) pushPermissionChanged(state map[string]any) error {
+	return c.notify("permissions/changed", state)
+}
+
+func (c *wsFakeSidebandConn) pushApprovalRequest(params map[string]any) error {
+	return c.notify("approval/request", params)
 }

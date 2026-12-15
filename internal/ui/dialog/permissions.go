@@ -433,6 +433,30 @@ func (p *Permissions) ToolName() string {
 	return p.permission.ToolName
 }
 
+// ApprovalID returns the sideband approval audit id, when metadata supplied
+// one. It is presentation metadata only.
+func (p *Permissions) ApprovalID() string {
+	return p.permission.ApprovalID
+}
+
+// ApplyApprovalMetadata enriches the dialog with sideband approval metadata
+// when it matches this request by call id or approval id. It changes only
+// presentation fields and never resolves the request.
+func (p *Permissions) ApplyApprovalMetadata(meta permission.ApprovalMetadata) bool {
+	if p == nil {
+		return false
+	}
+	if !meta.MatchesApproval(p.permission.ToolCallID, p.permission.ApprovalID) &&
+		!meta.MatchesApproval(p.permission.ID, p.permission.ApprovalID) {
+		return false
+	}
+	if !permission.ApplyApprovalMetadata(&p.permission, meta) {
+		return false
+	}
+	p.viewportDirty = true
+	return true
+}
+
 // HandleMsg implements [Dialog].
 func (p *Permissions) HandleMsg(msg tea.Msg) Action {
 	switch msg := msg.(type) {
@@ -866,6 +890,17 @@ func (p *Permissions) renderHeader(contentWidth int) string {
 		if params, ok := p.permission.Params.(tools.LSPermissionsParams); ok {
 			lines = append(lines, p.renderKeyValue("Directory", fsext.PrettyPath(params.Path), contentWidth))
 		}
+	}
+
+	if p.permission.DisplayReason != "" {
+		lines = append(lines, p.renderKeyValue("Reason", p.permission.DisplayReason, contentWidth))
+	}
+	if p.permission.Reason != "" && p.permission.Reason != p.permission.DisplayReason {
+		label := "Reason"
+		if p.permission.DisplayReason != "" {
+			label = "Details"
+		}
+		lines = append(lines, p.renderKeyValue(label, p.permission.Reason, contentWidth))
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)

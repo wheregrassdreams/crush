@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -137,6 +138,113 @@ type SubscribeResult struct {
 	Sessions       []string         `json:"sessions,omitempty"`
 	Channels       []string         `json:"channels,omitempty"`
 	Cursors        map[string]int64 `json:"cursors,omitempty"`
+}
+
+// PermissionPresetOption is one entry in the sideband permission preset
+// catalog. Available is nil when the server did not send it, which means the
+// preset is selectable.
+type PermissionPresetOption struct {
+	Value       string `json:"value"`
+	Name        string `json:"name,omitempty"`
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description,omitempty"`
+	Available   *bool  `json:"available,omitempty"`
+}
+
+// Selectable reports whether the preset may be selected. An omitted
+// available field defaults to true.
+func (o PermissionPresetOption) Selectable() bool {
+	return o.Available == nil || *o.Available
+}
+
+// PermissionCatalog is the result of permissions.catalog and the payload of
+// permissions/catalog-changed.
+type PermissionCatalog struct {
+	Options        []PermissionPresetOption `json:"options"`
+	DefaultOptions []PermissionPresetOption `json:"defaultOptions"`
+	DefaultPreset  string                   `json:"defaultPreset"`
+	Current        string                   `json:"current,omitempty"`
+}
+
+// PermissionState is the result of permissions.current and permissions.set,
+// and the shape of the permissions/changed notification.
+type PermissionState struct {
+	SessionID string                  `json:"sessionId"`
+	Seq       int64                   `json:"seq,omitempty"`
+	Current   string                  `json:"current,omitempty"`
+	Option    *PermissionPresetOption `json:"option,omitempty"`
+	Sandbox   string                  `json:"sandbox,omitempty"`
+	Approval  string                  `json:"approval,omitempty"`
+}
+
+// PermissionCatalogChangedNotification is the params of the
+// permissions/catalog-changed notification.
+type PermissionCatalogChangedNotification struct {
+	Catalog PermissionCatalog `json:"catalog"`
+}
+
+// PermissionChangedNotification is the params of permissions/changed.
+type PermissionChangedNotification = PermissionState
+
+// ApprovalRequestOption is one advisory presentation option carried by the
+// observe-only approval/request notification. It is metadata, not a decision
+// API.
+type ApprovalRequestOption struct {
+	Value string `json:"value"`
+	Label string `json:"label,omitempty"`
+}
+
+// ApprovalRequestNotification is the params of the sideband approval/request
+// metadata notification. It is advisory presentation data; the decision still
+// travels over ACP session/request_permission.
+type ApprovalRequestNotification struct {
+	RequestID     string                  `json:"requestId"`
+	SessionID     string                  `json:"sessionId,omitempty"`
+	ToolName      string                  `json:"toolName,omitempty"`
+	CallID        string                  `json:"callId,omitempty"`
+	ApprovalID    string                  `json:"approvalId,omitempty"`
+	Reason        string                  `json:"reason,omitempty"`
+	DisplayReason json.RawMessage         `json:"displayReason,omitempty"`
+	Options       []ApprovalRequestOption `json:"options,omitempty"`
+}
+
+// DisplayReasonText extracts a single display string from the displayReason
+// field, which the protocol defines as a localized object such as
+// {"en": "...", "zh": "..."}, while also accepting a plain string.
+func (n ApprovalRequestNotification) DisplayReasonText() string {
+	return DecodeDisplayReason(n.DisplayReason)
+}
+
+// DecodeDisplayReason turns a displayReason payload into one string, preferring
+// English when present and otherwise the first deterministically ordered value.
+func DecodeDisplayReason(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var localized map[string]string
+	if err := json.Unmarshal(raw, &localized); err != nil {
+		return ""
+	}
+	for _, key := range []string{"en", "en-US", "en_US"} {
+		if v := strings.TrimSpace(localized[key]); v != "" {
+			return v
+		}
+	}
+	keys := make([]string, 0, len(localized))
+	for key := range localized {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if v := strings.TrimSpace(localized[key]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // FeaturesResult is returned by the features request.

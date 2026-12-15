@@ -181,19 +181,29 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 		"session",
 		sidebandCommandsChannel,
 		sidebandUserQuestionsChannel,
+		sidebandPermissionsChannel,
 	}
 	for {
 		opts := sideband.Options{
-			ClientName:        "crush",
-			ClientVersion:     "acp-frontend",
-			RequestedFeatures: []string{"streaming", "session-events", sidebandCommandsFeature, sidebandUserQuestionsFeature},
-			RequiredFeatures:  []string{"streaming", "session-events"},
-			Sessions:          []string{"*"},
-			Channels:          channels,
-			OnStream:          w.handleSidebandStream,
-			OnSessionEvent:    w.handleSidebandSessionEvent,
-			OnNotification:    w.handleSidebandNotification,
-			OnRequest:         w.handleSidebandRequest,
+			ClientName:    "crush",
+			ClientVersion: "acp-frontend",
+			RequestedFeatures: []string{
+				"streaming",
+				"session-events",
+				sidebandCommandsFeature,
+				sidebandUserQuestionsFeature,
+				sidebandPermissionsFeature,
+			},
+			RequiredFeatures:           []string{"streaming", "session-events"},
+			Sessions:                   []string{"*"},
+			Channels:                   channels,
+			OnStream:                   w.handleSidebandStream,
+			OnSessionEvent:             w.handleSidebandSessionEvent,
+			OnNotification:             w.handleSidebandNotification,
+			OnPermissionCatalogChanged: w.handleSidebandPermissionCatalogChanged,
+			OnPermissionChanged:        w.handleSidebandPermissionChanged,
+			OnApprovalRequest:          w.handleSidebandApprovalRequest,
+			OnRequest:                  w.handleSidebandRequest,
 		}
 		client, err := sideband.Connect(ctx, opts)
 		if err == nil {
@@ -265,6 +275,9 @@ func sidebandSleep(ctx context.Context, d time.Duration) bool {
 }
 
 func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
+	// Fetch cached permissions state before making the connection visible so
+	// callers that wait for SidebandActive also observe the refreshed cache.
+	w.refreshSidebandPermissions(client)
 	w.sideband.mu.Lock()
 	w.sideband.client = client
 	w.sideband.mu.Unlock()
@@ -287,6 +300,7 @@ func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
 	} else {
 		w.clearSidebandCommands()
 	}
+	w.observeSidebandPermissions(client, "")
 }
 
 func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
@@ -303,6 +317,13 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 		Reason: reason,
 	})
 	if matched {
+		w.setRuntimeCapability(capability.PermissionPresets, capability.Observation{
+			State:  capability.Denied,
+			Source: capability.SourceSideband,
+			Scope:  w.capabilityScope(),
+			Reason: reason,
+		})
+		w.clearSidebandPermissions()
 		w.clearSidebandCommands()
 	}
 	w.cancelAllSidebandQuestions(reason)

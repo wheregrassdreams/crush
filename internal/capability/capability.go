@@ -181,6 +181,12 @@ const (
 	// ready streaming feature. It is observed only from the sideband
 	// connection, never inferred from the agent name.
 	LiveStreaming = "streaming.live"
+	// PermissionPresets reports that the sideband handshake negotiated the
+	// ready permissions feature and subscribed to its channel, so permission
+	// presets and approval metadata are available.
+	PermissionPresets = "permissions.presets"
+	// Permissions is an alias for PermissionPresets.
+	Permissions = PermissionPresets
 )
 
 // Entry pairs a capability name with one observation for [Set.With].

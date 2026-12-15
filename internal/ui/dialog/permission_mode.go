@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
+	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
@@ -25,11 +26,21 @@ const (
 	permissionModeDialogMaxHeight = 12
 )
 
-// permissionModeOption describes one selectable permission mode.
+// permissionModeOption describes one selectable permission mode or sideband
+// permission preset.
 type permissionModeOption struct {
 	Mode        permission.PermissionMode
+	PresetID    string
 	Title       string
 	Description string
+	Available   bool
+}
+
+func (o permissionModeOption) selectable() bool {
+	if o.PresetID == "" {
+		return true
+	}
+	return o.Available
 }
 
 // allPermissionModeOptions lists the selectable permission modes in order.
@@ -51,12 +62,14 @@ var allPermissionModeOptions = []permissionModeOption{
 	},
 }
 
-// PermissionMode is a picker for the session's permission mode.
+// PermissionMode is a picker for the session's permission mode or sideband
+// permission presets.
 type PermissionMode struct {
-	com   *common.Common
-	help  help.Model
-	list  *list.FilterableList
-	input textinput.Model
+	com       *common.Common
+	sessionID string
+	help      help.Model
+	list      *list.FilterableList
+	input     textinput.Model
 	// listArea is the list's screen rectangle, refreshed on every Draw so
 	// pointer events can be mapped back to a row.
 	listArea  image.Rectangle
@@ -89,9 +102,13 @@ var (
 )
 
 // NewPermissionMode creates the permission mode picker, preselecting the
-// workspace's current mode.
-func NewPermissionMode(com *common.Common) *PermissionMode {
+// workspace's current mode or sideband permission preset. When the workspace
+// provides sideband permission presets, sessionID selects the current preset.
+func NewPermissionMode(com *common.Common, sessionID ...string) *PermissionMode {
 	p := &PermissionMode{com: com}
+	if len(sessionID) > 0 {
+		p.sessionID = sessionID[0]
+	}
 
 	h := help.New()
 	h.Styles = com.Styles.DialogHelpStyles()
@@ -201,8 +218,15 @@ func (p *PermissionMode) activateSelected() Action {
 		return nil
 	}
 	item, ok := selectedItem.(*PermissionModeItem)
-	if !ok || item == nil {
+	if !ok || item == nil || !item.option.selectable() {
 		return nil
+	}
+	if item.option.PresetID != "" {
+		return ActionSetPermissionPreset{
+			SessionID: p.sessionID,
+			PresetID:  item.option.PresetID,
+			Name:      item.option.Title,
+		}
 	}
 	return ActionSetPermissionMode{Mode: item.option.Mode}
 }
@@ -265,27 +289,108 @@ func (p *PermissionMode) FullHelp() [][]key.Binding {
 	return [][]key.Binding{p.ShortHelp()}
 }
 
-// setItems rebuilds the picker rows and selects the current mode.
+// Refresh rebuilds the picker from the workspace, keeping any typed filter.
+// It is used when sideband catalog or state notifications arrive.
+func (p *PermissionMode) Refresh() {
+	value := p.input.Value()
+	p.setItems()
+	if value != "" {
+		p.list.SetFilter(value)
+		p.list.SetSelected(0)
+		p.list.ScrollToTop()
+	}
+}
+
+// setItems rebuilds the picker rows and selects the current mode or preset.
 func (p *PermissionMode) setItems() {
+	if options, current, ok := p.sidebandOptions(); ok {
+		p.setOptions(options, func(option permissionModeOption) bool {
+			return option.PresetID == current
+		})
+		return
+	}
 	current := permission.PermissionModeNormal
 	if p.com.Workspace != nil {
 		current = p.com.Workspace.PermissionMode()
 	}
+	p.setOptions(allPermissionModeOptions, func(option permissionModeOption) bool {
+		return option.Mode == current
+	})
+}
 
-	items := make([]list.FilterableItem, 0, len(allPermissionModeOptions))
-	selectedIndex := 0
-	for _, option := range allPermissionModeOptions {
-		if option.Mode == current {
+// sidebandOptions maps the workspace's sideband permission presets into picker
+// rows. It reports ok=false when the workspace does not provide presets, so
+// the picker falls back to the built-in modes.
+func (p *PermissionMode) sidebandOptions() ([]permissionModeOption, string, bool) {
+	if p.com == nil || p.com.Workspace == nil {
+		return nil, "", false
+	}
+	host, ok := p.com.Workspace.(workspace.PermissionPresetHost)
+	if !ok {
+		return nil, "", false
+	}
+	catalog := host.PermissionPresetCatalog()
+	presets := catalog.Options
+	if len(presets) == 0 {
+		presets = catalog.DefaultOptions
+	}
+	if len(presets) == 0 {
+		return nil, "", false
+	}
+	current := strings.TrimSpace(catalog.Current)
+	if state, ok := host.PermissionPresetState(p.sessionID); ok && strings.TrimSpace(state.Current) != "" {
+		current = strings.TrimSpace(state.Current)
+	}
+	options := make([]permissionModeOption, 0, len(presets))
+	seen := make(map[string]bool, len(presets))
+	for _, preset := range presets {
+		id := strings.TrimSpace(preset.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		title := preset.DisplayName()
+		if title == "" {
+			title = id
+		}
+		options = append(options, permissionModeOption{
+			PresetID:    id,
+			Title:       title,
+			Description: strings.TrimSpace(preset.Description),
+			Available:   preset.Available,
+		})
+	}
+	if len(options) == 0 {
+		return nil, "", false
+	}
+	return options, current, true
+}
+
+// setOptions replaces the picker rows and selects the current option.
+func (p *PermissionMode) setOptions(options []permissionModeOption, isCurrent func(permissionModeOption) bool) {
+	items := make([]list.FilterableItem, 0, len(options))
+	selectedIndex := -1
+	firstAvailable := 0
+	foundAvailable := false
+	for _, option := range options {
+		if option.selectable() && !foundAvailable {
+			firstAvailable = len(items)
+			foundAvailable = true
+		}
+		current := isCurrent(option)
+		if current {
 			selectedIndex = len(items)
 		}
 		items = append(items, &PermissionModeItem{
 			Versioned: list.NewVersioned(),
 			option:    option,
-			current:   option.Mode == current,
+			current:   current,
 			t:         p.com.Styles,
 		})
 	}
-
+	if selectedIndex < 0 {
+		selectedIndex = firstAvailable
+	}
 	p.list.SetItems(items...)
 	p.list.SetSelected(selectedIndex)
 	p.list.ScrollToSelected()
@@ -293,11 +398,14 @@ func (p *PermissionMode) setItems() {
 
 // Filter implements ListItem.
 func (p *PermissionModeItem) Filter() string {
-	return p.option.Title + " " + p.option.Description
+	return p.option.Title + " " + p.option.Description + " " + p.option.PresetID
 }
 
 // ID implements ListItem.
 func (p *PermissionModeItem) ID() string {
+	if p.option.PresetID != "" {
+		return "permission_preset_" + p.option.PresetID
+	}
 	return permissionModeItemID(p.option.Mode)
 }
 
@@ -342,6 +450,13 @@ func (p *PermissionModeItem) Render(width int) string {
 	info := ""
 	if p.current {
 		info = "current"
+	}
+	if !p.option.selectable() {
+		if info != "" {
+			info += " · unavailable"
+		} else {
+			info = "unavailable"
+		}
 	}
 	hovered := p.hovered && !p.focused
 	st := ListItemStyles{

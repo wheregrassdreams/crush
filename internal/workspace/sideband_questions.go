@@ -152,6 +152,8 @@ func sidebandClientFeatureAvailable(client *sideband.Client, feature string) boo
 		channel = sidebandUserQuestionsChannel
 	case sidebandCommandsFeature:
 		channel = sidebandCommandsChannel
+	case sidebandPermissionsFeature:
+		channel = sidebandPermissionsChannel
 	}
 	if channel != "" {
 		sub := client.SubscribeResult()

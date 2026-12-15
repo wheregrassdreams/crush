@@ -27,18 +27,19 @@ type CapabilityHost interface {
 // capability set. Unknown and Denied both project to false.
 func capabilitiesFromSet(set capability.Set) Capabilities {
 	return Capabilities{
-		Set:           set,
-		LoadSession:   set.Bool(capability.LoadSession),
-		ResumeSession: set.Bool(capability.ResumeSession),
-		Fork:          set.Bool(capability.ForkSession),
-		ListSessions:  set.Bool(capability.ListSessions),
-		DeleteSession: set.Bool(capability.DeleteSession),
-		SystemPrompt:  set.Bool(capability.SystemPrompt),
-		PromptImages:  set.Bool(capability.PromptImages),
-		Subagents:     set.Bool(capability.Subagents),
-		Queue:         set.Bool(capability.Queue),
-		Steer:         set.Bool(capability.Steer),
-		LiveStreaming: set.Bool(capability.LiveStreaming),
+		Set:               set,
+		LoadSession:       set.Bool(capability.LoadSession),
+		ResumeSession:     set.Bool(capability.ResumeSession),
+		Fork:              set.Bool(capability.ForkSession),
+		ListSessions:      set.Bool(capability.ListSessions),
+		DeleteSession:     set.Bool(capability.DeleteSession),
+		SystemPrompt:      set.Bool(capability.SystemPrompt),
+		PromptImages:      set.Bool(capability.PromptImages),
+		Subagents:         set.Bool(capability.Subagents),
+		Queue:             set.Bool(capability.Queue),
+		Steer:             set.Bool(capability.Steer),
+		LiveStreaming:     set.Bool(capability.LiveStreaming),
+		PermissionPresets: set.Bool(capability.PermissionPresets),
 	}
 }
 
@@ -174,6 +175,7 @@ func capabilitySetFromLegacyCaps(caps Capabilities, scope capability.Scope) capa
 		observe(capability.Queue, caps.Queue),
 		observe(capability.Steer, caps.Steer),
 		observe(capability.LiveStreaming, caps.LiveStreaming),
+		observe(capability.PermissionPresets, caps.PermissionPresets),
 	)
 }
 

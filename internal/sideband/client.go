@@ -67,6 +67,15 @@ type Options struct {
 	// OnSessionEvent is called on the read loop for each session/event
 	// notification.
 	OnSessionEvent func(SessionEventNotification)
+	// OnPermissionCatalogChanged is called on the read loop for each
+	// permissions/catalog-changed notification.
+	OnPermissionCatalogChanged func(PermissionCatalogChangedNotification)
+	// OnPermissionChanged is called on the read loop for each
+	// permissions/changed notification.
+	OnPermissionChanged func(PermissionChangedNotification)
+	// OnApprovalRequest is called on the read loop for each observe-only
+	// approval/request metadata notification.
+	OnApprovalRequest func(ApprovalRequestNotification)
 	// OnNotification is called on the read loop for every notification before
 	// typed dispatch. Keep it non-blocking.
 	OnNotification func(method string, params json.RawMessage)
@@ -601,6 +610,33 @@ func (c *Client) dispatchNotification(method string, params json.RawMessage) {
 		if c.opts.OnSessionEvent != nil {
 			callSessionEvent(c.opts.OnSessionEvent, notification)
 		}
+	case "permissions/catalog-changed":
+		var notification PermissionCatalogChangedNotification
+		if err := json.Unmarshal(params, &notification); err != nil {
+			slog.Debug("Sideband: ignoring malformed permissions/catalog-changed notification", "error", err)
+			return
+		}
+		if c.opts.OnPermissionCatalogChanged != nil {
+			callPermissionCatalogChanged(c.opts.OnPermissionCatalogChanged, notification)
+		}
+	case "permissions/changed":
+		var notification PermissionChangedNotification
+		if err := json.Unmarshal(params, &notification); err != nil || notification.SessionID == "" {
+			slog.Debug("Sideband: ignoring malformed permissions/changed notification", "error", err)
+			return
+		}
+		if c.opts.OnPermissionChanged != nil {
+			callPermissionChanged(c.opts.OnPermissionChanged, notification)
+		}
+	case "approval/request":
+		var notification ApprovalRequestNotification
+		if err := json.Unmarshal(params, &notification); err != nil {
+			slog.Debug("Sideband: ignoring malformed approval/request notification", "error", err)
+			return
+		}
+		if c.opts.OnApprovalRequest != nil {
+			callApprovalRequest(c.opts.OnApprovalRequest, notification)
+		}
 	default:
 		// Unknown notification methods are ignored for forward compatibility.
 	}
@@ -612,6 +648,21 @@ func callStream(fn func(StreamNotification), n StreamNotification) {
 }
 
 func callSessionEvent(fn func(SessionEventNotification), n SessionEventNotification) {
+	defer func() { _ = recover() }()
+	fn(n)
+}
+
+func callPermissionCatalogChanged(fn func(PermissionCatalogChangedNotification), n PermissionCatalogChangedNotification) {
+	defer func() { _ = recover() }()
+	fn(n)
+}
+
+func callPermissionChanged(fn func(PermissionChangedNotification), n PermissionChangedNotification) {
+	defer func() { _ = recover() }()
+	fn(n)
+}
+
+func callApprovalRequest(fn func(ApprovalRequestNotification), n ApprovalRequestNotification) {
 	defer func() { _ = recover() }()
 	fn(n)
 }
@@ -809,4 +860,53 @@ func (c *Client) Features(ctx context.Context) (FeaturesResult, error) {
 		return FeaturesResult{}, err
 	}
 	return res, nil
+}
+
+// PermissionsCatalog fetches the permission preset catalog. sessionID is
+// optional; when set the result includes the session's current preset.
+func (c *Client) PermissionsCatalog(ctx context.Context, sessionID string) (PermissionCatalog, error) {
+	params := map[string]any{}
+	if sessionID != "" {
+		params["sessionId"] = sessionID
+	}
+	var res PermissionCatalog
+	if err := c.Call(ctx, "permissions.catalog", params, &res); err != nil {
+		return PermissionCatalog{}, err
+	}
+	return res, nil
+}
+
+// PermissionsCurrent fetches the effective permission state for a session.
+func (c *Client) PermissionsCurrent(ctx context.Context, sessionID string) (PermissionState, error) {
+	var res PermissionState
+	if err := c.Call(ctx, "permissions.current", map[string]any{"sessionId": sessionID}, &res); err != nil {
+		return PermissionState{}, err
+	}
+	return res, nil
+}
+
+// PermissionsSet selects a permission preset for a session and returns the
+// resulting effective state.
+func (c *Client) PermissionsSet(ctx context.Context, sessionID, preset string) (PermissionState, error) {
+	var res PermissionState
+	params := map[string]any{"sessionId": sessionID, "preset": preset}
+	if err := c.Call(ctx, "permissions.set", params, &res); err != nil {
+		return PermissionState{}, err
+	}
+	return res, nil
+}
+
+// PermissionCatalog is a convenience alias for [Client.PermissionsCatalog].
+func (c *Client) PermissionCatalog(ctx context.Context, sessionID string) (PermissionCatalog, error) {
+	return c.PermissionsCatalog(ctx, sessionID)
+}
+
+// PermissionCurrent is a convenience alias for [Client.PermissionsCurrent].
+func (c *Client) PermissionCurrent(ctx context.Context, sessionID string) (PermissionState, error) {
+	return c.PermissionsCurrent(ctx, sessionID)
+}
+
+// PermissionSet is a convenience alias for [Client.PermissionsSet].
+func (c *Client) PermissionSet(ctx context.Context, sessionID, preset string) (PermissionState, error) {
+	return c.PermissionsSet(ctx, sessionID, preset)
 }

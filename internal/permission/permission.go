@@ -182,6 +182,13 @@ type PermissionRequest struct {
 	Params      any    `json:"params"`
 	Path        string `json:"path"`
 	Danger      string `json:"danger,omitempty"`
+	// Reason is advisory approval context supplied by sideband metadata.
+	Reason string `json:"reason,omitempty"`
+	// DisplayReason is the localized presentation of Reason, when supplied.
+	DisplayReason string `json:"display_reason,omitempty"`
+	// ApprovalID is the sideband audit approval id, when supplied. It is
+	// metadata only and never answers the request.
+	ApprovalID string `json:"approval_id,omitempty"`
 	// GrantKey narrows what a session grant covers. See
 	// [CreatePermissionRequest.GrantKey].
 	GrantKey string `json:"grant_key,omitempty"`
@@ -192,6 +199,64 @@ type PermissionRequest struct {
 	// ToolCall carries the tool-call content the agent wants reviewed,
 	// including diffs of every file it intends to change.
 	ToolCall *ToolCall `json:"tool_call,omitempty"`
+}
+
+// ApprovalMetadata is sideband advisory metadata enriching a pending tool
+// approval. It is presentation-only: the decision still travels through the
+// ACP permission request path.
+type ApprovalMetadata struct {
+	RequestID     string `json:"request_id,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	ToolName      string `json:"tool_name,omitempty"`
+	CallID        string `json:"call_id,omitempty"`
+	ApprovalID    string `json:"approval_id,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	DisplayReason string `json:"display_reason,omitempty"`
+}
+
+// MatchesApproval reports whether the metadata describes the request keyed by
+// the supplied call id or approval id.
+func (m ApprovalMetadata) MatchesApproval(callID, approvalID string) bool {
+	if m.CallID != "" && callID != "" && m.CallID == callID {
+		return true
+	}
+	if m.ApprovalID != "" {
+		if (approvalID != "" && m.ApprovalID == approvalID) ||
+			(callID != "" && m.ApprovalID == callID) {
+			return true
+		}
+	}
+	if m.CallID != "" && approvalID != "" && m.CallID == approvalID {
+		return true
+	}
+	return false
+}
+
+// ApplyApprovalMetadata enriches req with advisory sideband metadata without
+// changing options, content, or the decision path. It reports whether any
+// field changed.
+func ApplyApprovalMetadata(req *PermissionRequest, meta ApprovalMetadata) bool {
+	if req == nil {
+		return false
+	}
+	changed := false
+	if meta.ToolName != "" && req.ToolName != meta.ToolName {
+		req.ToolName = meta.ToolName
+		changed = true
+	}
+	if meta.Reason != "" && req.Reason != meta.Reason {
+		req.Reason = meta.Reason
+		changed = true
+	}
+	if meta.DisplayReason != "" && req.DisplayReason != meta.DisplayReason {
+		req.DisplayReason = meta.DisplayReason
+		changed = true
+	}
+	if meta.ApprovalID != "" && req.ApprovalID != meta.ApprovalID {
+		req.ApprovalID = meta.ApprovalID
+		changed = true
+	}
+	return changed
 }
 
 type Service interface {
