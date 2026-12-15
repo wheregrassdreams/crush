@@ -27,6 +27,7 @@ type loadSessionMsg struct {
 	files     []SessionFile
 	subagents []workspace.Subagent
 	jobs      []workspace.BackgroundJob
+	goal      *workspace.Goal
 	messages  []message.Message
 	// model is the agent and model the workspace resolves for the loaded
 	// session, read after the current-session report landed. It replaces
@@ -105,6 +106,7 @@ func (m *UI) loadSessionDataWithGen(sessionID string, gen uint64) tea.Cmd {
 		sessionFiles := m.loadSessionFiles(sessionID)
 		subagents := m.loadSessionSubagents(sessionID)
 		jobs := m.loadSessionJobs(sessionID)
+		goal := m.loadSessionGoal(sessionID)
 
 		// Read the transcript here, not in Update: a long session is tens
 		// of megabytes and would freeze the event loop while it loads.
@@ -123,6 +125,7 @@ func (m *UI) loadSessionDataWithGen(sessionID string, gen uint64) tea.Cmd {
 			files:     sessionFiles,
 			subagents: subagents,
 			jobs:      jobs,
+			goal:      goal,
 			messages:  messages,
 			model:     agentModel,
 			gen:       gen,

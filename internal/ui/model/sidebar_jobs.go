@@ -305,6 +305,10 @@ func (m *UI) setSidebarJobHover(index int, leave bool) bool {
 		m.sidebarHoverSubagent = 0
 		changed = true
 	}
+	if m.sidebarHoverGoal {
+		m.sidebarHoverGoal = false
+		changed = true
+	}
 	if hover != m.sidebarHoverJob {
 		m.sidebarHoverJob = hover
 		changed = true

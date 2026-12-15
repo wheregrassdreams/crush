@@ -212,6 +212,7 @@ type UI struct {
 	sessionFiles     []SessionFile
 	sessionSubagents []workspace.Subagent
 	sessionJobs      []workspace.BackgroundJob
+	sessionGoal      *workspace.Goal
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -441,6 +442,12 @@ type UI struct {
 	sidebarHoverJob int
 	sidebarJobRows  []sidebarJobRow
 	sidebarJobAreas []sidebarJobArea
+
+	// Sidebar goal row hover/click geometry. The goal row is a single
+	// optional row above agents/jobs/files.
+	sidebarHoverGoal bool
+	sidebarGoalRows  []sidebarGoalRow
+	sidebarGoalAreas []sidebarGoalArea
 
 	// Notification state
 	notifyBackend       notification.Backend
@@ -1085,6 +1092,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 			m.turnOutcome = ""
+			if m.dialog != nil {
+				m.dialog.CloseDialog(dialog.GoalID)
+			}
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
@@ -1098,6 +1108,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sessionFiles = msg.files
 		m.sessionSubagents = msg.subagents
 		m.sessionJobs = msg.jobs
+		m.sessionGoal = msg.goal
+		if workspace.GoalHostAvailable(m.com.Workspace) {
+			m.sessionGoal = m.loadSessionGoal(msg.session.ID)
+		}
 		if cmd := m.refreshSessionJobs(msg.session.ID); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1335,6 +1349,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleSubagentsUpdate(msg)
 	case workspace.JobsUpdate:
 		m.handleJobsUpdate(msg)
+	case workspace.GoalsUpdate:
+		m.handleGoalsUpdate(msg)
+	case goalControlMsg:
+		cmds = append(cmds, m.handleGoalControl(msg))
 	case workspace.CommandsUpdate:
 		m.refreshAgentCommands(msg.SessionID)
 	case workspace.PlanModeUpdate:
@@ -1501,6 +1519,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if index := m.sidebarJobAt(msg.X, msg.Y); index >= 0 {
 				if cmd := m.clickSidebarJob(index); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return m, tea.Batch(cmds...)
+			}
+			if m.sidebarGoalAt(msg.X, msg.Y) {
+				if cmd := m.clickSidebarGoal(); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
 				return m, tea.Batch(cmds...)
@@ -2952,6 +2976,12 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if cmd := m.openFilesDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.ActionGoalControl:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		m.dialog.CloseDialog(dialog.GoalID)
+		if cmd := m.controlGoal(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionOpenRenameSession:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.openRenameSessionDialog())
@@ -3627,6 +3657,8 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					if cmd := m.clickSidebarJob(index); cmd != nil {
 						cmds = append(cmds, cmd)
 					}
+				} else if cmd := m.clickSidebarGoal(); cmd != nil {
+					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Chat.FocusChat):
 				m.focus = uiFocusMain
@@ -4139,6 +4171,21 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 	// Child rows sit above the file rows in the sidebar. They are pushed
 	// first so a modified-file row (and the scrollbar, pushed last) still
 	// wins if their rectangles ever overlap.
+	for _, area := range m.sidebarGoalAreas {
+		if area.rect.Empty() || m.sessionGoal == nil {
+			continue
+		}
+		r.Push(mouse.Region{
+			ID:   "sidebar-goal",
+			Rect: area.rect,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setSidebarGoalHover(!e.Leave, e.Leave)
+			},
+			Press: func(mouse.Event) tea.Cmd {
+				return m.clickSidebarGoal()
+			},
+		})
+	}
 	for _, area := range m.sidebarSubagentAreas {
 		if area.index < 0 || area.index >= len(m.sessionSubagents) || area.rect.Empty() {
 			continue
@@ -4223,6 +4270,10 @@ func (m *UI) registerSidebarMouseRegions(r *mouse.Router) {
 					m.sidebarHoverJob = 0
 					changed = true
 				}
+				if m.sidebarHoverGoal {
+					m.sidebarHoverGoal = false
+					changed = true
+				}
 				m.lastHover = time.Time{}
 				if changed {
 					m.invalidateFrames()
@@ -4279,6 +4330,10 @@ func (m *UI) registerChatScrollbarRegion(r *mouse.Router) {
 			}
 			if m.sidebarHoverJob != 0 {
 				m.sidebarHoverJob = 0
+				changed = true
+			}
+			if m.sidebarHoverGoal {
+				m.sidebarHoverGoal = false
 				changed = true
 			}
 			if m.backToBottomHovered {
@@ -4351,6 +4406,10 @@ func (m *UI) setSidebarFileHover(index int, leave bool) bool {
 		m.sidebarHoverJob = 0
 		changed = true
 	}
+	if m.sidebarHoverGoal {
+		m.sidebarHoverGoal = false
+		changed = true
+	}
 	if changed {
 		m.invalidateFrames()
 	}
@@ -4380,6 +4439,10 @@ func (m *UI) setSidebarSubagentHover(index int, leave bool) bool {
 	}
 	if m.sidebarHoverJob != 0 {
 		m.sidebarHoverJob = 0
+		changed = true
+	}
+	if m.sidebarHoverGoal {
+		m.sidebarHoverGoal = false
 		changed = true
 	}
 	if hover != m.sidebarHoverSubagent {
@@ -4621,6 +4684,10 @@ func (m *UI) clearChatHover() {
 		m.sidebarHoverJob = 0
 		changed = true
 	}
+	if m.sidebarHoverGoal {
+		m.sidebarHoverGoal = false
+		changed = true
+	}
 	if m.backToBottomHovered {
 		m.backToBottomHovered = false
 		changed = true
@@ -4660,16 +4727,24 @@ func (m *UI) handleSidebarHover(pt image.Point) {
 		subagentHover = index + 1
 	}
 	jobHover := m.sidebarJobAt(pt.X, pt.Y) + 1
+	goalHover := m.sidebarGoalAt(pt.X, pt.Y)
 	// A file row wins if regions ever overlap, then a child row, matching
 	// the router's registration order.
 	if fileHover > 0 {
 		subagentHover = 0
 		jobHover = 0
+		goalHover = false
 	} else if subagentHover > 0 {
 		fileHover = 0
 		jobHover = 0
+		goalHover = false
 	} else if jobHover > 0 {
 		fileHover = 0
+		goalHover = false
+	} else if goalHover {
+		fileHover = 0
+		subagentHover = 0
+		jobHover = 0
 	}
 	if fileHover != m.sidebarHoverFile {
 		m.sidebarHoverFile = fileHover
@@ -4681,6 +4756,10 @@ func (m *UI) handleSidebarHover(pt image.Point) {
 	}
 	if jobHover != m.sidebarHoverJob {
 		m.sidebarHoverJob = jobHover
+		m.invalidateFrames()
+	}
+	if goalHover != m.sidebarHoverGoal {
+		m.sidebarHoverGoal = goalHover
 		m.invalidateFrames()
 	}
 	m.markScrollOnly()
@@ -4909,6 +4988,10 @@ func (m *UI) ShortHelp() []key.Binding {
 				openJob := k.Chat.Activate
 				openJob.SetHelp("enter", "open job")
 				binds = append(binds, openJob)
+			} else if m.sessionGoal != nil {
+				openGoal := k.Chat.Activate
+				openGoal.SetHelp("enter", "open goal")
+				binds = append(binds, openGoal)
 			}
 			if m.canToggleSidebar() {
 				binds = append(binds, k.Chat.ToggleSidebar)
@@ -6595,6 +6678,10 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openMCPConfigDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.GoalID:
+		if cmd := m.openGoalDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.PermissionModeID:
 		m.openPermissionModeDialog()
 	case dialog.FilePickerID:
@@ -7248,10 +7335,13 @@ func (m *UI) newSession() tea.Cmd {
 	m.sessionFiles = nil
 	m.sessionSubagents = nil
 	m.sessionJobs = nil
+	m.sessionGoal = nil
 	m.sessionFileReads = nil
 	m.sidebarHoverJob = 0
+	m.sidebarHoverGoal = false
 	if m.dialog != nil {
 		m.dialog.CloseDialog(dialog.JobOutputID)
+		m.dialog.CloseDialog(dialog.GoalID)
 	}
 	m.setState(uiLanding, uiFocusEditor)
 	m.textarea.Focus()

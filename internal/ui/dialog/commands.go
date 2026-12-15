@@ -86,6 +86,10 @@ type Commands struct {
 	// the flavor has none. It only changes display; insertion always
 	// uses the advertised name.
 	skillPrefix string
+	// nativizedCommands holds lower-cased agent command names whose
+	// capability already has a native TUI entry, so their slash row is hidden
+	// while typed execution remains an escape hatch.
+	nativizedCommands map[string]bool
 }
 
 var _ Dialog = (*Commands)(nil)
@@ -101,18 +105,27 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 	if flavor, ok := com.Workspace.(workspace.AgentFlavorHost); ok {
 		skillPrefix = flavor.AgentSkillPrefix()
 	}
+	nativized := make(map[string]bool)
+	if host, ok := com.Workspace.(workspace.NativizedCommandsHost); ok {
+		for _, name := range host.NativizedCommands() {
+			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+				nativized[name] = true
+			}
+		}
+	}
 
 	c := &Commands{
-		com:            com,
-		selected:       SystemCommands,
-		sessionID:      sessionID,
-		hasSession:     hasSession,
-		hasTodos:       hasTodos,
-		hasQueue:       hasQueue,
-		transparent:    transparent,
-		customCommands: customCommands,
-		agentCommands:  agentCommands,
-		skillPrefix:    skillPrefix,
+		com:               com,
+		selected:          SystemCommands,
+		sessionID:         sessionID,
+		hasSession:        hasSession,
+		hasTodos:          hasTodos,
+		hasQueue:          hasQueue,
+		transparent:       transparent,
+		customCommands:    customCommands,
+		agentCommands:     agentCommands,
+		skillPrefix:       skillPrefix,
+		nativizedCommands: nativized,
 	}
 
 	help := help.New()
@@ -545,6 +558,11 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, NewCommandItem(c.com.Styles, "compact_conversation", "Compact Conversation", "", ActionCompactConversation{}).
 			WithAliases("conversation", "context", "summarize").
 			WithDescription("Ask the agent to compact this conversation"))
+		if workspace.GoalHostAvailable(c.com.Workspace) {
+			commands = append(commands, NewCommandItem(c.com.Styles, "goal", "Goal…", "", ActionOpenDialog{DialogID: GoalID}).
+				WithAliases("goal", "goals", "objective").
+				WithDescription("View, set, edit, pause, resume, complete, or clear this session's goal"))
+		}
 	}
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
 	if c.windowWidth >= sidebarCompactModeBreakpoint && c.hasSession {
@@ -670,6 +688,9 @@ func (c *Commands) agentCommandItems() []*CommandItem {
 			continue
 		}
 		if c.hiddenByNativeCapability(cmd) {
+			continue
+		}
+		if c.nativizedCommands[strings.ToLower(strings.TrimSpace(cmd.Name))] {
 			continue
 		}
 		display := cmd.Name

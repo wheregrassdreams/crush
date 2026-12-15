@@ -146,7 +146,7 @@ func sidebandClientFeatureAvailable(client *sideband.Client, feature string) boo
 	if !negotiated {
 		return false
 	}
-	if (feature == sidebandJobsFeature || feature == sidebandQueueFeature || feature == sidebandPlanFeature) &&
+	if (feature == sidebandJobsFeature || feature == sidebandGoalsFeature || feature == sidebandQueueFeature || feature == sidebandPlanFeature) &&
 		len(feat.Services) > 0 && !feat.ServicesAvailable {
 		return false
 	}
@@ -160,6 +160,8 @@ func sidebandClientFeatureAvailable(client *sideband.Client, feature string) boo
 		channel = sidebandPermissionsChannel
 	case sidebandJobsFeature:
 		channel = sidebandJobsChannel
+	case sidebandGoalsFeature:
+		channel = sidebandGoalsChannel
 	case sidebandSubagentsFeature:
 		channel = sidebandSubagentsChannel
 	case sidebandCompactionFeature:
@@ -220,6 +222,10 @@ func (w *ACPWorkspace) handleSidebandNotification(method string, params json.Raw
 		w.handleSidebandCommandsChanged()
 	case sidebandJobsEventMethod:
 		w.handleSidebandJobNotification(params)
+	case sidebandGoalsUpdateMethod:
+		w.handleSidebandGoalUpdate(params)
+	case sidebandGoalsActivationMethod:
+		w.handleSidebandGoalActivation(params)
 	case sidebandSubagentsUpdateMethod:
 		w.handleSidebandSubagentUpdate(params)
 	case sidebandCompactionUpdateMethod:

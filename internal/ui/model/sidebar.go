@@ -59,6 +59,9 @@ func (m *UI) updateSidebarScrollState() {
 	if m.sidebarHoverJob > len(m.sessionJobs) {
 		m.sidebarHoverJob = 0
 	}
+	if m.sidebarHoverGoal && m.sessionGoal == nil {
+		m.sidebarHoverGoal = false
+	}
 
 	title := t.Sidebar.SessionTitle.Width(contentWidth).MaxHeight(2).Render(session.DisplayTitle(*m.session))
 	cwd := common.PrettyPathWithBranch(t, m.com.Workspace.WorkingDir(), m.gitBranchLabel(), contentWidth)
@@ -89,6 +92,16 @@ func (m *UI) updateSidebarScrollState() {
 		"",
 		m.modelInfo(contentWidth),
 		"",
+	}
+	goalStart := -1
+	var goalSpans []sidebarGoalRow
+	if m.sessionGoal != nil {
+		goalSection, spans := m.goalSection(contentWidth)
+		if goalSection != "" {
+			goalStart = sectionsHeight(sections)
+			goalSpans = spans
+			sections = append(sections, goalSection, "")
+		}
 	}
 	agentsStart := -1
 	var agentSpans []sidebarSubagentRow
@@ -131,6 +144,15 @@ func (m *UI) updateSidebarScrollState() {
 	// Record each rendered child row's content-line span. The spans are
 	// converted to clipped screen rectangles during Draw, once the scroll
 	// offset and content rect are final.
+	m.sidebarGoalRows = m.sidebarGoalRows[:0]
+	if goalStart >= 0 {
+		for _, span := range goalSpans {
+			m.sidebarGoalRows = append(m.sidebarGoalRows, sidebarGoalRow{
+				line:   goalStart + span.line,
+				height: span.height,
+			})
+		}
+	}
 	m.sidebarSubagentRows = m.sidebarSubagentRows[:0]
 	if agentsStart >= 0 {
 		for _, span := range agentSpans {
@@ -178,6 +200,7 @@ func (m *UI) updateSidebarScrollState() {
 // virtual-scrolling content area with an auto-hiding scrollbar. While the
 // sidebar is focused, the scrollbar stays visible.
 func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
+	m.sidebarGoalAreas = m.sidebarGoalAreas[:0]
 	m.sidebarSubagentAreas = m.sidebarSubagentAreas[:0]
 	m.sidebarJobAreas = m.sidebarJobAreas[:0]
 	if m.session == nil {
@@ -206,6 +229,18 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	// painted content region; rows fully above or below it are skipped.
 	visibleTop := m.sidebarOffset
 	visibleBottom := end
+	for _, row := range m.sidebarGoalRows {
+		top := max(row.line, visibleTop)
+		bottom := min(row.line+row.height, visibleBottom)
+		if top >= bottom {
+			continue
+		}
+		y0 := contentRect.Min.Y + (top - visibleTop)
+		y1 := contentRect.Min.Y + (bottom - visibleTop)
+		m.sidebarGoalAreas = append(m.sidebarGoalAreas, sidebarGoalArea{
+			rect: image.Rect(contentRect.Min.X, y0, contentRect.Max.X, y1),
+		})
+	}
 	for _, row := range m.sidebarSubagentRows {
 		top := max(row.line, visibleTop)
 		bottom := min(row.line+row.height, visibleBottom)

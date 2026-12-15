@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/workspace"
 )
 
 // ActionClose is a message to close the current dialog.
@@ -198,6 +199,17 @@ type (
 		SessionID string
 		MessageID string
 		Prompt    string
+	}
+	// ActionGoalControl asks the workspace's optional GoalHost to perform one
+	// goals.control action. Ref is the CAS reference captured when the dialog
+	// opened; Objective and MaxGoalRounds are set for create/edit.
+	ActionGoalControl struct {
+		SessionID     string
+		Action        workspace.GoalAction
+		Objective     string
+		MaxGoalRounds *int
+		Ref           workspace.GoalRef
+		Reason        *workspace.GoalBlockedReason
 	}
 )
 

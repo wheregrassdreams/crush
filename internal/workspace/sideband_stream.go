@@ -106,6 +106,7 @@ func (w *ACPWorkspace) shutdownSideband() {
 	w.sideband.mu.Unlock()
 	w.clearSidebandJobs()
 	w.clearSidebandQueue()
+	w.clearSidebandGoals()
 	w.clearSidebandSubagents()
 	w.clearSidebandCompaction()
 	w.clearSidebandPlan()
@@ -189,6 +190,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 		sidebandUserQuestionsChannel,
 		sidebandPermissionsChannel,
 		sidebandJobsChannel,
+		sidebandGoalsChannel,
 		sidebandSubagentsChannel,
 		sidebandCompactionChannel,
 		sidebandSessionsChannel,
@@ -206,6 +208,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 				sidebandUserQuestionsFeature,
 				sidebandPermissionsFeature,
 				sidebandJobsFeature,
+				sidebandGoalsFeature,
 				sidebandSubagentsFeature,
 				sidebandCompactionFeature,
 				sidebandSessionsFeature,
@@ -325,6 +328,11 @@ func (w *ACPWorkspace) attachSideband(client *sideband.Client) {
 	} else {
 		w.clearSidebandQueue()
 	}
+	if sidebandClientFeatureAvailable(client, sidebandGoalsFeature) {
+		w.refreshSidebandGoalsOnAttach()
+	} else {
+		w.clearSidebandGoals()
+	}
 	if sidebandClientFeatureAvailable(client, sidebandSubagentsFeature) {
 		go w.refreshLoadedSidebandSubagents()
 	} else {
@@ -373,6 +381,7 @@ func (w *ACPWorkspace) detachSideband(client *sideband.Client, reason string) {
 	w.discardAllSidebandDrafts()
 	w.clearSidebandJobs()
 	w.clearSidebandQueue()
+	w.clearSidebandGoals()
 	w.clearSidebandSubagents()
 	w.clearSidebandCompaction()
 }

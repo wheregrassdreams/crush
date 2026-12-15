@@ -414,6 +414,15 @@ type ACPWorkspace struct {
 	sidebandQueues       map[string]QueueSnapshot
 	sidebandQueueTracked map[string]bool
 	sidebandQueueGen     map[string]uint64
+
+	// sideband goal cache keyed by session ID. goalsGen invalidates in-flight
+	// goals.get refreshes; goalTracked remembers sessions to refresh on
+	// connect/reconnect. Guarded by goalsMu.
+	goalsMu      sync.Mutex
+	goals        map[string]Goal
+	goalObserved map[string]bool
+	goalTracked  map[string]bool
+	goalsGen     map[string]uint64
 	// sidebandSessions holds live stream attempt state and drafts awaiting
 	// reconciliation with ACP committed chunks, keyed by session ID.
 	// Guarded by mu.
@@ -885,6 +894,7 @@ func (w *ACPWorkspace) CreateSession(ctx context.Context, title string) (session
 	w.emit(pubsub.Event[session.Session]{Type: pubsub.CreatedEvent, Payload: sess})
 	w.emitMCPWarnings(id, warnings)
 	w.requestSidebandCommandsRefresh(id)
+	w.requestSidebandGoalRefresh(id)
 	w.requestSidebandSubagentsRefresh(id)
 	w.requestSidebandCompactionRefresh(id)
 	w.requestSidebandQueueRefresh(id)
@@ -1197,6 +1207,7 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	w.forgetSidebandCommands(sessionID)
 	w.forgetSidebandJobs(sessionID)
 	w.forgetSidebandQueue(sessionID)
+	w.forgetSidebandGoals(sessionID)
 	w.forgetSidebandSubagents(sessionID)
 	w.forgetSidebandCompaction(sessionID)
 	w.forgetSidebandPlan(sessionID)
@@ -1234,6 +1245,7 @@ func (w *ACPWorkspace) SetCurrentSession(_ context.Context, sessionID string) er
 	w.current = sessionID
 	w.mu.Unlock()
 	w.requestSidebandCommandsRefresh(sessionID)
+	w.requestSidebandGoalRefresh(sessionID)
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
 	w.requestSidebandQueueRefresh(sessionID)
@@ -3861,6 +3873,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandGoalRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
@@ -3871,6 +3884,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		w.loaded[sessionID] = true
 		w.mu.Unlock()
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandGoalRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
@@ -3956,6 +3970,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		go w.pump(sessionID)
 		w.emitMCPWarnings(sessionID, warnings)
 		w.requestSidebandCommandsRefresh(sessionID)
+		w.requestSidebandGoalRefresh(sessionID)
 		w.requestSidebandSubagentsRefresh(sessionID)
 		w.requestSidebandCompactionRefresh(sessionID)
 		w.requestSidebandQueueRefresh(sessionID)
@@ -4009,6 +4024,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	go w.pump(sessionID)
 	w.emitMCPWarnings(sessionID, warnings)
 	w.requestSidebandCommandsRefresh(sessionID)
+	w.requestSidebandGoalRefresh(sessionID)
 	w.requestSidebandSubagentsRefresh(sessionID)
 	w.requestSidebandCompactionRefresh(sessionID)
 	w.requestSidebandQueueRefresh(sessionID)

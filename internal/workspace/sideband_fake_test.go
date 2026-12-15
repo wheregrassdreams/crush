@@ -61,6 +61,11 @@ type wsFakeSideband struct {
 	queueUpdateCalls []map[string]any
 	queueClearCalls  []string
 
+	goalMu                  sync.Mutex
+	goalGetFn               func(sessionID string) (any, *wsFakeSidebandRPCError)
+	goalControlFn           func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	goalGetCalls            []string
+	goalControlCalls        []map[string]any
 	permissionMu            sync.Mutex
 	permissionOptions       []map[string]any
 	permissionDefaultPreset string
@@ -379,6 +384,31 @@ func (s *wsFakeSideband) queueClearRequests() []string {
 	return append([]string(nil), s.queueClearCalls...)
 }
 
+func (s *wsFakeSideband) setGoalsHandlers(
+	get func(sessionID string) (any, *wsFakeSidebandRPCError),
+	control func(params map[string]any) (any, *wsFakeSidebandRPCError),
+) {
+	s.goalMu.Lock()
+	s.goalGetFn = get
+	s.goalControlFn = control
+	s.goalMu.Unlock()
+}
+
+func (s *wsFakeSideband) goalGetRequests() []string {
+	s.goalMu.Lock()
+	defer s.goalMu.Unlock()
+	return append([]string(nil), s.goalGetCalls...)
+}
+
+func (s *wsFakeSideband) goalControlRequests() []map[string]any {
+	s.goalMu.Lock()
+	defer s.goalMu.Unlock()
+	out := make([]map[string]any, len(s.goalControlCalls))
+	for i, call := range s.goalControlCalls {
+		out[i] = cloneFakeMap(call)
+	}
+	return out
+}
 func (s *wsFakeSideband) setSubagentHandlers(
 	list func(parentSessionID string) ([]any, *wsFakeSidebandRPCError),
 	transcript func(params map[string]any) (any, *wsFakeSidebandRPCError),
@@ -458,13 +488,14 @@ func (s *wsFakeSideband) supportedChannels() []string {
 		"user-questions": "user-questions",
 		"permissions":    "permissions",
 		"jobs":           "jobs",
+		"goals":          "goals",
 		"subagents":      "subagents",
 		"compaction":     "compaction",
 		"session-meta":   "sessions",
 		"queue":          "queue",
 		"plan":           "plan",
 	}
-	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "subagents", "compaction", "session-meta", "queue", "plan"}
+	order := []string{"stream", "session", "commands", "user-questions", "permissions", "jobs", "goals", "subagents", "compaction", "session-meta", "queue", "plan"}
 	var supported []string
 	for _, channel := range order {
 		feature, ok := s.features[featuresForChannel[channel]]
@@ -1422,6 +1453,46 @@ func (c *wsFakeSidebandConn) serve() {
 				continue
 			}
 			result, rpcErr := fn(p.SessionID, p.JobID, offset)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "goals.get", "goals/get", "goals/state":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.goalMu.Lock()
+			c.server.goalGetCalls = append(c.server.goalGetCalls, p.SessionID)
+			fn := c.server.goalGetFn
+			c.server.goalMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      env.ID,
+					"result":  map[string]any{"sessionId": p.SessionID, "goal": nil},
+				})
+				continue
+			}
+			result, rpcErr := fn(p.SessionID)
+			if rpcErr != nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
+				continue
+			}
+			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
+		case "goals.control", "goals/control":
+			var p map[string]any
+			_ = json.Unmarshal(env.Params, &p)
+			c.server.goalMu.Lock()
+			c.server.goalControlCalls = append(c.server.goalControlCalls, cloneFakeMap(p))
+			fn := c.server.goalControlFn
+			c.server.goalMu.Unlock()
+			if fn == nil {
+				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": map[string]any{"code": -32601, "message": "Method not found: " + env.Method}})
+				continue
+			}
+			result, rpcErr := fn(cloneFakeMap(p))
 			if rpcErr != nil {
 				_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "error": rpcErr})
 				continue
