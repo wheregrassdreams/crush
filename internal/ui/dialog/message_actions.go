@@ -27,6 +27,9 @@ const (
 	MessageActionMaximize
 	// MessageActionToggleExpand expands or collapses the block.
 	MessageActionToggleExpand
+	// MessageActionPreviewImage opens the shared image preview for the
+	// block's attached images, starting at the first image.
+	MessageActionPreviewImage
 	// MessageActionForkHere creates a new session containing history
 	// through the selected user message inclusive.
 	MessageActionForkHere

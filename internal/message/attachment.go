@@ -10,6 +10,11 @@ type Attachment struct {
 	FileName string
 	MimeType string
 	Content  []byte
+	// StagingID is a composer-local identity assigned when the attachment is
+	// staged. It binds inline [Image #N] tokens to this attachment across
+	// edits and removals; it is zero outside the composer and never sent to
+	// the agent.
+	StagingID uint64
 }
 
 func (a Attachment) IsText() bool     { return strings.HasPrefix(a.MimeType, "text/") }

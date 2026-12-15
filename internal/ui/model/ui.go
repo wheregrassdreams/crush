@@ -383,6 +383,9 @@ type UI struct {
 
 	// Attachment list
 	attachments *attachments.Attachments
+	// composerImageTokens binds staged image attachment StagingIDs to their
+	// inline [Image #N] tokens in the composer draft.
+	composerImageTokens map[uint64]string
 
 	readyPlaceholder   string
 	workingPlaceholder string
@@ -704,6 +707,10 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		attachments.Keymap{
 			DeleteMode: keyMap.Editor.AttachmentDeleteMode,
 			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
+			Prev:       keyMap.Editor.AttachmentPrev,
+			Next:       keyMap.Editor.AttachmentNext,
+			Preview:    keyMap.Editor.AttachmentPreview,
+			Remove:     keyMap.Editor.AttachmentRemove,
 			Escape:     keyMap.Editor.Escape,
 		},
 	)
@@ -1900,6 +1907,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textarea.SetValue(msg.Text)
 		m.textarea.MoveToEnd()
 		m.syncBangModeFromTextarea()
+		m.reconcileComposerImageTokensAfterTextEdit()
 		cmds = append(cmds, m.updateTextareaWithPrevHeight(msg, prevHeight))
 	case shellStreamMsg:
 		if item := m.chat.MessageItem(msg.PendingID); item != nil {
@@ -2077,13 +2085,17 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// goroutine.
 	cmds = append(cmds, m.staleWorkspaceRefreshCmds()...)
 
-	// at this point this can only handle [message.Attachment] message, and we
-	// should return all cmds anyway.
-	if _, isAttachment := msg.(message.Attachment); isAttachment && m.attachmentsLimitReached() {
-		max := m.currentModelMaxAttachments()
-		cmds = append(cmds, util.ReportWarn(fmt.Sprintf("Maximum attachment reached for this session (%d)", max)))
-	} else if m.changeAttachments(func() bool { return m.attachments.Update(msg) }) {
-		m.invalidateFrames()
+	// Attachment messages arrive asynchronously from the file picker and
+	// clipboard commands, so stage them here after the dialog routing above.
+	// Key presses are handled by the editor branch in handleKeyPressMsg;
+	// replaying them here would move attachment navigation twice.
+	if att, isAttachment := msg.(message.Attachment); isAttachment {
+		if m.attachmentsLimitReached() {
+			max := m.currentModelMaxAttachments()
+			cmds = append(cmds, util.ReportWarn(fmt.Sprintf("Maximum attachment reached for this session (%d)", max)))
+		} else if cmd := m.stageComposerAttachment(att); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	}
 	// Any update may have put a spinner on screen (new message, tool update,
 	// scroll, session load); make sure the clock is running. This is the
@@ -3374,6 +3386,13 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			}
 
 			if m.changeAttachments(func() bool { return m.attachments.Update(msg) }) {
+				if idx := m.attachments.ConsumePreviewRequest(); idx >= 0 {
+					cmds = append(cmds, m.openComposerImagePreview(idx))
+				}
+				if cmd := m.syncComposerImageTokensAfterAttachmentChange(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				m.invalidateFrames()
 				return tea.Batch(cmds...)
 			}
 
@@ -3465,7 +3484,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					return tea.Batch(cmds...)
 				}
 
-				attachments := m.attachments.List()
+				attachments := m.orderedComposerImageAttachments(value)
 				if len(value) == 0 && !message.ContainsTextAttachment(attachments) {
 					if cmd := m.resetComposerDraft(prevHeight, true); cmd != nil {
 						cmds = append(cmds, cmd)
@@ -3544,6 +3563,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 						nil,
 					))
 					m.textarea.DeleteSelection()
+					m.reconcileComposerImageTokensAfterTextEdit()
 				}
 			case key.Matches(msg, m.keyMap.Editor.HistoryPrev):
 				cmd := m.handleHistoryUp(msg)
@@ -3601,8 +3621,21 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.updateLayoutAndSize()
 				}
 
+				if handled, cmd := m.handleComposerImageTokenEditKey(msg); handled {
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					m.updateHistoryDraft(curValue)
+					return tea.Batch(cmds...)
+				}
+
 				prevHeight := m.textarea.Height()
+				prevLine, prevCol := m.textarea.Line(), m.textarea.Column()
 				cmds = append(cmds, m.updateTextareaWithPrevHeight(msg, prevHeight))
+				m.snapComposerCursorOutsideImageTokens(prevLine, prevCol)
+				if m.textarea.Value() != curValue {
+					m.reconcileComposerImageTokensAfterTextEdit()
+				}
 
 				// Bang mode: enter when "!" is typed at the start of the
 				// prompt, optionally preceded by whitespace (either on an
@@ -5290,14 +5323,20 @@ func (m *UI) FullHelp() [][]key.Binding {
 			}
 			binds = append(binds, editorBinds)
 			if hasAttachments {
-				binds = append(
-					binds,
-					[]key.Binding{
+				if m.attachments != nil && m.attachments.Deleting() {
+					binds = append(binds, []key.Binding{
+						k.Editor.AttachmentPrev,
+						k.Editor.AttachmentPreview,
+						k.Editor.AttachmentRemove,
+						k.Editor.Escape,
+					})
+				} else {
+					binds = append(binds, []key.Binding{
 						k.Editor.AttachmentDeleteMode,
 						k.Editor.DeleteAllAttachments,
 						k.Editor.Escape,
-					},
-				)
+					})
+				}
 			}
 		case uiFocusSidebar:
 			binds = append(
@@ -5381,14 +5420,20 @@ func (m *UI) FullHelp() [][]key.Binding {
 			}
 			binds = append(binds, editorBinds)
 			if hasAttachments {
-				binds = append(
-					binds,
-					[]key.Binding{
+				if m.attachments != nil && m.attachments.Deleting() {
+					binds = append(binds, []key.Binding{
+						k.Editor.AttachmentPrev,
+						k.Editor.AttachmentPreview,
+						k.Editor.AttachmentRemove,
+						k.Editor.Escape,
+					})
+				} else {
+					binds = append(binds, []key.Binding{
 						k.Editor.AttachmentDeleteMode,
 						k.Editor.DeleteAllAttachments,
 						k.Editor.Escape,
-					},
-				)
+					})
+				}
 			}
 		}
 	}
@@ -7644,8 +7689,11 @@ func (m *UI) handlePasteMsg(msg tea.PasteMsg) tea.Cmd {
 	}
 	if !allExistsAndValid() {
 		prevHeight := m.textarea.Height()
+		prevLine, prevCol := m.textarea.Line(), m.textarea.Column()
 		cmd := m.updateTextareaWithPrevHeight(msg, prevHeight)
+		m.snapComposerCursorOutsideImageTokens(prevLine, prevCol)
 		m.checkBangModeAfterPaste()
+		m.reconcileComposerImageTokensAfterTextEdit()
 		return cmd
 	}
 	if !m.currentModelSupportsImages() && slices.ContainsFunc(paths, common.IsImagePath) {

@@ -228,6 +228,7 @@ type ACPWorkspace struct {
 	// imageWarnOnce and undecodableImageWarnOnce keep capability/image
 	// downgrade notices to one event per condition instead of one per turn.
 	imageWarnOnce            sync.Once
+	imageUnsentWarnOnce      sync.Once
 	undecodableImageWarnOnce sync.Once
 
 	// agentName is the display name the agent reported during initialize.
@@ -1334,6 +1335,10 @@ type promptPayload struct {
 	// ImageFallbacks counts image attachments that were sent as @path
 	// text because the agent does not accept image blocks.
 	ImageFallbacks int
+	// ImageUnsent counts image attachments that could not be represented
+	// at all because the agent does not accept image blocks and the
+	// attachment has no local file path for the @path fallback.
+	ImageUnsent int
 }
 
 // buildPromptPayload translates a prompt and its attachments into ACP
@@ -1346,7 +1351,9 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, strateg
 	var imageBlocks []acpsdk.ContentBlock
 	var imageParts []message.ContentPart
 	fallbacks := 0
+	unsent := 0
 	imagesSupported := strategy.Kind == StrategyPromptImages
+	var fallbackImages []string
 
 	for _, att := range attachments {
 		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
@@ -1361,10 +1368,34 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, strateg
 			})
 			continue
 		}
+		if att.IsImage() {
+			// Remember every image's fallback in attachment order so
+			// inline [Image #N] tokens can be replaced at their authored
+			// positions below.
+			fallbackImages = append(fallbackImages, att.FilePath)
+			if att.FilePath != "" {
+				fallbacks++
+			} else {
+				unsent++
+			}
+			if imagesSupported && att.FilePath != "" {
+				text += "\n\n@" + att.FilePath
+			}
+			continue
+		}
 		if att.FilePath != "" {
 			text += "\n\n@" + att.FilePath
-			if att.IsImage() {
-				fallbacks++
+		}
+	}
+
+	if !imagesSupported && len(fallbackImages) > 0 {
+		// Replace inline tokens with @path fallbacks in authored order,
+		// then append any images that had no inline token at the end.
+		replacedPrompt, inline := replacePromptImageTokens(text, fallbackImages)
+		text = replacedPrompt
+		for i := inline; i < len(fallbackImages); i++ {
+			if fallbackImages[i] != "" {
+				text += "\n\n@" + fallbackImages[i]
 			}
 		}
 	}
@@ -1382,6 +1413,7 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, strateg
 		Parts:          parts,
 		Blocks:         blocks,
 		ImageFallbacks: fallbacks,
+		ImageUnsent:    unsent,
 	}
 }
 
@@ -1557,6 +1589,15 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 			"images", payload.ImageFallbacks)
 		w.imageWarnOnce.Do(func() {
 			w.emitWarning(sessionID, "Image attachments were sent as file paths because the agent does not accept image blocks.", true)
+		})
+	}
+	if payload.ImageUnsent > 0 {
+		// A pasted image with no local path cannot even degrade to @path;
+		// tell the user instead of silently dropping it.
+		slog.Warn("ACP: image attachments could not be sent to this agent",
+			"images", payload.ImageUnsent)
+		w.imageUnsentWarnOnce.Do(func() {
+			w.emitWarning(sessionID, "Some image attachments could not be sent because the agent does not accept images and the attachment has no local file path.", false)
 		})
 	}
 

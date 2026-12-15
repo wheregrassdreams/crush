@@ -14,6 +14,10 @@ type KeyMap struct {
 
 		// Attachments key maps
 		AttachmentDeleteMode key.Binding
+		AttachmentPrev       key.Binding
+		AttachmentNext       key.Binding
+		AttachmentPreview    key.Binding
+		AttachmentRemove     key.Binding
 		Escape               key.Binding
 		DeleteAllAttachments key.Binding
 
@@ -181,6 +185,22 @@ func DefaultKeyMap() KeyMap {
 	km.Editor.AttachmentDeleteMode = key.NewBinding(
 		key.WithKeys("ctrl+r"),
 		key.WithHelp("ctrl+r+{i}", "delete attachment at index i"),
+	)
+	km.Editor.AttachmentPrev = key.NewBinding(
+		key.WithKeys("left", "h", "shift+tab"),
+		key.WithHelp("←/→", "choose attachment"),
+	)
+	km.Editor.AttachmentNext = key.NewBinding(
+		key.WithKeys("right", "l", "tab"),
+		key.WithHelp("←/→", "choose attachment"),
+	)
+	km.Editor.AttachmentPreview = key.NewBinding(
+		key.WithKeys("enter", "p"),
+		key.WithHelp("enter", "preview image"),
+	)
+	km.Editor.AttachmentRemove = key.NewBinding(
+		key.WithKeys("backspace", "delete"),
+		key.WithHelp("backspace", "remove attachment"),
 	)
 	km.Editor.Escape = key.NewBinding(
 		key.WithKeys("esc", "alt+esc"),

@@ -777,6 +777,7 @@ func ChromaEntries(c *ansi.Chroma) chroma.StyleEntries {
 // mean touching every construction site.
 type AttachmentStyles struct {
 	Normal   lipgloss.Style
+	Focused  lipgloss.Style // Selected chip/thumbnail in attachment navigation mode.
 	Image    lipgloss.Style
 	Text     lipgloss.Style
 	Skill    lipgloss.Style

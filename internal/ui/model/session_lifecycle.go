@@ -186,6 +186,9 @@ func (m *UI) resetComposerDraft(prevHeight int, clearAttachments bool) tea.Cmd {
 	if m.textarea.Value() != "" || clearAttachments {
 		m.textarea.Reset()
 	}
+	if clearAttachments {
+		m.clearComposerImageTokens()
+	}
 	if clearAttachments && m.attachments != nil {
 		m.changeAttachments(func() bool { m.attachments.Reset(); return true })
 	}
@@ -205,6 +208,7 @@ func (m *UI) clearComposerDraftFor(prompt string) tea.Cmd {
 	}
 	prevHeight := m.textarea.Height()
 	m.textarea.Reset()
+	m.clearComposerImageTokens()
 	if m.attachments != nil {
 		m.changeAttachments(func() bool { m.attachments.Reset(); return true })
 	}

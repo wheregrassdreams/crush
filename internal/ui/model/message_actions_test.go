@@ -194,7 +194,7 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 		require.False(t, ok)
 	})
 
-	t.Run("image-only message has no menu", func(t *testing.T) {
+	t.Run("image-only message offers preview and close", func(t *testing.T) {
 		t.Parallel()
 		item := chat.NewUserMessageItem(sty, &message.Message{
 			ID:   "user-image",
@@ -205,8 +205,12 @@ func TestBlockMenuActionsPerItemType(t *testing.T) {
 				Data:     []byte("not-an-image"),
 			}},
 		}, nil)
-		_, ok := blockMenuActions(item)
-		require.False(t, ok, "attachment-only prompts have no text to restore and no copy action")
+		actions, ok := blockMenuActions(item)
+		require.True(t, ok)
+		require.Equal(t, []string{"Preview image", "Close"}, menuLabels(actions))
+		require.Equal(t, dialog.MessageActionPreviewImage, actions[0].Kind)
+		require.NotContains(t, menuLabels(actions), "Fork here")
+		require.NotContains(t, menuLabels(actions), "Rewind here")
 	})
 
 	t.Run("pending user echo has no fork or rewind", func(t *testing.T) {

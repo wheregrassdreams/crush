@@ -53,6 +53,12 @@ func blockMenuActions(item chat.MessageItem) ([]dialog.MessageAction, bool) {
 			Text:  text,
 		})
 	}
+	if previewable, ok := item.(chat.ImageHoverable); ok && len(previewable.PreviewImages()) > 0 {
+		actions = append(actions, dialog.MessageAction{
+			Kind:  dialog.MessageActionPreviewImage,
+			Label: "Preview image",
+		})
+	}
 	// Fork here and Rewind here apply only to saved user prompt messages
 	// with text. Shell commands share the user role in storage but render
 	// as ShellItem, and attachment-only prompts have no prompt text to
@@ -191,6 +197,12 @@ func (m *UI) applyMessageAction(action dialog.ActionMessageAction) tea.Cmd {
 	case dialog.MessageActionToggleExpand:
 		m.chat.ToggleExpandedMessage(action.ItemID)
 		m.invalidateFrames()
+	case dialog.MessageActionPreviewImage:
+		item := m.chat.MessageItem(action.ItemID)
+		if item == nil {
+			return nil
+		}
+		return m.openImagePreview(chat.ImagePreviewMsg{ItemID: item.ID(), Index: 0})
 	case dialog.MessageActionForkHere:
 		return m.forkSessionFromMessage(action.ItemID, action.Text)
 	case dialog.MessageActionRewindHere:

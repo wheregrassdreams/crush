@@ -37,13 +37,19 @@ type ImageTransmittedMsg struct {
 type Keymap struct {
 	DeleteMode,
 	DeleteAll,
+	Prev,
+	Next,
+	Preview,
+	Remove,
 	Escape key.Binding
 }
 
 func New(renderer *Renderer, keyMap Keymap) *Attachments {
 	return &Attachments{
-		keyMap:   keyMap,
-		renderer: renderer,
+		keyMap:         keyMap,
+		renderer:       renderer,
+		focused:        -1,
+		previewRequest: -1,
 	}
 }
 
@@ -51,13 +57,132 @@ type Attachments struct {
 	renderer *Renderer
 	keyMap   Keymap
 	list     []message.Attachment
+	nextID   uint64
 	deleting bool
+	// focused is the attachment index selected in attachment navigation
+	// mode, or -1 when none is selected.
+	focused int
+	// previewRequest is an image index requested by the keyboard for the UI
+	// to open in the shared preview overlay, or -1 when none is pending.
+	previewRequest int
 }
 
 func (m *Attachments) List() []message.Attachment { return m.list }
+
+// Add stages an attachment and returns its index and composer-local staging
+// ID. Existing non-zero staging IDs are preserved (for example when a failed
+// steer restores a draft); fresh attachments get the next unique ID.
+func (m *Attachments) Add(att message.Attachment) (int, uint64) {
+	if att.StagingID == 0 {
+		m.nextID++
+		att.StagingID = m.nextID
+	} else if att.StagingID > m.nextID {
+		m.nextID = att.StagingID
+	}
+	m.list = append(m.list, att)
+	return len(m.list) - 1, att.StagingID
+}
+
+// RemoveByID removes the attachment with the given staging ID. It reports
+// whether an attachment was removed.
+func (m *Attachments) RemoveByID(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	for i, att := range m.list {
+		if att.StagingID == id {
+			m.list = slices.Delete(m.list, i, i+1)
+			m.clampFocus()
+			return true
+		}
+	}
+	return false
+}
+
+// IndexOfID returns the list index for a staging ID, or -1 when absent.
+func (m *Attachments) IndexOfID(id uint64) int {
+	if id == 0 {
+		return -1
+	}
+	for i, att := range m.list {
+		if att.StagingID == id {
+			return i
+		}
+	}
+	return -1
+}
 func (m *Attachments) Reset() {
 	m.list = nil
+	m.deleting = false
+	m.focused = -1
+	m.previewRequest = -1
 	m.ClearHover()
+}
+
+// Deleting reports whether attachment navigation/delete mode is active.
+func (m *Attachments) Deleting() bool { return m.deleting }
+
+// FocusedIndex returns the selected attachment index in navigation mode, or
+// -1 when no attachment is focused.
+func (m *Attachments) FocusedIndex() int {
+	if !m.deleting || m.focused < 0 || m.focused >= len(m.list) {
+		return -1
+	}
+	return m.focused
+}
+
+// FocusedAttachment returns the attachment selected in navigation mode.
+func (m *Attachments) FocusedAttachment() (message.Attachment, bool) {
+	idx := m.FocusedIndex()
+	if idx < 0 {
+		return message.Attachment{}, false
+	}
+	return m.list[idx], true
+}
+
+// ConsumePreviewRequest returns and clears the image index the keyboard
+// asked to preview, or -1 when none was requested.
+func (m *Attachments) ConsumePreviewRequest() int {
+	idx := m.previewRequest
+	m.previewRequest = -1
+	return idx
+}
+
+// clampFocus keeps the selected attachment index inside the current list.
+// Callers handle an empty list by leaving navigation mode.
+func (m *Attachments) clampFocus() {
+	if len(m.list) == 0 {
+		m.deleting = false
+		m.focused = -1
+		return
+	}
+	if m.focused < 0 || m.focused >= len(m.list) {
+		m.focused = max(0, min(m.focused, len(m.list)-1))
+	}
+}
+
+func (m *Attachments) moveFocus(delta int) {
+	if len(m.list) == 0 {
+		return
+	}
+	if m.focused < 0 || m.focused >= len(m.list) {
+		m.focused = 0
+		return
+	}
+	m.focused = (m.focused + delta + len(m.list)) % len(m.list)
+}
+
+func (m *Attachments) removeFocused() {
+	idx := m.focused
+	if idx < 0 || idx >= len(m.list) {
+		return
+	}
+	m.list = slices.Delete(m.list, idx, idx+1)
+	m.focused = min(idx, len(m.list)-1)
+	if len(m.list) == 0 {
+		m.deleting = false
+		m.focused = -1
+	}
 }
 
 // HoveredAttachment returns the attachment whose chip or thumbnail is
@@ -94,21 +219,40 @@ func (m *Attachments) ClearHover() bool {
 func (m *Attachments) Update(msg tea.Msg) bool {
 	switch msg := msg.(type) {
 	case message.Attachment:
-		m.list = append(m.list, msg)
+		m.Add(msg)
 		return true
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, m.keyMap.DeleteMode):
 			if len(m.list) > 0 {
 				m.deleting = true
+				if m.focused < 0 || m.focused >= len(m.list) {
+					m.focused = 0
+				}
 			}
 			return true
 		case m.deleting && key.Matches(msg, m.keyMap.Escape):
 			m.deleting = false
+			m.focused = -1
 			return true
 		case m.deleting && key.Matches(msg, m.keyMap.DeleteAll):
 			m.deleting = false
+			m.focused = -1
 			m.list = nil
+			return true
+		case m.deleting && key.Matches(msg, m.keyMap.Prev):
+			m.moveFocus(-1)
+			return true
+		case m.deleting && key.Matches(msg, m.keyMap.Next):
+			m.moveFocus(1)
+			return true
+		case m.deleting && key.Matches(msg, m.keyMap.Preview):
+			if att, ok := m.FocusedAttachment(); ok && att.IsImage() && len(att.Content) > 0 {
+				m.previewRequest = m.focused
+			}
+			return true
+		case m.deleting && key.Matches(msg, m.keyMap.Remove):
+			m.removeFocused()
 			return true
 		case m.deleting:
 			// Handle digit keys for individual attachment deletion.
@@ -119,6 +263,7 @@ func (m *Attachments) Update(msg tea.Msg) bool {
 					m.list = slices.Delete(m.list, num, num+1)
 				}
 				m.deleting = false
+				m.focused = -1
 			}
 			return true
 		}
@@ -144,6 +289,7 @@ func (m *Attachments) HandleClickAt(x, y int) (removed bool, imageIndex int) {
 	removeIdx, imageIdx := m.renderer.HitTestAt(x, y)
 	if !m.deleting && removeIdx >= 0 && removeIdx < len(m.list) {
 		m.list = slices.Delete(m.list, removeIdx, removeIdx+1)
+		m.clampFocus()
 		return true, -1
 	}
 	if imageIdx >= 0 && imageIdx < len(m.list) {
@@ -156,7 +302,11 @@ func (m *Attachments) HandleClickAt(x, y int) (removed bool, imageIndex int) {
 // decodable payload, and the familiar chip for everything else.
 func (m *Attachments) Render(width int) string {
 	// The editor is interactive, so the remove button is shown.
-	return m.renderer.Render(m.list, m.deleting, true, width)
+	if m.renderer != nil {
+		m.renderer.SetFocused(m.focused)
+		return m.renderer.Render(m.list, m.deleting, true, width)
+	}
+	return ""
 }
 
 // Height reports how many rows the attachment band occupies at the given
@@ -199,7 +349,7 @@ func (m *Attachments) SetImageSupport(support *fimage.ImageSupport) {
 }
 
 func NewRenderer(s styles.AttachmentStyles) *Renderer {
-	return &Renderer{styles: s, attempted: map[string]bool{}, hover: -1}
+	return &Renderer{styles: s, attempted: map[string]bool{}, hover: -1, focused: -1}
 }
 
 // SetStyles updates the renderer styles in place.
@@ -282,6 +432,9 @@ type Renderer struct {
 	// It lives here, next to the layout that resolves it, so hover has a
 	// single source of truth and never changes a chip's click target.
 	hover int
+	// focused is the attachment index selected by keyboard navigation, or
+	// -1 when navigation mode is not active.
+	focused int
 }
 
 // SetHover marks the attachment index as hovered and reports whether that
@@ -300,6 +453,15 @@ func (r *Renderer) SetHover(index int) bool {
 
 // Hovered returns the attachment index under the pointer, or -1.
 func (r *Renderer) Hovered() int { return r.hover }
+
+// SetFocused marks the attachment index selected by keyboard navigation, or
+// -1 when none is selected. It only affects styling, never geometry.
+func (r *Renderer) SetFocused(index int) {
+	if index < 0 {
+		index = -1
+	}
+	r.focused = index
+}
 
 // AttachmentAt resolves the attachment whose chip or thumbnail contains
 // (x, y) within the band, or -1 when the cell is empty or the "more" hint.
@@ -640,7 +802,15 @@ func (r *Renderer) chip(att message.Attachment, index int, deleting, showRemove 
 	if !showRemove {
 		nameStyle = nameStyle.MarginRight(1)
 	}
-	if r.hover == index {
+	switch {
+	case r.focused == index:
+		// Focused uses a stronger chip style but keeps the same frame so
+		// keyboard navigation never shifts the band.
+		nameStyle = r.styles.Focused
+		if !showRemove {
+			nameStyle = nameStyle.MarginRight(1)
+		}
+	case r.hover == index:
 		// Underline reuses the chip's own style: it marks the target
 		// without changing its geometry, so hover never shifts the band.
 		nameStyle = nameStyle.Underline(true)

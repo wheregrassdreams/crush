@@ -234,6 +234,9 @@ func (m *UI) composerAttachmentsPress(e mouse.Event) tea.Cmd {
 		m.attachments.ClearHover()
 		m.attachmentsHoverSet = false
 		m.changeAttachments(func() bool { return true })
+		if tokenCmd := m.syncComposerImageTokensAfterAttachmentChange(); tokenCmd != nil {
+			cmd = tea.Batch(cmd, tokenCmd)
+		}
 	case imageIndex >= 0:
 		cmd = tea.Batch(cmd, m.openComposerImagePreview(imageIndex))
 	}

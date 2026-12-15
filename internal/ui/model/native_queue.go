@@ -49,6 +49,7 @@ type steerPromptResultMsg struct {
 	itemID      string
 	content     string
 	attachments []message.Attachment
+	imageTokens map[uint64]string
 	items       []workspace.QueueItem
 	available   bool
 	err         error
@@ -937,6 +938,9 @@ func (m *UI) applySteerPromptResult(msg steerPromptResultMsg) tea.Cmd {
 					return true
 				})
 			}
+			if len(msg.attachments) > 0 || msg.content != "" {
+				m.restoreComposerImageTokens(msg.imageTokens)
+			}
 			if cmd := m.handleTextareaHeightChange(prevHeight); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -1055,10 +1059,7 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 		return util.ReportWarn("No turn is in flight to steer.")
 	}
 	content := strings.TrimSpace(m.textarea.Value())
-	var attachments []message.Attachment
-	if m.attachments != nil {
-		attachments = append([]message.Attachment(nil), m.attachments.List()...)
-	}
+	attachments := m.orderedComposerImageAttachments(content)
 	if content == "" && len(attachments) == 0 {
 		return util.ReportInfo("Type a prompt to steer first.")
 	}
@@ -1068,6 +1069,7 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
+	imageTokens := m.composerImageTokenSnapshot()
 	prevHeight := m.textarea.Height()
 	if cmd := m.resetComposerDraft(prevHeight, true); cmd != nil {
 		cmds = append(cmds, cmd)
@@ -1086,6 +1088,7 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 				itemID:      res.ItemID,
 				content:     content,
 				attachments: ownedAttachments,
+				imageTokens: imageTokens,
 				available:   host.QueueAvailable(),
 				err:         err,
 			}
@@ -1100,6 +1103,7 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 				sessionID:   sessionID,
 				content:     content,
 				attachments: ownedAttachments,
+				imageTokens: imageTokens,
 				err:         err,
 			}
 			if err == nil {

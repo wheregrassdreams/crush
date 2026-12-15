@@ -7,6 +7,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -639,4 +641,78 @@ func TestHoveredAttachmentTracksChipAndClears(t *testing.T) {
 	require.True(t, m.ClearHover())
 	_, ok = m.HoveredAttachment()
 	require.False(t, ok, "leaving the band clears the hovered attachment")
+}
+
+func trayKeymap() Keymap {
+	return Keymap{
+		DeleteMode: key.NewBinding(key.WithKeys("ctrl+r")),
+		DeleteAll:  key.NewBinding(key.WithKeys("r")),
+		Prev:       key.NewBinding(key.WithKeys("left", "h", "shift+tab")),
+		Next:       key.NewBinding(key.WithKeys("right", "l", "tab")),
+		Preview:    key.NewBinding(key.WithKeys("enter", "p")),
+		Remove:     key.NewBinding(key.WithKeys("backspace", "delete")),
+		Escape:     key.NewBinding(key.WithKeys("esc")),
+	}
+}
+
+func TestAttachmentsKeyboardNavigationPreviewAndRemove(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRenderer()
+	m := New(r, trayKeymap())
+	m.list = []message.Attachment{
+		{FileName: "one.png", MimeType: "image/png", Content: []byte("x")},
+		{FileName: "notes.txt", MimeType: "text/plain"},
+	}
+
+	// Enter navigation mode at the first attachment.
+	require.True(t, m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}))
+	require.True(t, m.Deleting())
+	require.Equal(t, 0, m.FocusedIndex())
+
+	// Move right and wrap; Enter requests preview only for an image.
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyRight}))
+	require.Equal(t, 1, m.FocusedIndex())
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	require.Equal(t, -1, m.ConsumePreviewRequest(), "non-image attachment has no preview")
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyRight}))
+	require.Equal(t, 0, m.FocusedIndex(), "navigation wraps")
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	require.Equal(t, 0, m.ConsumePreviewRequest())
+	require.Equal(t, -1, m.ConsumePreviewRequest(), "preview request is consumed once")
+
+	// Focus styling changes the chip but not its geometry.
+	unfocused := New(r, trayKeymap())
+	unfocused.list = m.list
+	idleOut := unfocused.Render(120)
+	focusedOut := m.Render(120)
+	require.Equal(t, lipgloss.Width(idleOut), lipgloss.Width(focusedOut))
+	require.NotEqual(t, idleOut, focusedOut)
+
+	// Backspace removes the focused attachment and keeps navigation active.
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace}))
+	require.Len(t, m.list, 1)
+	require.Equal(t, "notes.txt", m.list[0].FileName)
+	require.True(t, m.Deleting())
+	require.Equal(t, 0, m.FocusedIndex())
+
+	// Escape exits navigation mode and clears focus.
+	require.True(t, m.Update(tea.KeyPressMsg{Code: tea.KeyEscape}))
+	require.False(t, m.Deleting())
+	require.Equal(t, -1, m.FocusedIndex())
+}
+
+func TestAttachmentsKeyboardDigitsStillDeleteByIndex(t *testing.T) {
+	t.Parallel()
+
+	m := New(newTestRenderer(), trayKeymap())
+	m.list = []message.Attachment{
+		{FileName: "one.txt"},
+		{FileName: "two.txt"},
+	}
+	require.True(t, m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}))
+	require.True(t, m.Update(tea.KeyPressMsg{Code: '1', Text: "1"}))
+	require.False(t, m.Deleting())
+	require.Len(t, m.list, 1)
+	require.Equal(t, "one.txt", m.list[0].FileName)
 }
