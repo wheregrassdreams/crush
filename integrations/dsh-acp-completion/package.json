@@ -17,14 +17,15 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "test/smoke.mjs"
+    "test/smoke.mjs",
+    "test/p2.mjs"
   ],
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.5 <0.3.0"
   },
   "scripts": {
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs && node test/p2.mjs"
   },
   "dsh": {
     "bundle": {

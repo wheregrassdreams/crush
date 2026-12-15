@@ -215,3 +215,32 @@ Details:
   services would need those assertions relaxed to typed
   `FEATURE_UNAVAILABLE` checks. The user's real profile/provider
   configuration was intentionally not exercised.
+
+## P2 update (goals + queue/steer read-only, 2026-12-15)
+
+Re-ran the isolated e2e against the P2 branch in `/tmp/crush-plugin-p2`
+with Node `v22.22.2` and
+`/nix/store/za6gf39bfiiirmflav2sd8qiz7q1x5jm-dsh-0.2.2-rc.5/bin/dsh`,
+using the same temp `HOME`/`DSH_HOME`/XDG/runtime isolation and no model
+request:
+
+```sh
+DSH_BIN=/nix/store/za6gf39bfiiirmflav2sd8qiz7q1x5jm-dsh-0.2.2-rc.5/bin/dsh \
+  /nix/store/qbj1w0y8ilv183jhdv2ws6dfhzph680p-nodejs-22.22.2/bin/node \
+  integrations/dsh-acp-completion/test/e2e-real-dsh.mjs
+```
+
+Observed PASS lines include: 12 ready features with 10
+`servicesAvailable: true` (goals methods `goals.get`/`goals.control`/
+`goals/update`/`goals/activation`; queue methods `queue.list`/
+`queue.submit`/`queue.update`/`queue.clear`/`queue.updated`), 11 subscribed
+channels (adding `goals` and `queue`), rejection of unknown channel
+`bogus`, `goals.get` returning `{sessionId, goal: null}` for a fresh live
+session, invalid `goals.control` action rejected with `-32602`, `queue.list`
+returning the empty snapshot `{sessionId, running: false, nextTurn: [],
+nextStep: [], items: []}`, and `queue.update` of a missing item returning
+`-32005` with `data.code = "QUEUE_ITEM_NOT_FOUND"`. Clean shutdown,
+discovery/socket removal, ACP stdout purity, and empty stderr still passed.
+Goal/queue mutations and model-driven paths remain covered only by the mock
+tests (`test/p2.mjs`) so this run does not wake a model turn or mutate the
+isolated profile sessions; no `~/.dsh` files were touched.

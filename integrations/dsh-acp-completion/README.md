@@ -6,14 +6,16 @@ Host-only DSH bundle for the ACP-completion sideband described in
 The plugin listens on a loopback Unix domain socket (or `127.0.0.1` TCP
 fallback), authenticates clients with a bearer token, performs the protocol
 version/feature-manifest handshake, forwards live assistant-stream frames and
-durable session events, and implements the P0 and P1 feature batches: commands,
-user questions/plan review, permission presets + observe-only approval
-metadata, jobs read/control foundation, subagents, compaction, session
-metadata/title/rename/list/transcript, and basic snapshot resync. It writes
-nothing to stdout: the `acp` profile reserves stdout for ACP frames. It uses
-only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
+durable session events, and implements the P0, P1, and P2 feature batches:
+commands, user questions/plan review, permission presets + observe-only
+approval metadata, jobs read/control foundation, subagents, compaction, session
+metadata/title/rename/list/transcript, basic snapshot resync, goals
+(state/control/notifications), and queue/steer (list/submit/update/clear +
+notifications). It writes nothing to stdout: the `acp` profile reserves stdout
+for ACP frames. It uses only Node built-ins (no dependencies, no
+`@deepseek-ai/*` imports).
 
-## Status: P0 + P1 features implemented; mock smoke test + isolated real-DSH e2e
+## Status: P0 + P1 + P2 goals/queue implemented; mock tests + isolated real-DSH e2e
 
 - **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
   Unix socket and TCP fallback, bearer-token rejection, protocol-version
@@ -48,22 +50,39 @@ only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
     `sessions.rename`, `sessions.transcript` log/surface paging, and
     `sessions/updated` title/lifecycle/status/error/flush notifications;
   - resync: `resync` snapshot (subagents/compaction/session-meta/cursors/limits)
-    and `session/resync` per-session snapshot with `afterSeq`.
+    and `session/resync` per-session snapshot with `afterSeq`;
+
+  and P2 features (`test/p2.mjs`):
+  - goals: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/
+    `complete`/`block`/`clear`/`disarm` with CAS `GoalRef`), `goals/update`
+    full-`GoalView` notifications deduped across durable `goal/change`,
+    `goal/changed`, and `goal/activation-changed`, `goals/activation`,
+    projection fallback, typed `GOAL_*` error mapping, `/goal` via
+    `commands.execute`, and absent-service `FEATURE_UNAVAILABLE`;
+  - queue/steer: `queue.list`, `queue.submit` queue/steer with explicit frozen
+    DSH `UserMessage` and request-id idempotency, image admission + model
+    capability check, `$/cancel_request` abort, `queue.update`
+    edit/remove/steer with steer-unavailable checks, `queue.clear`/`queue.cancel`,
+    `queue/updated` deduped snapshots from durable `agent/inbox/spliced` and
+    live `agent/inbox/inserted|claimed|discarded`, typed errors, and absent
+    agents/attachments `FEATURE_UNAVAILABLE`;
+  - listener/socket/discovery cleanup and zero stdout bytes across all P2
+    scenarios.
 - **Verified against a real DSH process (isolated e2e, no model request):**
   `test/e2e-real-dsh.mjs` runs against DSH `0.2.2-rc.5` with temp
   `HOME`/`DSH_HOME`/XDG dirs and verifies Cordis loader mounting plus
   `inject: [acpAppStartup]` gating; discovery/socket permissions and bearer
-  auth; the ten-feature ready manifest (`streaming`, `session-events`,
+  auth; the twelve-feature ready manifest (`streaming`, `session-events`,
   `resync`, `commands`, `user-questions`, `permissions`, `subagents`,
-  `compaction`, `sessions`, `jobs`) with all eight service-backed features
-  reporting `servicesAvailable: true`, plus planned `goals`/`queue`;
-  subscription to all nine implemented channels and rejection of planned
-  channels; ACP `session/new`/`session/close`; live `session/event`,
-  `permissions/changed`, and `sessions/updated` notifications; commands,
-  permissions, and jobs reads; P1 `sessions.list`/`metadata`/detail/
-  transcript (log + surface)/rename and title notifications;
-  no-compaction `compaction.summary`; empty `subagents.list`; and
-  `resync`/`session/resync` snapshots with limits. See
+  `compaction`, `goals`, `sessions`, `queue`, `jobs`) with all ten
+  service-backed features reporting `servicesAvailable: true`; subscription to
+  all eleven implemented channels; ACP `session/new`/`session/close`; live
+  `session/event`, `permissions/changed`, and `sessions/updated`
+  notifications; commands, permissions, jobs, read-only `goals.get` /
+  `queue.list`, and a typed missing queue item error; P1
+  `sessions.list`/`metadata`/detail/transcript (log + surface)/rename and
+  title notifications; no-compaction `compaction.summary`; empty
+  `subagents.list`; and `resync`/`session/resync` snapshots with limits. See
   [`docs/DSH_ACP_SIDEBAND_E2E.md`](../../docs/DSH_ACP_SIDEBAND_E2E.md) for
   the full run report.
 - **Still not exercised in real DSH (model/turn-driven paths):** live
@@ -72,15 +91,21 @@ only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
   compaction start/summary/end/prune and live `llm/stream` summary chunks,
   approval waterfall ordering with `dsh-acp`, interactive
   `userQuestions/request`/answer flow, active background `jobs` lifecycle,
-  successful `permissions.set`, matched/abortable `commands.execute`,
-  cold/persisted `sessionQuery` reads, and TCP fallback on a real DSH
-  process (TCP is covered by the mock smoke test). Those payload shapes
-  come from the installed DSH `0.2.2-rc.5` sources and the mock smoke test.
-- **Planned (advertised as `planned` in the handshake):** goals, queue/steer,
-  and session fork/cancel/rewind. Full journal replay and active
+  successful `permissions.set`, matched/abortable `commands.execute`, goal
+  mutations/arming (`goals.control`/`/goal`), queue submit/update/clear and
+  image admission (`queue.*`), cold/persisted `sessionQuery` reads, and TCP
+  fallback on a real DSH process (TCP and all P2 mutations are covered by the
+  mock tests). Those payload shapes come from the installed DSH `0.2.2-rc.5`
+  sources and the mock tests. Goal mutations are intentionally not e2e-mutated
+  without a model/provider because arming a goal can wake the goal-round
+  driver.
+- **Planned (advertised as `planned` in the handshake):** none currently; goals
+  and queue/steer are `ready`, while session fork/cancel/rewind remain
+  unimplemented and are not advertised. Full journal replay and active
   assistant-stream resync baseline are not included (basic snapshot only);
   `session/list` pagination and message-aligned transcript paging are not yet
-  implemented.
+  implemented. Queue is live-Agent only (no cold resume, empty continuation
+  prompts, or file-receipt parts).
 
 ## Files
 
@@ -89,7 +114,8 @@ only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
 | `package.json` | Bundle manifest (`dsh.bundle.patch`, ESM entry, locale/icon exports, `engines.dsh`). |
 | `cordis.patch.yml` | Inserts `acp-completion-sideband` with `inject: [acpAppStartup]`; does not touch `acp`. |
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
-| `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx. |
+| `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx (P0/P1). |
+| `test/p2.mjs` | Dependency-free Node 22 P2 test for goals and queue/steer with a mock ctx. |
 | `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access). |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
 | `icon.svg` | Original icon. |
@@ -170,20 +196,23 @@ never reads or writes `~/.dsh`, and does not start DSH):
 
 ```sh
 node integrations/dsh-acp-completion/test/smoke.mjs
+node integrations/dsh-acp-completion/test/p2.mjs
 # or: cd integrations/dsh-acp-completion && npm test
 ```
 
-The script applies the plugin to a mock ctx, reads the discovery file, and
-checks authentication, handshake features, ping/features, subscription
+The scripts apply the plugin to a mock ctx, read the discovery file, and
+check authentication, handshake features, ping/features, subscription
 filtering, every mapped streaming delta kind, committed end reconciliation,
 durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
-stdout silence, socket/listener cleanup, and the P0/P1 feature matrices
+stdout silence, socket/listener cleanup, and the P0/P1/P2 feature matrices
 (commands, user questions, permissions/approval metadata, jobs, subagents,
-compaction, sessions metadata/title/rename/transcript, resync, and typed
-unavailable errors when services are absent). A successful run prints:
+compaction, sessions metadata/title/rename/transcript, resync, goals,
+queue/steer, and typed unavailable errors when services are absent). Successful
+runs print:
 
 ```text
 dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)
+dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)
 ```
 
 The mock does not exercise Cordis loader row activation or real DSH event

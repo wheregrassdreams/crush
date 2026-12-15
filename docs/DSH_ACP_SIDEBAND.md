@@ -1,13 +1,14 @@
 # DSH ACP-completion sideband
 
-Status: **protocol contract + plugin P0/P1 feature batches + Crush client**.
-This branch delivers the DSH-side plugin with P0 (commands, user questions,
-permission presets + approval metadata, jobs read/control foundation) and the
-first P1 feature groups (subagents, compaction, session
-metadata/title/rename/list/transcript, basic snapshot resync), plus the
-protocol contract, the Crush (Go) sideband client (`internal/sideband`) and
-its ACP workspace integration. ACP remains authoritative for sessions, tools,
-permissions, config and committed assistant content.
+Status: **protocol contract + plugin P0/P1/P2 goals & queue feature batches +
+Crush client**. This branch delivers the DSH-side plugin with P0 (commands,
+user questions, permission presets + approval metadata, jobs read/control
+foundation), P1 (subagents, compaction, session metadata/title/rename/list/
+transcript, basic snapshot resync), P2 (goals state/control/notifications and
+queue/steer list/submit/update/clear/notifications), the protocol contract,
+the Crush (Go) sideband client (`internal/sideband`) and its ACP workspace
+integration. ACP remains authoritative for sessions, tools, permissions,
+config and committed assistant content.
 
 Installed DSH basis: **0.2.2-rc.5** (`@deepseek-ai/dsh`), profile `acp`
 bundles `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-acp-app`. Facts below were
@@ -29,8 +30,10 @@ What is verified vs pending:
 | Compaction (`compaction/update`, `compaction/summaryChunk`, `compaction.summary`) | Implemented ready; durable compaction events are always folded from `session/event` (silent when no compaction exists). Live `compaction/summaryChunk` requires `llm/stream` purpose `compaction` with an active transaction. `compaction.summary` is cold-safe through `sessions`/`sessionQuery`; `ctx.compaction` itself is optional for observation. |
 | Sessions metadata/title/rename/list/transcript (`sessions.list`, `sessions.metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated`, plus `session/*` aliases) | Implemented ready for metadata/title/rename/list/transcript replay; `session/fork`, `session/cancel` and rewind remain **planned**. |
 | Resync (`resync`, `session/resync`) | Implemented **basic snapshot** resync (current session metadata, subagent state, compaction snapshots, cursors). Full journal resume and active assistant-stream baseline are **not** included; result `limits` states this. |
-| Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, questions/approvals, jobs) remain unexercised. |
-| Goals, queue/steer, session fork/cancel/rewind | Contract defined below; **not implemented** and advertised as `"state": "planned"` (fork/cancel methods are no longer advertised under the ready `sessions` feature). |
+| Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
+| Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
+| Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
+| Goals, queue/steer, session fork/cancel/rewind | Goals and queue/steer are **implemented ready** (§7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
 
 ---
 
@@ -77,10 +80,14 @@ gated on `acpAppStartup` so it exists only in an accepted ACP process.
    loader-level start gate, not a plugin-module service dependency.
 4. All resources (server, sockets, subscriptions, discovery file) are owned by
    one `ctx.effect` and released on plugin unload/process shutdown.
-5. The scaffold is dependency-free: Node built-ins only, no `@deepseek-ai/*`
-   imports. Features that later need DSH value helpers (for example creating
-   `UserMessage` values for queue/steer) will either declare explicit peer
-   imports or reuse a Host service; that decision is deferred.
+5. The plugin remains dependency-free: Node built-ins only, no
+   `@deepseek-ai/*` imports, even for queue/steer or goals. Queue submission
+   constructs and freezes a plain DSH `UserMessage` shape
+   (`id`/`role`/`content`/`source`) and passes it to `agent.followup`/
+   `agent.steer`; goals/deques use the mounted Host services via `ctx.get`.
+   If a future action needs a DSH value helper not reproducible from public
+   shapes, prefer a Host service or declare an explicit peer dependency and
+   retest.
 
 ---
 
@@ -109,6 +116,9 @@ dsh --profile acp process
 │     • ctx.on('agent/created'|'disposed'|'status'|'error')    │
 │     • ctx.on('session/created'|'disposed'|'flush')           │
 │     • ctx.on('llm/stream') compaction summary chunk observer │
+│     • ctx.on('goal/changed'|'goal/activation-changed')        │
+│     • durable session/event goal/change + agent/inbox/spliced │
+│     • ctx.on('agent/inbox/inserted'|'claimed'|'discarded')    │
 │     • ctx.jobs.events.subscribe(...) -> jobs/event           │
 │     • ctx.get(...) optional services for ready/planned features │
 └───────────────────────────────────────────────────────────────┘
@@ -322,15 +332,22 @@ stable DSH-domain `code` and details object for programmatic handling.
 | `-32006` | Cancelled | Request cancelled via `$/cancel_request` or aborted signal. |
 | `-32007` | Conflict / busy | Busy state, invalid transition, steer unavailable, existing goal. |
 
-Stable `error.data.code` values used by the implemented P0/P1 handlers include
-`FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
+Stable `error.data.code` values used by the implemented P0/P1/P2 handlers
+include `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
 `SESSION_TITLE_INVALID`, `SUBAGENT_NOT_FOUND`, `INVALID_PARAMS`,
 `UNKNOWN_PRESET`, `BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`,
 `COMMAND_FAILED`, `CANCELLED`, `subagent/not-resumable`,
 `subagent/delivery-unavailable`, `subagent/unauthorized`,
-`subagent/attachment-invalid`, `subagent/invalid-time-zone`, and DSH job codes
-(`JOB_NOT_FOUND`, `JOB_FOREIGN_SESSION`, `JOB_LIMIT_REACHED`, …). Error
-`message` values are safe DSH messages; stack traces and tokens are never
+`subagent/attachment-invalid`, `subagent/invalid-time-zone`, DSH job codes
+(`JOB_NOT_FOUND`, `JOB_FOREIGN_SESSION`, `JOB_LIMIT_REACHED`, …), goal codes
+(`GOAL_AGENT_NOT_LIVE`, `GOAL_NOT_FOUND`, `GOAL_ALREADY_EXISTS`,
+`GOAL_STALE_REVISION`, `GOAL_INVALID_OBJECTIVE`, `GOAL_INVALID_MAX_ROUNDS`,
+`GOAL_INVALID_BLOCK_REASON`, `GOAL_INVALID_EDIT`,
+`GOAL_INVALID_TRANSITION`), and queue codes (`QUEUE_ITEM_NOT_FOUND`,
+`STEER_UNAVAILABLE`, `QUEUE_EDIT_NON_TEXT`, `CONTINUATION_UNSUPPORTED`,
+`UNSUPPORTED_CONTENT_PART`, `SUBAGENT_OWNED`, `SESSION_INVALID_TIME_ZONE`,
+`ATTACHMENT_INVALID`, `INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`).
+Error `message` values are safe DSH messages; stack traces and tokens are never
 included.
 
 `$/cancel_request` notification:
@@ -340,9 +357,11 @@ included.
 ```
 
 cancels the in-flight client request whose `id` is `17` for AbortSignal-backed
-operations. Currently `commands.execute` is abortable: its DSH `signal` aborts
-and the request settles with `-32006` (`data.code = "CANCELLED"`). The
-connection also aborts its in-flight abortable requests when it closes.
+operations. Currently `commands.execute`, `subagents.prompt`, and
+`queue.submit` are abortable: the DSH `signal` aborts (or, for queue image
+admission, the pending admission is abandoned) and the request settles with
+`-32006` (`data.code = "CANCELLED"`). The connection also aborts its in-flight
+abortable requests when it closes.
 
 ### 3.5 Core RPC methods (implemented)
 
@@ -380,11 +399,12 @@ Other than `initialize`, all require an authenticated connection.
   `"permissions"` (`permissions/catalog-changed`, `permissions/changed`,
   `approval/request`), `"jobs"` (`jobs/event`), `"subagents"`
   (`subagents/update`), `"compaction"` (`compaction/update`,
-  `compaction/summaryChunk`), and `"session-meta"` (`sessions/updated`).
-  Default is `["stream", "session"]`; clients must subscribe to the other
-  channels to receive their notifications or to answer user questions.
-  Remaining planned channels (`"goals"`, `"queue"`) are rejected with `-32602`
-  and `data.supported` until implemented.
+  `compaction/summaryChunk`), `"session-meta"` (`sessions/updated`),
+  `"goals"` (`goals/update`, `goals/activation`), and `"queue"`
+  (`queue/updated`). Default is `["stream", "session"]`; clients must
+  subscribe to the other channels to receive their notifications or to answer
+  user questions. Unknown channel names are rejected with `-32602` and
+  `data.supported`.
 - `cursors`: best-effort live `session.seq` watermark for subscribed live
   sessions read through optional `ctx.get('sessions')`; it is advisory, not a
   history snapshot. Use `resync` / `session/resync` for snapshot catch-up
@@ -654,6 +674,11 @@ Result:
   client renders. Deduplicate any racing durable `session/event` by `seq`
   against `cursor`; discard live `assistant/stream` drafts and wait for the
   next `start` frame. Do not assume undelivered notifications were replayed.
+  Goals and queue are also snapshot-reconciled on reconnect through
+  `goals.get {sessionId}` and `queue.list {sessionId}` (neither is part of the
+  `resync` channel set); clients should treat those reads as read-only
+  snapshots and keep folding `goal/change` / `agent/inbox/spliced` durable
+  events afterward.
 
 ---
 
@@ -729,29 +754,31 @@ they prefer folding `session/event` themselves.
 Each subsection states the feature name used in the manifest, its phase, and
 concrete JSON-RPC methods/notifications. The P0 groups (§7.1 commands, §7.2
 user questions, §7.3 permissions/approval metadata), the jobs foundation
-(§7.8), and the implemented P1 groups (§7.4 subagents, §7.5 compaction,
-§7.6 session metadata/title/rename/list/transcript, §5.4 basic resync) are
-**ready** and implemented. Queue/steer (§7.7), goals, and session
-fork/cancel/rewind remain **planned**. All requests that require a DSH
-service return `-32003` with
+(§7.8), the implemented P1 groups (§7.4 subagents, §7.5 compaction, §7.6
+session metadata/title/rename/list/transcript, §5.4 basic resync), and the P2
+groups (§7.7 queue/steer, §7.9 goals) are **ready** and implemented. Session
+fork/cancel/rewind remain **planned**. All requests that require a DSH service
+return `-32003` with
 `data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }` when that
 service is not mounted.
 
 **Method naming and aliases.** Canonical request methods use dotted names
 (`commands.list`, `permissions.catalog`, `jobs.list`, `subagents.list`,
-`sessions.metadata`, …) and notification names use the slash/camel forms
-shown below. For compatibility with the earlier scaffold contract, the slash
-RPC aliases `commands/list`, `commands/execute`, `permissions/catalog`,
-`permissions/current`, `permissions/set`, `jobs/list`, `jobs/status`,
-`jobs/output`, `jobs/kill`, `user-questions/answer`, `user-questions/cancel`,
-`subagents/list`, `subagents/transcript`, `subagents/prompt`,
-`subagents/interrupt`, `compaction/summary`, `sessions/list`,
-`sessions/metadata`, `sessions/rename`, `sessions/transcript`, and the
-singular `session/list`, `session/metadata`, `session/rename`,
-`session/transcript` aliases are also accepted. `sessions.resync` and
-`sessions/resync` alias `session/resync`. New clients should use the canonical
-names advertised in the manifest; aliases may be removed in a future protocol
-bump.
+`sessions.metadata`, `goals.get`, `goals.control`, `queue.list`, …) and
+notification names use the slash/camel forms shown below. For compatibility
+with the earlier scaffold contract, the slash RPC aliases `commands/list`,
+`commands/execute`, `permissions/catalog`, `permissions/current`,
+`permissions/set`, `jobs/list`, `jobs/status`, `jobs/output`, `jobs/kill`,
+`user-questions/answer`, `user-questions/cancel`, `subagents/list`,
+`subagents/transcript`, `subagents/prompt`, `subagents/interrupt`,
+`compaction/summary`, `sessions/list`, `sessions/metadata`,
+`sessions/rename`, `sessions/transcript`, `goals/get`, `goals/state`,
+`goals/control`, `queue/list`, `queue/submit`, `queue/update`, `queue/clear`,
+`queue/cancel`, and the singular `session/list`, `session/metadata`,
+`session/rename`, `session/transcript` aliases are also accepted.
+`sessions.resync` and `sessions/resync` alias `session/resync`. New clients
+should use the canonical names advertised in the manifest; aliases may be
+removed in a future protocol bump.
 
 ### 7.1 Commands (`commands`, P0, ready)
 
@@ -1844,15 +1871,24 @@ mapped from `session/created`, `session/disposed`, `agent/created`,
   never delays or vetoes the awaited DSH flush); `kind: "flushed"` reports the
   current cursor. No synthetic disposable/rename notifications are fabricated.
 
-### 7.7 Queue and steer (`queue`, P1, planned)
+### 7.7 Queue and steer (`queue`, P2, ready)
 
-DSH pieces: `agent.followup(message)` / `agent.steer(message)` /
-`agent.inbox` (`nextTurn`, `nextStep`, `append`, `prepend`, `replace`,
-`remove`, `clear`), durable `agent/inbox/spliced`, live events
-`agent/inbox/inserted` / `claimed` / `discarded`, and Host session-controller
-prompt/updateQueue semantics.
+DSH pieces used (0.2.2-rc.5): live Agent `agent.inbox` (`nextTurn`, `nextStep`,
+`replace(messageId, newMessage)`, `remove(messageId)`, `clear()`, `splice`),
+`agent.followup(message)`, `agent.steer(message)`, `agent.status`, optional
+`ctx.attachments.admitPromptContent(parts)` for images, optional
+`ctx.fileUploads.retirePrompt(agent, requestId)` on remove, optional
+`ctx.llm.resolveModelInfo(provider, model)` for image capability checks,
+durable session event `agent/inbox/spliced` (`{target, start, removedCount?,
+inserted, outcome?}`), and live Cordis events `agent/inbox/inserted` /
+`claimed` / `discarded` (`{agent, message, turn?}`). Manifest:
+`state: "ready"`, `services: ["agents", "attachments"]`, methods `queue.list`,
+`queue.submit`, `queue.update`, `queue.clear`, `queue/updated`. The manifest's
+`servicesAvailable` requires both `agents` and `attachments` to resolve; text
+queue operations work without `attachments`, and image submission returns
+`-32003` with `services: ["attachments"]`.
 
-Prompt content parts (same as DSH `PromptContentPart`):
+Prompt content parts (DSH `PromptContentPart` union):
 
 ```json
 { "type": "text", "text": "Also fix the lint errors." }
@@ -1862,33 +1898,71 @@ Prompt content parts (same as DSH `PromptContentPart`):
 { "type": "image", "mediaType": "image/png", "data": "<base64>", "name": "shot.png" }
 ```
 
-Queue item (matches DSH `SessionState.queue` item):
+`content` may be an array of these parts or a string shorthand (treated as one
+text part). A `file` receipt part is rejected with `-32602`
+(`UNSUPPORTED_CONTENT_PART`); unknown parts are rejected the same way. Parts
+must include non-whitespace text or an image. Image parts are admitted through
+`ctx.attachments.admitPromptContent()` before the message is created, producing
+durable DSH `ImageBlock` content `{ "type": "image", "attachment": { ... } }`.
+If `ctx.llm.resolveModelInfo` is available, the current model's
+`inputModalities` is checked first; a text-only model returns `-32602` with
+`data.code = "MODEL_DOES_NOT_SUPPORT_IMAGES"`.
+
+Normalized **QueuedItem**:
 
 ```json
 {
-  "id": "msg_...",
+  "id": "msg_uuid",
   "placement": "queued",
+  "mode": "queue",
   "rpcId": "req-1",
-  "content": [{ "type": "text", "text": "Also fix the lint errors." }]
+  "ordinal": 0,
+  "createdAt": 1760000000000,
+  "content": [{ "type": "text", "text": "Also fix the lint errors." }],
+  "summary": {
+    "text": "Also fix the lint errors.",
+    "attachments": [],
+    "blockTypes": ["text"]
+  }
 }
 ```
 
-Placement mapping from DSH: `nextTurn` messages are `"queued"`; `nextStep`
-messages with `source.kind === "user"` are `"steering"`; other `nextStep`
-messages (injected context) are `"context"`.
+- `placement` maps DSH inbox state: `nextTurn` -> `"queued"`; `nextStep` with
+  `source.kind === "user"` -> `"steering"`; other `nextStep` messages
+  (injected context) -> `"context"`.
+- `mode` is the derived convenience value: `"queued" -> "queue"`,
+  `"steering" -> "steer"`, `"context" -> "context"`.
+- `rpcId` is present when the message source is a user prompt with `rpcId`.
+- `ordinal` is zero-based in delivery order (`nextTurn` items first, then
+  `nextStep` items).
+- `createdAt` is the observation timestamp of the durable
+  `agent/inbox/spliced` insertion (`event.time`) or live insertion time; it is
+  omitted when neither the session log nor live events exposed the insertion
+  time (DSH `UserMessage` itself carries no timestamp).
+- `content` is the detached message content array. `summary.text` concatenates
+  text blocks; `summary.attachments` lists image/file metadata (`type`,
+  `attachmentId?`, `mediaType?`, `name?`, `bytes?`, `width?`, `height?`)
+  without image bytes; `summary.blockTypes` lists block types in order.
 
-**`queue/list`** — request `{ "sessionId": "session-a" }`. Result:
+**`queue.list`** (`queue/list` alias) — request `{ "sessionId": "session-a" }`.
+Requires a live Agent (`ctx.agents.get`); result is a `QueueSnapshot`:
 
 ```json
 {
   "sessionId": "session-a",
-  "queue": { "nextTurn": [QueuedItem, ...], "nextStep": [QueuedItem, ...] }
+  "running": false,
+  "nextTurn": [QueuedItem, ...],
+  "nextStep": [QueuedItem, ...],
+  "items": [QueuedItem, ...]
 }
 ```
 
-Requires live Agent; missing -> `-32005` (`SESSION_NOT_LIVE`).
+`items` is `[...nextTurn, ...nextStep]` in delivery order. A missing/non-live
+session returns `-32005` (`SESSION_NOT_LIVE`); missing `ctx.agents` returns
+`-32003` (`FEATURE_UNAVAILABLE`, `services: ["agents"]`).
 
-**`queue/submit`** — request:
+**`queue.submit`** (`queue/submit` alias; abortable via `$/cancel_request`) —
+request:
 
 ```json
 {
@@ -1900,25 +1974,49 @@ Requires live Agent; missing -> `-32005` (`SESSION_NOT_LIVE`).
 }
 ```
 
-Result: `{ "accepted": true }`. Semantics mirror the DSH session controller
-prompt endpoint:
+`mode` defaults to `"queue"` and must be `"queue"` or `"steer"`. The handler
+constructs an immutable DSH `UserMessage`
+`{ id: randomUUID(), role: "user", content, source: { kind: "user", rpcId,
+clientTimeZone? } }` and calls `agent.followup(message)` for `"queue"` or
+`agent.steer(message)` for `"steer"`. `requestId` is optional; when omitted the
+sideband generates `sideband-<base36-time>-<hex>`. `clientTimeZone` is
+canonicalized with the same UTC / IANA `Area/Location` rules as DSH
+`canonicalClientTimeZone`; invalid values return `-32602`
+(`SESSION_INVALID_TIME_ZONE`). `requestId` is idempotent: a retry whose
+`rpcId` already appears in local tracking, durable `agent/inbox/spliced`
+insertions, or `user/message` records returns the existing `itemId` with
+`"duplicate": true` without re-enqueueing.
 
-- `mode: "queue"` -> `agent.followup(message)`; `mode: "steer"` ->
-  `agent.steer(message)`. `requestId` identifies the accepted message (source
-  `{ kind: "user", rpcId: requestId, clientTimeZone? }`); the durable
-  `user/message` / `agent/inbox/spliced` records follow.
-- Content must contain non-whitespace text or an attachment. An empty
-  `content: []` with `mode: "queue"` is only valid as a continuation of an
-  eligible failed idle Session (same rule as the Host session controller);
-  otherwise `-32602`. Image parts are admitted/persisted by the Host
-  attachment store before delivery. Invalid `clientTimeZone` ->
-  `-32602` (`SESSION_INVALID_TIME_ZONE`); non-live Session -> `-32005`; busy
-  admission refusal -> `-32007`.
-
-**`queue/update`** — request:
+Result:
 
 ```json
-{ "sessionId": "session-a", "itemId": "msg_...", "action": { "kind": "edit", "content": [{ "type": "text", "text": "Revised." }] } }
+{
+  "accepted": true,
+  "sessionId": "session-a",
+  "requestId": "req-1",
+  "itemId": "<message id>",
+  "mode": "queue",
+  "clientTimeZone": "Asia/Shanghai",
+  "queue": { "sessionId": "session-a", "running": false, "nextTurn": [ ... ], "nextStep": [ ... ], "items": [ ... ] }
+}
+```
+
+`queue` is the snapshot after the mutation (omitted only if the Agent has no
+readable inbox). Empty `content: []` (failed-session continuation) is **not
+implemented**; it returns `-32602` with `data.code = "CONTINUATION_UNSUPPORTED"`.
+Whitespace-only content and malformed parts return `-32602` (`INVALID_PARAMS`
+or `UNSUPPORTED_CONTENT_PART`). Non-live session -> `-32005`
+(`SESSION_NOT_LIVE`); subagent-origin session (`header.origin === "subagent"`)
+-> `-32007` (`SUBAGENT_OWNED`; use `subagents.prompt`); missing `ctx.agents`
+-> `-32003` (`services: ["agents"]`); missing image admission service ->
+`-32003` (`services: ["attachments"]`). Cancellation before admission/enqueue
+settles with `-32006` (`CANCELLED`); an aborted image admission is abandoned
+and never enqueued. Image admission and enqueue are serialized per session.
+
+**`queue.update`** (`queue/update` alias) — request:
+
+```json
+{ "sessionId": "session-a", "itemId": "msg_uuid", "action": { "kind": "edit", "content": [{ "type": "text", "text": "Revised." }] } }
 ```
 
 `action` union:
@@ -1929,31 +2027,68 @@ prompt endpoint:
 { "kind": "steer" }
 ```
 
-Result: `{ "accepted": true }`. Mirrors DSH `updateQueue`: edit accepts
-text-only non-whitespace content and replaces the pending message in place;
-remove removes it; steer is valid only for a `next-turn` item while the Agent
-is running (`inbox.remove` then `agent.steer(message)`). Errors: missing item
-`-32005` (`QUEUE_ITEM_NOT_FOUND`), steer unavailable `-32007`
-(`STEER_UNAVAILABLE`), invalid edit `-32602`.
+Result:
 
-**Notification `queue/updated`** (channel `"queue"`): complete replacement of
-the Session's pending queue (read from the live Agent's `inbox`), emitted on
-`agent/inbox/inserted`, `claimed`, `discarded`, and on durable
-`agent/inbox/spliced`:
+```json
+{ "accepted": true, "sessionId": "session-a", "itemId": "msg_uuid", "action": "edit", "queue": { ...QueueSnapshot... } }
+```
+
+The handler mirrors DSH `updateQueue` against the live Agent inbox:
+
+- `edit`: validates text-only non-whitespace content (`content` may be a string
+  shorthand), then `inbox.replace(itemId, freezeMessage({...message, content}))`,
+  preserving the message id, source/`rpcId`, and placement. Non-text parts ->
+  `-32602` (`QUEUE_EDIT_NON_TEXT`); empty/whitespace -> `-32602`
+  (`INVALID_PARAMS`).
+- `remove`: `inbox.remove(itemId)`; if the removed message has a user `rpcId`,
+  `ctx.fileUploads.retirePrompt(agent, rpcId)` is called best effort.
+- `steer`: allowed only for a `nextTurn` item while `agent.status === "running"`;
+  otherwise `-32007` (`STEER_UNAVAILABLE`, with `itemId`). Calls
+  `inbox.remove(itemId)` then `agent.steer(message)` (same message identity,
+  now `nextStep` / `"steering"` placement).
+- Missing item -> `-32005` (`QUEUE_ITEM_NOT_FOUND`, with `sessionId`/`itemId`);
+  non-live session -> `-32005` (`SESSION_NOT_LIVE`); subagent-owned session ->
+  `-32007` (`SUBAGENT_OWNED`); missing `agents` service -> `-32003`.
+  `inbox.replace`/`remove` returning `false` on a race is reported as
+  `QUEUE_ITEM_NOT_FOUND`.
+
+**`queue.clear`** (`queue/clear`, `queue.cancel`, `queue/cancel` aliases) —
+request `{ "sessionId": "session-a" }`. Calls `agent.inbox.clear()` (which
+durably cancels all pending input, clearing `nextStep` before `nextTurn`) and
+returns:
+
+```json
+{ "accepted": true, "sessionId": "session-a", "cleared": 2, "queue": { ...QueueSnapshot... } }
+```
+
+`cleared` is the number of pending items before the clear. Active-turn
+cancellation (preserving or dropping the inbox) is **not** part of this P2
+slice; `session/cancel` remains planned. Subagent-owned sessions are rejected
+with `SUBAGENT_OWNED`.
+
+**Notification `queue/updated`** (channel `"queue"`): complete replacement
+`QueueSnapshot` (read from the live Agent's inbox), emitted for durable
+`agent/inbox/spliced` session events (`seq` set to the event seq), and for live
+`agent/inbox/inserted`, `agent/inbox/claimed`, and `agent/inbox/discarded`
+events (`seq` omitted unless a durable event supplied it). Identical snapshots
+are deduplicated (session event + live event + explicit post-RPC publish yield
+one notification):
 
 ```json
 {
   "sessionId": "session-a",
-  "seq": 33,
+  "running": false,
   "nextTurn": [QueuedItem, ...],
-  "nextStep": [QueuedItem, ...]
+  "nextStep": [QueuedItem, ...],
+  "items": [QueuedItem, ...],
+  "seq": 33
 }
 ```
 
-`seq` is the durable event seq when the update came from a session event; it
-may be omitted for purely live notifications. Items preserve placement and
-content order; clients reconcile by `itemId`. Durable
-`agent/inbox/spliced` events also arrive via `session/event`.
+`seq` is present when the update came from a durable session event. Durable
+`agent/inbox/spliced` events also arrive via `session/event`; clients reconcile
+by item id/ordinal and on reconnect re-read `queue.list`. Queue state is not
+included in `resync` snapshot channels.
 
 ### 7.8 Jobs / background processes (`jobs`, ready read/control foundation)
 
@@ -2072,6 +2207,187 @@ the consuming `jobs.read` API. If `ctx.jobs` is absent, all methods return
 
 ---
 
+### 7.9 Goals (`goals`, P2, ready)
+
+DSH pieces used (0.2.2-rc.5): optional `ctx.goals` (`GoalService`, from
+`@deepseek-ai/dsh-goal`): `get(agent)`, `create(agent, { objective,
+maxGoalRounds? })`, `edit(agent, ref, { objective?, maxGoalRounds? })`,
+`pause(agent, ref)`, `resume(agent, ref)`, `complete(agent, ref)`,
+`block(agent, ref, { code, message })`, `clear(agent, ref)`,
+`disarm(agent)`. Cordis events `goal/changed` (`{ agent, change:
+{ operation, ref, goal? } }`) and `goal/activation-changed` (`{ sessionId,
+goal?: { id, revision, activation } }`), durable session event `goal/change`
+(snapshot mutation or clear tombstone), and the optional `goal` projection
+read through `ctx.sessionProjections.snapshot(session)`. Manifest:
+`state: "ready"`, `services: ["goals"]`, methods `goals.get`,
+`goals.control`, `goals/update`, `goals/activation`.
+
+**GoalView** (forwarded full DSH `GoalView`; fields preserved):
+
+```json
+{
+  "id": "goal-uuid",
+  "revision": 2,
+  "objective": "Ship P2 goals and queue",
+  "phase": "active",
+  "blockedReason": { "code": "needs-input", "message": "Waiting on user" },
+  "maxGoalRounds": 9,
+  "roundsStarted": 1,
+  "createdAt": 1760000000000,
+  "updatedAt": 1760000000500,
+  "activation": "armed"
+}
+```
+
+`phase` is `active | paused | blocked | complete`; `blockedReason` is present
+only while blocked; `activation` is `armed | disarmed` and is process-local
+(activation changes do not increment `revision`). A clear removes the current
+goal (`goal: null`) while retaining a durable tombstone ref.
+
+**`goals.get`** (`goals/get`, legacy `goals/state` aliases) — request
+`{ "sessionId": "session-a" }`. Requires a live Agent (`ctx.agents.get`)
+exactly as DSH `GoalService.get(agent)` does, and `ctx.goals.get`. Result:
+
+```json
+{ "sessionId": "session-a", "goal": GoalView, "seq": 12 }
+```
+
+`goal` is `null` when no goal is current; `seq` is present when the sideband
+previously observed a durable `goal/change` for that goal state. The response
+is updated into the sideband's per-session view cache (no notification is
+emitted by a read). Errors: `-32602` missing `sessionId`, `-32005`
+`SESSION_NOT_LIVE` when the Agent is not live, `-32005` with
+`data.code = "GOAL_AGENT_NOT_LIVE"` when DSH rejects the Agent identity,
+`-32003` `FEATURE_UNAVAILABLE` (`services: ["goals"]`) when `ctx.goals` is
+absent.
+
+**`goals.control`** (`goals/control` alias) — request:
+
+```json
+{
+  "sessionId": "session-a",
+  "action": "create",
+  "objective": "Ship P2 goals and queue",
+  "maxGoalRounds": 9
+}
+```
+
+`action` is one of `create | edit | pause | resume | complete | block | clear
+| disarm`. Action-specific fields map 1:1 to native `ctx.goals` calls:
+
+| `action` | Required fields | Native call |
+|---|---|---|
+| `create` | `objective`, optional `maxGoalRounds` | `create(agent, { objective, maxGoalRounds? })` |
+| `edit` | `ref { id, revision }`, at least one of `objective`/`maxGoalRounds` | `edit(agent, ref, { objective?, maxGoalRounds? })` |
+| `pause` | `ref { id, revision }` | `pause(agent, ref)` |
+| `resume` | `ref { id, revision }` | `resume(agent, ref)` |
+| `complete` | `ref { id, revision }` | `complete(agent, ref)` |
+| `block` | `ref { id, revision }`, `reason { code, message }` | `block(agent, ref, reason)` |
+| `clear` | `ref { id, revision }` | `clear(agent, ref)` (returns tombstone `GoalRef`) |
+| `disarm` | none | `disarm(agent)` (returns `GoalView \| undefined`) |
+
+`ref` is the DSH compare-and-set `GoalRef`; malformed/missing `ref` returns
+`-32602` (`INVALID_PARAMS`, `field: "ref"`). Semantic validation (empty
+objective, invalid max rounds, invalid block reason, empty edit) is left to DSH
+so its stable `GOAL_*` codes are returned. Result:
+
+```json
+{
+  "sessionId": "session-a",
+  "action": "edit",
+  "goal": GoalView,
+  "ref": { "id": "goal-uuid", "revision": 3 },
+  "seq": 14
+}
+```
+
+For `clear`, `goal` is `null` and `ref` is the cleared tombstone
+`{ id, revision: previous + 1 }`. For `disarm` with no current goal, `goal` is
+`null` and `ref` is omitted. `seq` is present when the sideband has observed
+the durable event for that state. The handler also publishes a deduplicated
+`goals/update` when no native event already published it (e.g. a mock or
+`disarm` without a durable `goal/change`).
+
+**Error mapping** (DSH `GoalError.code` -> JSON-RPC code / `data.code`):
+
+| DSH code | RPC code | `data.code` |
+|---|---|---|
+| `GOAL_AGENT_NOT_LIVE` | `-32005` | `GOAL_AGENT_NOT_LIVE` |
+| `GOAL_NOT_FOUND` | `-32005` | `GOAL_NOT_FOUND` |
+| `GOAL_ALREADY_EXISTS` | `-32007` | `GOAL_ALREADY_EXISTS` |
+| `GOAL_STALE_REVISION` | `-32004` | `GOAL_STALE_REVISION` |
+| `GOAL_INVALID_OBJECTIVE` | `-32602` | `GOAL_INVALID_OBJECTIVE` |
+| `GOAL_INVALID_MAX_ROUNDS` | `-32602` | `GOAL_INVALID_MAX_ROUNDS` |
+| `GOAL_INVALID_BLOCK_REASON` | `-32602` | `GOAL_INVALID_BLOCK_REASON` |
+| `GOAL_INVALID_EDIT` | `-32602` | `GOAL_INVALID_EDIT` |
+| `GOAL_INVALID_TRANSITION` | `-32007` | `GOAL_INVALID_TRANSITION` |
+
+Unknown `GoalError`s map to `-32007` with the native code preserved; other
+failures map to `-32603` with any native code preserved. Missing `ctx.goals`
+or a missing native method returns `-32003` with `feature: "goals"`, `services:
+["goals"]`. Non-live Agent returns `-32005` (`SESSION_NOT_LIVE`).
+
+**Notification `goals/update`** (channel `"goals"`): emitted from the durable
+`goal/change` session event (authoritative, carrying `seq`), from Cordis
+`goal/changed`, from activation changes when a full view is resolvable, and
+from `goals.control` fallback. Duplicate/racing feeds for the same goal
+state (same id, revision, fields, timestamps, activation) are deduplicated by
+state fingerprint:
+
+```json
+{
+  "sessionId": "session-a",
+  "goal": GoalView,
+  "operation": "edit",
+  "ref": { "id": "goal-uuid", "revision": 3 },
+  "seq": 14,
+  "source": "session/event"
+}
+```
+
+- `goal` is the full `GoalView`, or `null` for a clear tombstone.
+- `operation` is one of `create | edit | pause | resume | complete | block |
+  clear | disarm` when known; it is omitted for pure activation updates.
+- `ref` is the current `GoalRef` (or cleared tombstone ref).
+- `seq` is set when the notification came from (or was reconciled with) a
+  durable `goal/change` session event.
+- `source` records the feed: `session/event`, `goal/changed`,
+  `goal/activation-changed`, or `goals.control`.
+- The durable `goal/change` event still arrives verbatim through
+  `session/event`.
+
+**Notification `goals/activation`** (channel `"goals"`): emitted verbatim from
+Cordis `goal/activation-changed`:
+
+```json
+{ "sessionId": "session-a", "goal": { "id": "goal-uuid", "revision": 3, "activation": "disarmed" } }
+```
+
+`goal` is omitted when DSH reports no current goal. When the activation change
+refers to the current goal and a full view is available (cache, `ctx.goals.get`,
+or the `goal` projection fallback), `goals/update` is also emitted with the
+updated `activation` (source `goal/activation-changed`), so clients can update
+armed/disarmed state without an extra `goals.get`.
+
+**Folding and caveats:** the sideband folds `goal/change` durable data
+(`GoalSnapshotChangeMeta` / tombstone) even when `ctx.goals` is not mounted
+(notifications still flow), but `goals.get`/`goals.control` always require the
+service and return `FEATURE_UNAVAILABLE` when it is absent. Durable folding
+infers activation for `create`/`resume` (`armed`) and
+`pause`/`complete`/`block` (`disarmed`), preserves the cached value for `edit`,
+and uses the live `goal/changed` / `goal/activation-changed` payload when it
+arrives. The read-only `goal` projection lacks activation; when used as a
+fallback for activation notifications the activation from the event payload is
+applied. `goals.get`, `goals.control`, and `/goal` command execution all operate
+on a live Agent; cold Sessions are not resumed by the sideband, and `/goal` is
+still executed through `commands.execute` (its DSH handler calls `ctx.goals`,
+whose events feed these notifications). Goal mutations were mock-tested and
+read paths were verified against real DSH; mutation e2e is intentionally not
+run without a model/provider because arming a goal can wake the goal-round
+driver.
+
+---
+
 ## 8. Lifecycle
 
 ### 8.1 Startup
@@ -2149,9 +2465,11 @@ idempotently:
    `resync` with optional `sessions`/`channels` for current subagent,
    compaction, and session metadata snapshots, and/or `session/resync` with
    `sessionId` and optional `afterSeq` for a per-session metadata/event
-   snapshot. Set the cursor to `result.cursor` (or `cursors[sessionId]`), and
-   process subsequent notifications with `event.seq > cursor`. Deduplicate
-   durable events by `(sessionId, seq)`. Results declare
+   snapshot. Reconcile goals and queue separately with `goals.get` and
+   `queue.list` for rendered sessions; neither is part of `resync` channels.
+   Set the cursor to `result.cursor` (or `cursors[sessionId]`), and process
+   subsequent notifications with `event.seq > cursor`. Deduplicate durable
+   events by `(sessionId, seq)`. Results declare
    `limits.assistantStreamBaseline: false` and `limits.fullJournalReplay:
    false`; there is no active-attempt baseline or replay of missed events
    before `afterSeq`/current snapshot.
@@ -2180,8 +2498,9 @@ idempotently:
   `data.code` values (for example `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`,
   `SESSION_NOT_FOUND`, `SESSION_TITLE_INVALID`, `SUBAGENT_NOT_FOUND`,
   `UNKNOWN_PRESET`, `BAD_ANSWER`, `REQUEST_NOT_PENDING`, `INVALID_OFFSET`,
-  `COMMAND_FAILED`, `JOB_NOT_FOUND`, `CANCELLED`) and do not leak stack
-  traces or tokens. Planned feature handlers must follow the same rule.
+  `COMMAND_FAILED`, `JOB_NOT_FOUND`, `GOAL_STALE_REVISION`,
+  `QUEUE_ITEM_NOT_FOUND`, `STEER_UNAVAILABLE`, `CANCELLED`) and do not leak
+  stack traces or tokens. Planned feature handlers must follow the same rule.
 - No stdout/stderr logging anywhere in the plugin. Use no `console.*`, no
   `process.stdout.write`, and no DSH logger that writes to stdout.
 
@@ -2203,21 +2522,24 @@ idempotently:
 
 | Feature | DSH side / state | Integration point |
 |---|---|---|
-| Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; gap detection/full stream baseline pending. |
+| Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; reconcile goals/queue separately with `goals.get`/`queue.list`; gap detection/full stream baseline pending. |
 | Subagents | Ready: `ctx.subagents` (`listDescendants`, `prompt`, `interruptByUser`/`interrupt`), `subagent/start|end`, durable `subagent/catalog|descriptor`, projections `subagentCatalog|subagentTiming|subagent`, child agent status events. | Sidebar/agent tree: `subagents/update` for lifecycle/state/capabilities, `subagents.list` for tree/catalog (including `origin: subagent` children excluded from ACP), `subagents.transcript` for child conversation view, `subagents.prompt`/`interrupt` for continuable children. |
 | Compaction | Ready: durable `compaction/start|summary|end|prune`, `llm/stream` summary chunk observer, `compaction.summary` log fold. | Status/spinner and summary card: `compaction/update` (start/summary/end/prune + ACP-style status), `compaction/summaryChunk` live deltas, `compaction.summary` for latest/exact transaction; correlate with replacement `user/message` surface event. |
 | Sessions metadata/title/list/rename/transcript | Ready for `sessions.list`, `sessions.metadata`, `session/metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated` (session/title/agent/session lifecycle); `session/fork`, `session/cancel`, rewind **planned**. | Session picker/list (including archived/agentAvailable/blank/origin/parent), title editing (`sessions.rename` + `sessions/updated` `kind: "title"`), transcript viewer/history paging (`sessions.transcript` log/surface), and sideband browsing of subagent-origin sessions; keep ACP session lifecycle intact. |
-| Goals | Planned; contract below still future. | Goal panel: `goals/state` notifications, `goals/get`, `goals/control` with compare-and-set `GoalRef` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`); display stale-revision conflicts and re-fetch. |
-| Queue/steer | Planned; contract below still future. | Composer queue UI: `queue/list`, `queue/submit` (queue vs steer), `queue/update` (edit/remove/steer), `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort. |
+| Goals | Ready (P2): `ctx.goals` plus `goal/changed`, `goal/activation-changed`, durable `goal/change`, optional `goal` projection (§7.9). | Goal panel: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`/`disarm`) with compare-and-set `GoalRef`, `goals/update` full GoalView and `goals/activation`; display stale-revision (`-32004`) and other typed `GOAL_*` conflicts and re-fetch. |
+| Queue/steer | Ready (P2): live Agent `inbox` + `followup`/`steer`, attachment admission, durable `agent/inbox/spliced`, live inbox events (§7.7). | Composer queue UI: `queue.list`, `queue.submit` (queue vs steer), `queue.update` (edit/remove/steer), `queue.clear`/`queue.cancel`, `queue/updated` replacement and durable `agent/inbox/spliced`; `session/cancel` for active turn abort remains planned. |
 
-### P2 — jobs (read/control foundation delivered)
+### P2 — goals, queue/steer, and jobs (delivered)
 
+`goals.get`, `goals.control`, `goals/update`, `goals/activation`, and
+`queue.list`, `queue.submit`, `queue.update`, `queue.clear`/`queue.cancel`,
+`queue/updated` are implemented and advertised `ready` (§7.9, §7.7).
 `jobs.list`, `jobs.get` (`jobs/status` alias), `jobs.output`, `jobs.kill`, and
 `jobs/event` are implemented and advertised `ready`; background work owned by
-sessions is read/controlled through `ctx.jobs`. Absence of `ctx.jobs` yields
-`FEATURE_UNAVAILABLE`. Never use `jobs.read` (model cursor), only `readAt`.
-Follow-up work could add richer streaming/coalescing or job metadata controls,
-but the read/control foundation is available now.
+sessions is read/controlled through `ctx.jobs`. Absence of an optional service
+yields `FEATURE_UNAVAILABLE`. Never use `jobs.read` (model cursor), only
+`readAt`. Goals/queue are live-Agent only; session fork/cancel/rewind and full
+journal replay remain pending.
 
 ### Extending the protocol
 
@@ -2235,8 +2557,9 @@ but the read/control foundation is available now.
 
 ## 10. Verified vs manual, residual risks
 
-**Verified by the mock smoke test** (`integrations/dsh-acp-completion/test/smoke.mjs`,
-Node 22, no DSH process, no `~/.dsh`): discovery schema and `0600` modes; Unix
+**Verified by the mock smoke tests** (`integrations/dsh-acp-completion/test/smoke.mjs`
+and `integrations/dsh-acp-completion/test/p2.mjs`, Node 22, no DSH process, no
+`~/.dsh`): discovery schema and `0600` modes; Unix
 and TCP transports; env and config option sources; pre-initialize rejection
 (-32001); wrong-token and wrong-version rejection (-32001/-32002); successful
 handshake and feature manifest/negotiation; `ping`/`features`; subscription
@@ -2300,8 +2623,36 @@ P1 feature behaviors with the mock ctx:
   expected `data.services`, plus listener/socket/discovery cleanup after each
   scenario and zero plugin stdout bytes.
 
-The test uses synthetic payload shapes and mock services matching DSH
-0.2.2-rc.5 APIs, not a live DSH process.
+P2 feature behaviors with the mock ctx (`test/p2.mjs`):
+
+- goals: manifest negotiation and methods, `goals.get` empty/populated/non-live
+  and `GOAL_AGENT_NOT_LIVE`, `goals.control` `create`/`edit`/`pause`/`resume`/
+  `block`/`complete`/`clear`/`disarm` with CAS `ref`s and exact native argument
+  shapes, full `GoalView`/revision/timestamp/ref/seq results and notifications,
+  typed mapping for `GOAL_ALREADY_EXISTS`, `GOAL_STALE_REVISION`,
+  `GOAL_INVALID_OBJECTIVE`, `GOAL_INVALID_MAX_ROUNDS`, `GOAL_INVALID_EDIT`,
+  `GOAL_INVALID_TRANSITION`, `GOAL_INVALID_BLOCK_REASON`, `GOAL_NOT_FOUND`,
+  deduped `goals/update` across session/event + `goal/changed` +
+  `goal/activation-changed`, `goals/activation`, raw durable `goal/change`
+  folding, `goal` projection fallback, `/goal` via `commands.execute`, and
+  absent-service `FEATURE_UNAVAILABLE`;
+- queue/steer: manifest and subscription, `queue.list` snapshot/placement/
+  ordinal/content summary/createdAt, `queue.submit` queue and steer with
+  explicit frozen DSH `UserMessage` (`id`/`role`/`content`/`source.rpcId`/
+  canonical `clientTimeZone`), request-id idempotent replay, image attachment
+  admission and model-capability rejection, `$/cancel_request` abort during
+  pending admission (no enqueue), invalid content/time-zone/mode/file/subagent
+  errors, `queue.update` edit/remove/steer (including steer unavailable when
+  idle/next-step, `fileUploads.retirePrompt` on remove), `queue.clear` and
+  `queue.cancel` alias, `queue/updated` deduped snapshots from durable
+  `agent/inbox/spliced` plus live `inserted`/`claimed`/`discarded`, context
+  placement, missing-agent/attachments typed `FEATURE_UNAVAILABLE`, and
+  listener/socket/discovery cleanup plus zero stdout bytes.
+
+The tests use synthetic payload shapes and mock services matching DSH
+0.2.2-rc.5 APIs; `test/e2e-real-dsh.mjs` additionally exercises the isolated
+real-DSH loader/read paths (including `goals.get`/`queue.list` and typed
+missing queue item error) without a model request.
 
 **Manual verification still required:**
 
@@ -2329,23 +2680,57 @@ The test uses synthetic payload shapes and mock services matching DSH
    `compaction/start|summary|end|prune` and `llm/stream` summary deltas;
    `session/title`/rename and `session/created|disposed|flush` notifications;
    `resync`/`session/resync` against a real live/cold history.
-7. Confirm cleanup on ACP disconnect/SIGTERM cancels pending questions and
-   in-flight subagent prompts, unsubscribes new listeners/`llm/stream`,
-   removes the socket and discovery file, and leaves ACP stdout pure.
+7. Confirm cleanup on ACP disconnect/SIGTERM cancels pending questions,
+   in-flight subagent prompts, and pending `queue.submit` admission,
+   unsubscribes new listeners/`llm/stream`/goal/inbox listeners, removes the
+   socket and discovery file, and leaves ACP stdout pure.
 8. Check plugin display metadata/icon rendering in the Plugin Manager
    (locale files and SVG are present; visual rendering not verified).
+9. Exercise P2 goal mutations and queue submit/update against a real
+   model-capable DSH session when model-generated turns are acceptable:
+   confirm `/goal` and `goals.control` emit real `goal/changed` /
+   `goal/activation-changed` / `goal/change` payloads with expected activation
+   transitions, and that `queue.submit`/`update`/`clear` drive real Agent inbox
+   events and image admission.
 
 **Residual risks / open points:**
 
 - **Real DSH loader/module shape:** the package exports named `name`,
   `inject`, `apply`; the loader unwraps module namespace/default and resolves
   row `inject`. This follows DSH source but was not executed in a real DSH.
-- **No e2e coverage of P0/P1 features:** their contracts derive from installed
-  0.2.2-rc.5 source APIs and mock tests; service names/methods/events could
+- **Real DSH loader/read-path coverage vs mutation coverage:** the isolated
+  real-DSH e2e verifies the loader row, handshake, all channels, session
+  creation, read paths including `goals.get`/`queue.list`, and clean shutdown;
+  P0/P1/P2 mutations (including goals and queue) derive from installed
+  0.2.2-rc.5 source APIs and mock tests. Service names/methods/events could
   change across DSH versions. `engines.dsh` is pinned to
-  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. Goals, queue/steer, and session
-  fork/cancel/rewind remain planned; full journal/assistant-stream resync is
-  not implemented.
+  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. Session fork/cancel/rewind
+  remain planned; full journal/assistant-stream resync is not implemented.
+- **Goals live-only/CAS semantics:** `goals.get`/`goals.control` require a live
+  Agent resolved via `ctx.agents.get` and pass the exact live Agent to
+  `ctx.goals`; cold Sessions are not resumed. DSH `edit`/`pause`/`resume`/
+  `complete`/`block`/`clear` require an explicit `ref {id, revision}` and stale
+  refs return `-32004` `GOAL_STALE_REVISION`. `disarm` changes only
+  process-local activation (no durable revision bump and no `goal/change`
+  event); when `goal/activation-changed` arrives first, `goals/update` may carry
+  no `operation`. The `goal` projection omits activation, so projection
+  fallback only applies activation from the triggering event. Goal mutations
+  were mock-tested and not run against real DSH to avoid waking the
+  goal-round driver/model path.
+- **Queue live-only and content caveats:** queue operations require a live
+  Agent via `ctx.agents.get`; no cold-Session prompt resume is performed.
+  Empty `content: []` failed-session continuation is unsupported
+  (`CONTINUATION_UNSUPPORTED`), `file` receipt parts are rejected
+  (`UNSUPPORTED_CONTENT_PART`), and subagent-origin Sessions are rejected for
+  ordinary queue mutations (`SUBAGENT_OWNED`; use `subagents.prompt`). Image
+  admission calls `ctx.attachments.admitPromptContent()` without a DSH
+  `bindPrompt`/upload binding and checks `ctx.llm.resolveModelInfo()` when
+  mounted; aborted image admission cannot cancel the underlying DSH attachment
+  write, only its enqueue. DSH `UserMessage` carries no timestamp, so
+  `createdAt` is omitted when the insertion event was not observable.
+  `queue/updated` snapshots are deduped by item id/placement/content/running
+  state across session and live inbox feeds; clients still reconcile
+  `queue.list` after reconnect.
 - **P1 real-event assumptions:** `subagent/start|end` are scoped to the tree
   root carrier in DSH; the plugin observes globally and reads
   `parentSessionId`/`id` from the payload, resolving root by walking live
@@ -2439,11 +2824,13 @@ The test uses synthetic payload shapes and mock services matching DSH
   aliases from the scaffold contract remain accepted. Client code should use
   the manifest-advertised names; aliases may be removed in a future protocol
   bump.
-- **Dependency-free constraint for future mutations:** planned queue/steer,
-  questions answers, and fork creation may need DSH value helpers (e.g.
-  `createUserMessage`) or Host service calls. This slice avoids
-  `@deepseek-ai/*` imports; a later slice must either declare explicit peer
-  dependencies or route through existing Host services, and retest.
+- **Dependency-free value construction:** queue/steer constructs and freezes
+  its own DSH `UserMessage` (`id`/`role`/`content`/`source`) instead of
+  importing `createUserMessage`, and uses plain-object DSH event/error shapes;
+  `file` upload receipts would need a Host resolver and are currently
+  rejected. Questions answers use a local `UserQuestionError` shape. This
+  follows DSH 0.2.2-rc.5 runtime shapes without `@deepseek-ai/*` imports;
+  re-verify message/source/error shapes on DSH upgrades.
 - **Feature manifest servicesAvailable:** reflects optional `ctx.get()`
   presence at handshake/query time, not full method readiness of a partially
   implemented service face; ready handlers still return `-32003` when a

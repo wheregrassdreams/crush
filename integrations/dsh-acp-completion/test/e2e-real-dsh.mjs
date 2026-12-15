@@ -28,16 +28,16 @@ const bundleName = '@local/dsh-acp-completion'
 const dshBin = process.env.DSH_BIN || 'dsh'
 const READY_FEATURES = [
   'streaming', 'session-events', 'resync', 'commands', 'user-questions',
-  'permissions', 'subagents', 'compaction', 'sessions', 'jobs',
+  'permissions', 'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
 ]
 const SERVICE_BACKED_READY = [
   'resync', 'commands', 'user-questions', 'permissions',
-  'subagents', 'compaction', 'sessions', 'jobs',
+  'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
 ]
-const PLANNED_FEATURES = ['goals', 'queue']
+const PLANNED_FEATURES = []
 const CHANNELS = [
   'stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs',
-  'subagents', 'compaction', 'session-meta',
+  'subagents', 'compaction', 'session-meta', 'goals', 'queue',
 ]
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -293,7 +293,7 @@ async function main() {
       return message.result
     }
 
-    // Handshake requesting every ready feature plus both planned features.
+    // Handshake requesting every ready feature.
     const handshake = await sbRequest('initialize', {
       protocolVersion: 1,
       auth: { scheme: 'bearer', token: discovery.token },
@@ -339,13 +339,21 @@ async function main() {
       'compaction.summary', 'compaction/update', 'compaction/summaryChunk',
     ])
     assert.deepEqual(hello.features.compaction.services, ['compaction', 'sessionQuery'])
+    assert.deepEqual(hello.features.goals.methods, [
+      'goals.get', 'goals.control', 'goals/update', 'goals/activation',
+    ])
+    assert.deepEqual(hello.features.goals.services, ['goals'])
     assert.deepEqual(hello.features.sessions.methods, [
       'sessions.list', 'sessions.metadata', 'sessions.rename',
       'sessions.transcript', 'sessions/updated',
     ])
     assert.deepEqual(hello.features.sessions.services, ['sessions', 'sessionQuery', 'sessionTitle'])
+    assert.deepEqual(hello.features.queue.methods, [
+      'queue.list', 'queue.submit', 'queue.update', 'queue.clear', 'queue/updated',
+    ])
+    assert.deepEqual(hello.features.queue.services, ['agents', 'attachments'])
     assert.deepEqual(hello.features.jobs.methods, ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'])
-    console.log('PASS sideband initialize + feature manifest (10 ready, 8 ready servicesAvailable=true, 2 planned)')
+    console.log('PASS sideband initialize + feature manifest (12 ready, 10 ready servicesAvailable=true)')
 
     const pong = await sbResult('ping', { echo: 'e2e-ping' })
     assert.equal(pong.pong, true)
@@ -358,7 +366,7 @@ async function main() {
     for (const name of READY_FEATURES) {
       assert.equal(live.features[name].state, 'ready', `live ${name} state`)
     }
-    for (const name of ['resync', 'subagents', 'compaction', 'sessions', 'jobs']) {
+    for (const name of ['resync', 'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs']) {
       assert.equal(live.features[name].servicesAvailable, true, `live ${name} servicesAvailable`)
     }
     for (const name of PLANNED_FEATURES) {
@@ -372,11 +380,11 @@ async function main() {
     assert.deepEqual(subscription.sessions, ['*'])
     console.log(`PASS sideband subscribe (${subscription.subscriptionId}, channels=${CHANNELS.join(',')})`)
 
-    // Planned channels are rejected without disturbing the live subscription.
-    const rejectedSubscription = await sbRequest('subscribe', { sessions: ['*'], channels: ['goals'] })
+    // Unknown channels are rejected without disturbing the live subscription.
+    const rejectedSubscription = await sbRequest('subscribe', { sessions: ['*'], channels: ['bogus'] })
     assert.equal(rejectedSubscription.error?.code, -32602)
     assert.deepEqual(rejectedSubscription.error?.data?.supported, CHANNELS)
-    console.log('PASS sideband rejects planned subscribe channel (goals)')
+    console.log('PASS sideband rejects unknown subscribe channel (bogus)')
 
     // Create a live ACP session (no model request is sent).
     const newSession = await acpPeer.request('session/new', { cwd: workspace, mcpServers: [] })
@@ -445,6 +453,28 @@ async function main() {
     assert.equal(rejectedSet.error?.code, -32602)
     assert.equal(rejectedSet.error?.data?.code, 'UNKNOWN_PRESET')
     console.log('PASS sideband permissions.catalog + permissions.current + UNKNOWN_PRESET rejection')
+
+    // P2 read-only goals/queue snapshots on a fresh live session.
+    const goalState = await sbResult('goals.get', { sessionId })
+    assert.deepEqual(goalState, { sessionId, goal: null })
+    const badGoalAction = await sbRequest('goals.control', { sessionId, action: 'bogus' })
+    assert.equal(badGoalAction.error?.code, -32602)
+    const queueList = await sbResult('queue.list', { sessionId })
+    assert.deepEqual(queueList, {
+      sessionId,
+      running: false,
+      nextTurn: [],
+      nextStep: [],
+      items: [],
+    })
+    const missingQueueItem = await sbRequest('queue.update', {
+      sessionId,
+      itemId: 'missing-e2e-item',
+      action: { kind: 'remove' },
+    })
+    assert.equal(missingQueueItem.error?.code, -32005)
+    assert.equal(missingQueueItem.error?.data?.code, 'QUEUE_ITEM_NOT_FOUND')
+    console.log('PASS sideband goals.get + queue.list + missing queue item error')
 
     // Jobs list (empty is expected without a tool-created background job).
     const jobsForSession = await sbResult('jobs.list', { sessionId })
@@ -621,7 +651,7 @@ async function main() {
       console.log('PASS dsh stderr empty')
     }
 
-    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
+    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/goals/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
   } catch (error) {
     if (acpPeer?.messages) {
       console.error(`ACP frames observed: ${acpPeer.messages.length}`)

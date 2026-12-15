@@ -40,6 +40,11 @@ const PLUGIN_EVENTS = [
   'permission-presets/catalog-changed',
   'user-questions/request',
   'approval/request',
+  'goal/changed',
+  'goal/activation-changed',
+  'agent/inbox/inserted',
+  'agent/inbox/claimed',
+  'agent/inbox/discarded',
 ]
 
 function createMockCtx(services = {}) {
@@ -365,8 +370,10 @@ async function runUnixScenario(root) {
     assert.equal(initialized.features.compaction.servicesAvailable, false)
     assert.equal(initialized.features.sessions.state, 'ready')
     assert.equal(initialized.features.sessions.servicesAvailable, false)
-    assert.equal(initialized.features.goals.state, 'planned')
+    assert.equal(initialized.features.goals.state, 'ready')
     assert.equal(initialized.features.goals.servicesAvailable, false)
+    assert.equal(initialized.features.queue.state, 'ready')
+    assert.equal(initialized.features.queue.servicesAvailable, false)
     assert.equal(initialized.limits.maxMessageBytes, 16 * 1024 * 1024)
 
     const ping = await peer.request('ping', { echo: 'smoke' })
@@ -815,7 +822,7 @@ async function runFeatureScenario(root) {
     assert.equal(initialized.features.sessions.servicesAvailable, false)
     assert.deepEqual(initialized.negotiatedFeatures, [
       'streaming', 'session-events', 'resync', 'commands', 'user-questions', 'permissions',
-      'subagents', 'compaction', 'sessions', 'jobs',
+      'subagents', 'compaction', 'goals', 'sessions', 'queue', 'jobs',
     ])
 
     const subscribed = await peer.request('subscribe', {
@@ -1321,7 +1328,7 @@ async function runNoServicesScenario(root) {
     const initialized = await initializePeer(peer, token)
     for (const feature of [
       'commands', 'user-questions', 'permissions', 'jobs',
-      'subagents', 'compaction', 'sessions', 'resync',
+      'subagents', 'compaction', 'sessions', 'resync', 'goals', 'queue',
     ]) {
       assert.equal(initialized.features[feature].state, 'ready')
       assert.equal(initialized.features[feature].servicesAvailable, false, `${feature} servicesAvailable`)

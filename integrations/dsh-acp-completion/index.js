@@ -13,7 +13,7 @@
  * Node built-ins only: no @deepseek-ai imports and no dependencies.
  */
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
@@ -40,6 +40,8 @@ const KNOWN_CHANNELS = new Set([
   'subagents',
   'compaction',
   'session-meta',
+  'goals',
+  'queue',
 ])
 const RESYNC_CHANNELS = new Set(['subagents', 'compaction', 'session-meta'])
 
@@ -125,8 +127,8 @@ const FEATURES = [
   {
     name: 'goals',
     version: 1,
-    state: 'planned',
-    methods: ['goals/state', 'goals/get', 'goals/control'],
+    state: 'ready',
+    methods: ['goals.get', 'goals.control', 'goals/update', 'goals/activation'],
     services: ['goals'],
   },
   {
@@ -145,9 +147,9 @@ const FEATURES = [
   {
     name: 'queue',
     version: 1,
-    state: 'planned',
-    methods: ['queue/list', 'queue/submit', 'queue/update', 'queue/updated'],
-    services: ['sessions', 'agents'],
+    state: 'ready',
+    methods: ['queue.list', 'queue.submit', 'queue.update', 'queue.clear', 'queue/updated'],
+    services: ['agents', 'attachments'],
   },
   {
     name: 'jobs',
@@ -432,6 +434,374 @@ function mapCodedError(error, fallbackCode, fallbackMessage, mapping = {}) {
   })
 }
 
+/** Map a DSH GoalError or goal-domain failure to a typed sideband error. */
+function mapGoalError(error, fallbackMessage = 'Goal operation failed') {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : fallbackMessage
+  const mapped = code === undefined ? undefined : GOAL_ERROR_MAP[code]
+  if (mapped !== undefined) {
+    return new RpcError(mapped.rpcCode, message, { code: mapped.code })
+  }
+  if (error?.name === 'GoalError') {
+    return new RpcError(ERRORS.CONFLICT, message, { ...(code === undefined ? {} : { code }) })
+  }
+  return new RpcError(ERRORS.INTERNAL, message, { ...(code === undefined ? {} : { code }) })
+}
+
+/** Normalize one DSH GoalView to a detached JSON-safe object. */
+function normalizeGoalView(value) {
+  if (!isRecord(value)) return undefined
+  return {
+    ...value,
+    ...(isRecord(value.blockedReason) ? { blockedReason: { ...value.blockedReason } } : {}),
+  }
+}
+
+/** Validate and copy a DSH GoalRef compare-and-set identity. */
+function normalizeGoalRef(value) {
+  if (!isRecord(value)) return undefined
+  if (typeof value.id !== 'string' || value.id === '') return undefined
+  if (typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision <= 0) {
+    return undefined
+  }
+  return { id: value.id, revision: value.revision }
+}
+
+/** Require a valid GoalRef in a goals.control request. */
+function requireGoalRef(params) {
+  const ref = normalizeGoalRef(params?.ref)
+  if (ref === undefined) {
+    throw new RpcError(
+      ERRORS.INVALID_PARAMS,
+      'ref must be an object with a non-empty string id and a positive safe-integer revision',
+      { code: 'INVALID_PARAMS', field: 'ref' },
+    )
+  }
+  return ref
+}
+
+/** Stable state fingerprint used to deduplicate goal updates from multiple feeds. */
+function goalSignature(goal, ref) {
+  if (goal === null || goal === undefined) {
+    return JSON.stringify({ goal: null, ref: ref === undefined ? null : [ref.id, ref.revision] })
+  }
+  const blocked = isRecord(goal.blockedReason)
+    ? [goal.blockedReason.code ?? null, goal.blockedReason.message ?? null]
+    : null
+  return JSON.stringify({
+    id: goal.id ?? null,
+    revision: goal.revision ?? null,
+    objective: goal.objective ?? null,
+    phase: goal.phase ?? null,
+    blockedReason: blocked,
+    maxGoalRounds: goal.maxGoalRounds ?? null,
+    roundsStarted: goal.roundsStarted ?? null,
+    createdAt: goal.createdAt ?? null,
+    updatedAt: goal.updatedAt ?? null,
+    activation: goal.activation ?? null,
+  })
+}
+
+/** Strict browser-zone profile matching @deepseek-ai/dsh-util-time. */
+const IANA_TIME_ZONE = /^[A-Za-z][A-Za-z0-9_+.-]*(?:\/[A-Za-z0-9_+.-]+)+$/u
+
+/** Canonicalize UTC or an IANA Area/Location zone name; undefined when refused. */
+function canonicalClientTimeZone(value) {
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  if (value.trim() !== value) return undefined
+  if (value !== 'UTC' && !IANA_TIME_ZONE.test(value)) return undefined
+  try {
+    const canonical = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone
+    if (canonical !== 'UTC' && !IANA_TIME_ZONE.test(canonical)) return undefined
+    return canonical
+  } catch {
+    return undefined
+  }
+}
+
+/** True for a request-abort shaped failure. */
+function isAbortError(error, signal) {
+  if (signal?.aborted === true) return true
+  return error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'gateway/cancelled'
+}
+
+/** Build a CANCELLED typed error. */
+function cancelledError(message = 'Request cancelled') {
+  return new RpcError(ERRORS.CANCELLED, message, { code: 'CANCELLED' })
+}
+
+/** Await a promise while racing a client abort signal; late rejections are swallowed. */
+function awaitWithAbort(promise, signal) {
+  if (signal === undefined) return Promise.resolve(promise)
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {})
+    return Promise.reject(cancelledError())
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      Promise.resolve(promise).catch(() => {})
+      reject(cancelledError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) reject(cancelledError())
+        else resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) reject(cancelledError())
+        else reject(error)
+      },
+    )
+  })
+}
+
+/** Detach one JSON-safe value. */
+function cloneJson(value) {
+  try {
+    return structuredClone(value)
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value))
+    } catch {
+      return value
+    }
+  }
+}
+
+/** Deep-freeze a cloned value, matching DSH freezeMessage immutability. */
+function freezeDeep(value) {
+  const cloned = cloneJson(value)
+  const visit = node => {
+    if (node === null || typeof node !== 'object') return node
+    for (const child of Object.values(node)) visit(child)
+    if (!Object.isFrozen(node)) Object.freeze(node)
+    return node
+  }
+  return visit(cloned)
+}
+
+/** DSH PromptContentPart validation for queue submission. */
+function parsePromptContentParts(rawContent) {
+  let rawParts
+  if (typeof rawContent === 'string') {
+    rawParts = [{ type: 'text', text: rawContent }]
+  } else if (Array.isArray(rawContent)) {
+    rawParts = rawContent
+  } else {
+    throw new RpcError(ERRORS.INVALID_PARAMS, 'content must be a string or an array of PromptContentPart objects', {
+      code: 'INVALID_PARAMS',
+      field: 'content',
+    })
+  }
+  if (rawParts.length === 0) {
+    throw new RpcError(
+      ERRORS.INVALID_PARAMS,
+      'content must include non-whitespace text or an attachment; empty continuation prompts are unsupported',
+      { code: 'CONTINUATION_UNSUPPORTED', field: 'content' },
+    )
+  }
+  const parts = []
+  let hasImage = false
+  for (const raw of rawParts) {
+    if (!isRecord(raw)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'content parts must be objects', {
+        code: 'INVALID_PARAMS',
+        field: 'content',
+      })
+    }
+    if (raw.type === 'text') {
+      if (typeof raw.text !== 'string') {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'text content part requires a string text', {
+          code: 'INVALID_PARAMS',
+          field: 'content',
+        })
+      }
+      parts.push({ type: 'text', text: raw.text })
+    } else if (raw.type === 'image') {
+      if (typeof raw.mediaType !== 'string' || raw.mediaType === '' || typeof raw.data !== 'string') {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'image content part requires mediaType and base64 data strings', {
+          code: 'INVALID_PARAMS',
+          field: 'content',
+        })
+      }
+      if (raw.name !== undefined && typeof raw.name !== 'string') {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'image content part name must be a string when supplied', {
+          code: 'INVALID_PARAMS',
+          field: 'content',
+        })
+      }
+      parts.push({
+        type: 'image',
+        mediaType: raw.mediaType,
+        data: raw.data,
+        ...(raw.name === undefined ? {} : { name: raw.name }),
+      })
+      hasImage = true
+    } else if (raw.type === 'file') {
+      throw new RpcError(
+        ERRORS.INVALID_PARAMS,
+        'file attachment parts are not supported by the sideband queue',
+        { code: 'UNSUPPORTED_CONTENT_PART', field: 'content', partType: 'file' },
+      )
+    } else {
+      throw new RpcError(ERRORS.INVALID_PARAMS, `Unsupported content part type: ${String(raw.type)}`, {
+        code: 'UNSUPPORTED_CONTENT_PART',
+        field: 'content',
+      })
+    }
+  }
+  if (!parts.some(part => part.type !== 'text' || part.text.trim().length > 0)) {
+    throw new RpcError(ERRORS.INVALID_PARAMS, 'content must include non-whitespace text or an attachment', {
+      code: 'INVALID_PARAMS',
+      field: 'content',
+    })
+  }
+  return { parts, hasImage }
+}
+
+/** DSH QueueAction edit validation: text-only, non-whitespace replacement content. */
+function parseQueueEditContent(rawContent) {
+  let rawParts
+  if (typeof rawContent === 'string') {
+    rawParts = [{ type: 'text', text: rawContent }]
+  } else if (Array.isArray(rawContent)) {
+    rawParts = rawContent
+  } else {
+    throw new RpcError(ERRORS.INVALID_PARAMS, 'edit content must be a string or an array of text blocks', {
+      code: 'INVALID_PARAMS',
+      field: 'content',
+    })
+  }
+  const parts = []
+  for (const raw of rawParts) {
+    if (!isRecord(raw)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'edit content parts must be objects', {
+        code: 'INVALID_PARAMS',
+        field: 'content',
+      })
+    }
+    if (raw.type !== 'text') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'queue edits accept text content only', {
+        code: 'QUEUE_EDIT_NON_TEXT',
+        field: 'content',
+      })
+    }
+    if (typeof raw.text !== 'string') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'text content part requires a string text', {
+        code: 'INVALID_PARAMS',
+        field: 'content',
+      })
+    }
+    parts.push({ type: 'text', text: raw.text })
+  }
+  if (!parts.some(part => part.text.trim().length > 0)) {
+    throw new RpcError(ERRORS.INVALID_PARAMS, 'queue edit content must include non-whitespace text', {
+      code: 'INVALID_PARAMS',
+      field: 'content',
+    })
+  }
+  return parts
+}
+
+/** Build the compact text/attachment content summary for one queue item. */
+function summarizeQueueContent(content) {
+  const textParts = []
+  const attachments = []
+  const blockTypes = []
+  const blocks = Array.isArray(content) ? content : []
+  for (const block of blocks) {
+    if (!isRecord(block)) {
+      blockTypes.push('unknown')
+      continue
+    }
+    const type = typeof block.type === 'string' ? block.type : 'unknown'
+    blockTypes.push(type)
+    if (type === 'text') {
+      if (typeof block.text === 'string') textParts.push(block.text)
+      continue
+    }
+    if (type === 'image' || type === 'file') {
+      const ref = isRecord(block.attachment) ? block.attachment : block
+      const entry = { type }
+      if (typeof ref.attachmentId === 'string') entry.attachmentId = ref.attachmentId
+      if (typeof ref.mediaType === 'string') entry.mediaType = ref.mediaType
+      if (typeof ref.name === 'string') entry.name = ref.name
+      if (typeof ref.bytes === 'number') entry.bytes = ref.bytes
+      if (typeof ref.width === 'number') entry.width = ref.width
+      if (typeof ref.height === 'number') entry.height = ref.height
+      attachments.push(entry)
+    }
+  }
+  return { text: textParts.join(''), attachments, blockTypes }
+}
+
+/** Caller-correctable attachment admission codes accepted as invalid params. */
+const INVALID_ATTACHMENT_CODES = new Set([
+  'TOO_MANY_IMAGES',
+  'IMAGES_TOO_LARGE',
+  'UNSUPPORTED_IMAGE_TYPE',
+  'INVALID_IMAGE_BASE64',
+  'INVALID_IMAGE',
+  'IMAGE_TYPE_MISMATCH',
+  'IMAGE_TOO_LARGE',
+  'IMAGE_TOO_MANY_PIXELS',
+  'IMAGE_DIMENSION_TOO_LARGE',
+  'INVALID_FILE_BASE64',
+  'INVALID_ATTACHMENT_REF',
+])
+
+/** Map queue/agent/inbox/attachment failures to typed sideband errors. */
+function mapQueueError(error, fallbackMessage = 'Queue operation failed') {
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : fallbackMessage
+  switch (code) {
+    case 'session/queue-item-not-found':
+      return new RpcError(ERRORS.NOT_FOUND, message, { code: 'QUEUE_ITEM_NOT_FOUND' })
+    case 'session/steer-unavailable':
+      return new RpcError(ERRORS.CONFLICT, message, { code: 'STEER_UNAVAILABLE' })
+    case 'session/not-found':
+      return new RpcError(ERRORS.NOT_FOUND, message, { code: 'SESSION_NOT_LIVE' })
+    case 'session/agent-busy':
+      return new RpcError(ERRORS.CONFLICT, message, { code: 'QUEUE_BUSY' })
+    case 'session/invalid-time-zone':
+      return new RpcError(ERRORS.INVALID_PARAMS, message, { code: 'SESSION_INVALID_TIME_ZONE' })
+    case 'gateway/cancelled':
+    case 'ABORT_ERR':
+      return new RpcError(ERRORS.CANCELLED, message, { code: 'CANCELLED' })
+    case 'gateway/bad-request':
+      return new RpcError(ERRORS.INVALID_PARAMS, message, { code: 'INVALID_PARAMS' })
+    case 'session/attachment-invalid': {
+      const reason = typeof error?.details?.reason === 'string' ? error.details.reason : 'ATTACHMENT_INVALID'
+      return new RpcError(ERRORS.INVALID_PARAMS, message, { code: reason })
+    }
+    case 'MODEL_DOES_NOT_SUPPORT_IMAGES':
+      return new RpcError(ERRORS.INVALID_PARAMS, message, { code })
+    default:
+      break
+  }
+  if (code !== undefined && INVALID_ATTACHMENT_CODES.has(code)) {
+    return new RpcError(ERRORS.INVALID_PARAMS, message, { code })
+  }
+  if (code !== undefined && code.startsWith('ATTACHMENT_')) {
+    return new RpcError(ERRORS.INTERNAL, message, { code })
+  }
+  return new RpcError(ERRORS.INTERNAL, message, { ...(code === undefined ? {} : { code: code ?? 'QUEUE_FAILED' }) })
+}
+
 /** Validate an optional non-negative safe integer parameter. */
 function optionalNonNegativeInteger(params, field) {
   if (params === undefined || params === null || !Object.hasOwn(params, field) || params[field] === undefined) {
@@ -519,6 +889,21 @@ function projectionValuesOf(ctx, session) {
   } catch {
     return undefined
   }
+}
+
+/** Build a GoalView from the registered `goal` projection when available. */
+function goalViewFromProjection(ctx, session, activation = 'disarmed') {
+  if (session === undefined) return undefined
+  const values = projectionValuesOf(ctx, session)
+  const projected = values?.goal
+  if (!isRecord(projected) || !isRecord(projected.goal)) return undefined
+  return normalizeGoalView({
+    ...projected.goal,
+    roundsStarted: typeof projected.roundsStarted === 'number' ? projected.roundsStarted : 0,
+    createdAt: typeof projected.createdAt === 'number' ? projected.createdAt : 0,
+    updatedAt: typeof projected.updatedAt === 'number' ? projected.updatedAt : 0,
+    activation,
+  })
 }
 
 /** Resolve the title snapshot from the title service, projection, or durable events. */
@@ -809,6 +1194,19 @@ const ERRORS = {
   NOT_FOUND: -32005,
   CANCELLED: -32006,
   CONFLICT: -32007,
+}
+
+/** Stable DSH GoalError code routing. */
+const GOAL_ERROR_MAP = {
+  GOAL_AGENT_NOT_LIVE: { rpcCode: ERRORS.NOT_FOUND, code: 'GOAL_AGENT_NOT_LIVE' },
+  GOAL_NOT_FOUND: { rpcCode: ERRORS.NOT_FOUND, code: 'GOAL_NOT_FOUND' },
+  GOAL_ALREADY_EXISTS: { rpcCode: ERRORS.CONFLICT, code: 'GOAL_ALREADY_EXISTS' },
+  GOAL_STALE_REVISION: { rpcCode: ERRORS.STALE_REVISION, code: 'GOAL_STALE_REVISION' },
+  GOAL_INVALID_OBJECTIVE: { rpcCode: ERRORS.INVALID_PARAMS, code: 'GOAL_INVALID_OBJECTIVE' },
+  GOAL_INVALID_MAX_ROUNDS: { rpcCode: ERRORS.INVALID_PARAMS, code: 'GOAL_INVALID_MAX_ROUNDS' },
+  GOAL_INVALID_BLOCK_REASON: { rpcCode: ERRORS.INVALID_PARAMS, code: 'GOAL_INVALID_BLOCK_REASON' },
+  GOAL_INVALID_EDIT: { rpcCode: ERRORS.INVALID_PARAMS, code: 'GOAL_INVALID_EDIT' },
+  GOAL_INVALID_TRANSITION: { rpcCode: ERRORS.CONFLICT, code: 'GOAL_INVALID_TRANSITION' },
 }
 
 /** Map a DSH StreamChunk to the sideband delta vocabulary. */
@@ -1245,6 +1643,46 @@ class Connection {
         this.sendResult(id, this.sideband.handleSubagentsInterrupt(params))
         return
       }
+      case 'goals.get':
+      case 'goals/get':
+      case 'goals/state': {
+        this.sendResult(id, this.sideband.handleGoalsGet(params))
+        return
+      }
+      case 'goals.control':
+      case 'goals/control': {
+        this.sendResult(id, this.sideband.handleGoalsControl(params))
+        return
+      }
+      case 'queue.list':
+      case 'queue/list': {
+        this.sendResult(id, this.sideband.handleQueueList(params))
+        return
+      }
+      case 'queue.submit':
+      case 'queue/submit': {
+        const controller = new AbortController()
+        if (id !== undefined && id !== null) this.inflight.set(id, controller)
+        try {
+          const result = await this.sideband.handleQueueSubmit(params, controller.signal)
+          this.sendResult(id, result)
+        } finally {
+          if (id !== undefined && id !== null) this.inflight.delete(id)
+        }
+        return
+      }
+      case 'queue.update':
+      case 'queue/update': {
+        this.sendResult(id, this.sideband.handleQueueUpdate(params))
+        return
+      }
+      case 'queue.clear':
+      case 'queue/clear':
+      case 'queue.cancel':
+      case 'queue/cancel': {
+        this.sendResult(id, this.sideband.handleQueueClear(params))
+        return
+      }
       case 'compaction.summary':
       case 'compaction/summary': {
         this.sendResult(id, await this.sideband.handleCompactionSummary(params))
@@ -1441,6 +1879,11 @@ class Sideband {
     this.compactions = new Map()
     this.titleSeqs = new Map()
     this.resyncSeq = 0
+    this.goalStates = new Map()
+    this.queueMeta = new Map()
+    this.queueFingerprints = new Map()
+    this.queueRequests = new Map()
+    this.queueAdmissionChains = new Map()
   }
 
   nextSubscriptionId() {
@@ -1468,6 +1911,23 @@ class Sideband {
     this.subscribeEvent('session/flush', session => this.handleSessionLifecycle('flushed', session), { global: true })
     this.subscribeEvent('llm/stream', (options, next) => this.observeLlmStream(options, next), { global: true })
     this.subscribeEvent('commands/change', () => this.handleCommandsChange(), { global: true })
+    this.subscribeEvent('goal/changed', payload => this.handleGoalChanged(payload), { global: true })
+    this.subscribeEvent('goal/activation-changed', payload => this.handleGoalActivationChanged(payload), { global: true })
+    this.subscribeEvent(
+      'agent/inbox/inserted',
+      payload => this.handleInboxEvent('inserted', payload),
+      { global: true },
+    )
+    this.subscribeEvent(
+      'agent/inbox/claimed',
+      payload => this.handleInboxEvent('claimed', payload),
+      { global: true },
+    )
+    this.subscribeEvent(
+      'agent/inbox/discarded',
+      payload => this.handleInboxEvent('discarded', payload),
+      { global: true },
+    )
     this.subscribeEvent(
       'permission-presets/catalog-changed',
       () => this.handlePermissionCatalogChanged(),
@@ -1558,6 +2018,11 @@ class Sideband {
       }
       if (typeof event.type === 'string' && event.type.startsWith('compaction/')) {
         this.handleCompactionEvent(sessionId, event)
+      }
+      if (event.type === 'goal/change') {
+        this.handleGoalChangeEvent(session, sessionId, event)
+      } else if (event.type === 'agent/inbox/spliced') {
+        this.handleInboxSplicedEvent(sessionId, event)
       }
       if (event.type === 'subagent/catalog') {
         this.handleSubagentCatalog(session, sessionId, event)
@@ -3213,6 +3678,11 @@ class Sideband {
       if (sessionId === undefined) return
       if (kind === 'disposed') {
         this.titleSeqs.delete(sessionId)
+        this.goalStates.delete(sessionId)
+        this.queueMeta.delete(sessionId)
+        this.queueFingerprints.delete(sessionId)
+        this.queueRequests.delete(sessionId)
+        this.queueAdmissionChains.delete(sessionId)
         const compaction = this.compactions.get(sessionId)
         if (compaction !== undefined) compaction.active = undefined
         const existing = this.subagents.get(sessionId)
@@ -4149,6 +4619,904 @@ class Sideband {
       throw mapSubagentError(error, childSessionId, 'subagents.interrupt failed')
     }
     return { accepted: true }
+  }
+
+  // ── P2: goals ────────────────────────────────────────────────────────────
+
+  /** Publish one deduplicated full-goal update on the goals channel. */
+  publishGoalUpdate(sessionId, { goal, operation, ref, seq, source } = {}) {
+    if (this.closed) return
+    const normalizedGoal = goal === null || goal === undefined ? null : normalizeGoalView(goal)
+    if (normalizedGoal === undefined) return
+    const normalizedRef = normalizeGoalRef(ref)
+      ?? (normalizedGoal === null ? undefined : { id: normalizedGoal.id, revision: normalizedGoal.revision })
+    const signature = goalSignature(normalizedGoal, normalizedRef)
+    const previous = this.goalStates.get(sessionId)
+    if (previous?.signature === signature) {
+      if (previous.seq === undefined && typeof seq === 'number') previous.seq = seq
+      return
+    }
+    let stateSeq
+    if (typeof seq === 'number') {
+      stateSeq = seq
+    } else if (
+      previous?.seq !== undefined
+      && normalizedRef !== undefined
+      && previous.ref?.id === normalizedRef.id
+      && previous.ref?.revision === normalizedRef.revision
+    ) {
+      stateSeq = previous.seq
+    }
+    this.goalStates.set(sessionId, {
+      goal: normalizedGoal,
+      ...(normalizedRef === undefined ? {} : { ref: normalizedRef }),
+      ...(stateSeq === undefined ? {} : { seq: stateSeq }),
+      signature,
+    })
+    this.broadcast('goals', sessionId, 'goals/update', {
+      sessionId,
+      goal: normalizedGoal,
+      ...(typeof operation === 'string' ? { operation } : {}),
+      ...(normalizedRef === undefined ? {} : { ref: normalizedRef }),
+      ...(stateSeq === undefined ? {} : { seq: stateSeq }),
+      ...(typeof source === 'string' ? { source } : {}),
+    })
+  }
+
+  /** Observe Cordis `goal/changed` after a durable goal mutation commits. */
+  handleGoalChanged(payload) {
+    try {
+      if (!isRecord(payload) || !isRecord(payload.change)) return
+      const sessionId = sessionIdOf(payload.agent)
+      if (sessionId === undefined) return
+      const change = payload.change
+      const operation = typeof change.operation === 'string' ? change.operation : undefined
+      let ref = normalizeGoalRef(change.ref)
+      let goal = null
+      if (operation !== 'clear' && isRecord(change.goal)) {
+        goal = normalizeGoalView(change.goal) ?? null
+        if (goal === null) return
+        ref = normalizeGoalRef({ id: goal.id, revision: goal.revision }) ?? ref
+      } else if (operation !== 'clear' && change.goal !== undefined) {
+        return
+      }
+      this.publishGoalUpdate(sessionId, { goal, operation, ref, source: 'goal/changed' })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Fold durable `goal/change` session events into the current GoalView. */
+  handleGoalChangeEvent(session, sessionId, event) {
+    try {
+      const data = event?.data
+      if (!isRecord(data)) return
+      const operation = typeof data.operation === 'string' ? data.operation : undefined
+      let goal = null
+      let ref
+      if (operation === 'clear') {
+        ref = normalizeGoalRef(data.cleared)
+      } else if (isRecord(data.goal)) {
+        const previous = this.goalStates.get(sessionId)?.goal
+        let activation = 'disarmed'
+        if (operation === 'create' || operation === 'resume') activation = 'armed'
+        else if (operation === 'pause' || operation === 'complete' || operation === 'block') activation = 'disarmed'
+        else if (typeof previous?.activation === 'string') activation = previous.activation
+        const fallbackTime = typeof event.time === 'number' ? event.time : Date.now()
+        goal = normalizeGoalView({
+          ...data.goal,
+          roundsStarted: typeof data.roundsStarted === 'number' ? data.roundsStarted : 0,
+          createdAt: typeof data.createdAt === 'number' ? data.createdAt : fallbackTime,
+          updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : fallbackTime,
+          activation,
+        }) ?? null
+        if (goal === null || typeof goal.id !== 'string') return
+        ref = { id: goal.id, revision: goal.revision }
+      } else {
+        return
+      }
+      this.publishGoalUpdate(sessionId, {
+        goal,
+        operation,
+        ref,
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        source: 'session/event',
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Observe process-local goal activation changes and emit both notifications. */
+  handleGoalActivationChanged(payload) {
+    try {
+      if (!isRecord(payload)) return
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+        ? payload.sessionId
+        : undefined
+      if (sessionId === undefined) return
+      const rawGoal = payload.goal
+      const info = isRecord(rawGoal)
+        && typeof rawGoal.id === 'string'
+        && rawGoal.id !== ''
+        && typeof rawGoal.revision === 'number'
+        && Number.isSafeInteger(rawGoal.revision)
+        && (rawGoal.activation === 'armed' || rawGoal.activation === 'disarmed')
+        ? { id: rawGoal.id, revision: rawGoal.revision, activation: rawGoal.activation }
+        : undefined
+      this.broadcast('goals', sessionId, 'goals/activation', {
+        sessionId,
+        ...(info === undefined ? {} : { goal: { ...info } }),
+      })
+      if (info === undefined) return
+      const cached = this.goalStates.get(sessionId)?.goal
+      let view
+      if (cached !== undefined && cached !== null && cached.id === info.id && cached.revision === info.revision) {
+        view = normalizeGoalView({ ...cached, activation: info.activation })
+      } else {
+        const agent = getAgent(this.ctx, sessionId)
+        const service = safeGet(this.ctx, 'goals')
+        if (agent !== undefined && service !== undefined && typeof service.get === 'function') {
+          try {
+            const current = service.get(agent)
+            if (isRecord(current) && current.id === info.id && current.revision === info.revision) {
+              view = normalizeGoalView({ ...current, activation: info.activation })
+            }
+          } catch {
+            // Fall through to the projection.
+          }
+        }
+        if (view === undefined) {
+          const session = getSession(this.ctx, sessionId)
+          const projected = goalViewFromProjection(this.ctx, session, info.activation)
+          if (projected !== undefined && projected.id === info.id && projected.revision === info.revision) {
+            view = projected
+          }
+        }
+      }
+      if (view === undefined) return
+      this.publishGoalUpdate(sessionId, {
+        goal: view,
+        ref: { id: view.id, revision: view.revision },
+        source: 'goal/activation-changed',
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Handle goals.get / goals/get / goals/state. */
+  handleGoalsGet(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'goals.get params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const service = this.requireService('goals', ['get'], 'goals')
+    const agent = getAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    let raw
+    try {
+      raw = service.get(agent)
+    } catch (error) {
+      throw mapGoalError(error, 'goals.get failed')
+    }
+    let goal = null
+    if (raw !== undefined && raw !== null) {
+      const normalized = normalizeGoalView(raw)
+      if (normalized === undefined || typeof normalized.id !== 'string' || normalized.id === '') {
+        throw new RpcError(ERRORS.INTERNAL, 'goals.get returned an invalid goal view')
+      }
+      goal = normalized
+      const previous = this.goalStates.get(sessionId)
+      const ref = { id: goal.id, revision: goal.revision }
+      this.goalStates.set(sessionId, {
+        goal,
+        ref,
+        ...(previous?.seq === undefined ? {} : { seq: previous.seq }),
+        signature: goalSignature(goal, ref),
+      })
+    } else {
+      this.goalStates.set(sessionId, { goal: null, signature: goalSignature(null, undefined) })
+    }
+    const seq = this.goalStates.get(sessionId)?.seq
+    return {
+      sessionId,
+      goal,
+      ...(typeof seq === 'number' ? { seq } : {}),
+    }
+  }
+
+  /** Handle goals.control / goals/control for every native GoalService mutation. */
+  handleGoalsControl(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'goals.control params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const action = requiredString(params, 'action')
+    const actionMethods = {
+      create: 'create',
+      edit: 'edit',
+      pause: 'pause',
+      resume: 'resume',
+      complete: 'complete',
+      block: 'block',
+      clear: 'clear',
+      disarm: 'disarm',
+    }
+    if (!Object.hasOwn(actionMethods, action)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, `Unknown goal action: ${action}`, {
+        code: 'INVALID_PARAMS',
+        field: 'action',
+        supported: Object.keys(actionMethods),
+      })
+    }
+    const service = this.requireService('goals', [actionMethods[action]], 'goals')
+    const agent = getAgent(this.ctx, sessionId)
+    if (agent === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    let goal = null
+    let ref
+    try {
+      switch (action) {
+        case 'create': {
+          const request = { objective: params.objective }
+          if (Object.hasOwn(params, 'maxGoalRounds') && params.maxGoalRounds !== undefined) {
+            request.maxGoalRounds = params.maxGoalRounds
+          }
+          const view = normalizeGoalView(service.create(agent, request))
+          if (view === undefined || typeof view.id !== 'string' || view.id === '') {
+            throw new RpcError(ERRORS.INTERNAL, 'goals.create returned an invalid goal view')
+          }
+          goal = view
+          ref = { id: view.id, revision: view.revision }
+          break
+        }
+        case 'edit': {
+          const currentRef = requireGoalRef(params)
+          const request = {}
+          if (Object.hasOwn(params, 'objective') && params.objective !== undefined) {
+            request.objective = params.objective
+          }
+          if (Object.hasOwn(params, 'maxGoalRounds') && params.maxGoalRounds !== undefined) {
+            request.maxGoalRounds = params.maxGoalRounds
+          }
+          const view = normalizeGoalView(service.edit(agent, currentRef, request))
+          if (view === undefined || typeof view.id !== 'string' || view.id === '') {
+            throw new RpcError(ERRORS.INTERNAL, 'goals.edit returned an invalid goal view')
+          }
+          goal = view
+          ref = { id: view.id, revision: view.revision }
+          break
+        }
+        case 'pause':
+        case 'resume':
+        case 'complete': {
+          const currentRef = requireGoalRef(params)
+          const view = normalizeGoalView(service[action](agent, currentRef))
+          if (view === undefined || typeof view.id !== 'string' || view.id === '') {
+            throw new RpcError(ERRORS.INTERNAL, `goals.${action} returned an invalid goal view`)
+          }
+          goal = view
+          ref = { id: view.id, revision: view.revision }
+          break
+        }
+        case 'block': {
+          const currentRef = requireGoalRef(params)
+          const view = normalizeGoalView(service.block(agent, currentRef, params.reason))
+          if (view === undefined || typeof view.id !== 'string' || view.id === '') {
+            throw new RpcError(ERRORS.INTERNAL, 'goals.block returned an invalid goal view')
+          }
+          goal = view
+          ref = { id: view.id, revision: view.revision }
+          break
+        }
+        case 'clear': {
+          const currentRef = requireGoalRef(params)
+          const cleared = normalizeGoalRef(service.clear(agent, currentRef))
+          if (cleared === undefined) {
+            throw new RpcError(ERRORS.INTERNAL, 'goals.clear returned an invalid goal ref')
+          }
+          goal = null
+          ref = cleared
+          break
+        }
+        case 'disarm': {
+          const raw = service.disarm(agent)
+          if (raw === undefined || raw === null) {
+            goal = null
+          } else {
+            const view = normalizeGoalView(raw)
+            if (view === undefined || typeof view.id !== 'string' || view.id === '') {
+              throw new RpcError(ERRORS.INTERNAL, 'goals.disarm returned an invalid goal view')
+            }
+            goal = view
+            ref = { id: view.id, revision: view.revision }
+          }
+          break
+        }
+        default:
+          break
+      }
+    } catch (error) {
+      if (error instanceof RpcError) throw error
+      throw mapGoalError(error, `goals.${action} failed`)
+    }
+    if (goal !== null || action === 'clear') {
+      this.publishGoalUpdate(sessionId, {
+        goal,
+        operation: action,
+        ref,
+        source: 'goals.control',
+      })
+    }
+    const seq = this.goalStates.get(sessionId)?.seq
+    return {
+      sessionId,
+      action,
+      goal,
+      ...(ref === undefined ? {} : { ref }),
+      ...(typeof seq === 'number' ? { seq } : {}),
+    }
+  }
+
+  // ── P2: queue and steer ─────────────────────────────────────────────────
+
+  /** Resolve a live Agent through ctx.agents for queue operations. */
+  requireQueueAgent(sessionId) {
+    const agents = this.requireService('agents', ['get'], 'queue')
+    let agent
+    try {
+      agent = agents.get(sessionId)
+    } catch (error) {
+      throw mapQueueError(error, 'agents.get failed')
+    }
+    if (agent === undefined || agent === null) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    return agent
+  }
+
+  /** Reject ordinary queue mutation of a subagent-owned child Session. */
+  requireQueueMutableAgent(agent, sessionId) {
+    const header = sessionHeaderOf(agent?.session)
+      ?? (isRecord(agent?.session) ? agent.session : undefined)
+    if (header?.origin === 'subagent') {
+      throw new RpcError(
+        ERRORS.CONFLICT,
+        `Session is owned by subagent routing; use subagents.prompt for ${sessionId}`,
+        { code: 'SUBAGENT_OWNED', sessionId },
+      )
+    }
+  }
+
+  /** Record or read the observation time of one pending inbox message. */
+  noteQueueMeta(sessionId, messageId, createdAt) {
+    if (typeof messageId !== 'string' || messageId === '' || typeof createdAt !== 'number') return
+    let meta = this.queueMeta.get(sessionId)
+    if (meta === undefined) {
+      meta = new Map()
+      this.queueMeta.set(sessionId, meta)
+    }
+    if (!meta.has(messageId)) meta.set(messageId, createdAt)
+  }
+
+  /** Resolve when one pending message entered the inbox, when observable. */
+  queueCreatedAtFor(sessionId, session, messageId) {
+    if (typeof messageId !== 'string' || messageId === '') return undefined
+    let meta = this.queueMeta.get(sessionId)
+    const known = meta?.get(messageId)
+    if (typeof known === 'number') return known
+    if (session === undefined) return undefined
+    const events = sessionEvents(session)
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type !== 'agent/inbox/spliced') continue
+      const inserted = event?.data?.inserted
+      if (!Array.isArray(inserted)) continue
+      if (!inserted.some(message => message?.id === messageId)) continue
+      const time = typeof event.time === 'number' ? event.time : undefined
+      if (time !== undefined) this.noteQueueMeta(sessionId, messageId, time)
+      return time
+    }
+    return undefined
+  }
+
+  /** Build one normalized queue item with placement, summary, and ordinal. */
+  queueItemFor(sessionId, session, message, placement, ordinal) {
+    const content = Array.isArray(message?.content) ? message.content : []
+    const source = isRecord(message?.source) ? message.source : undefined
+    const rpcId = source?.kind === 'user' && typeof source.rpcId === 'string' && source.rpcId !== ''
+      ? source.rpcId
+      : undefined
+    const createdAt = this.queueCreatedAtFor(sessionId, session, message?.id)
+    const mode = placement === 'queued' ? 'queue' : placement === 'steering' ? 'steer' : 'context'
+    return {
+      id: typeof message?.id === 'string' ? message.id : String(message?.id ?? ''),
+      placement,
+      mode,
+      ...(rpcId === undefined ? {} : { rpcId }),
+      ordinal,
+      ...(createdAt === undefined ? {} : { createdAt }),
+      content: cloneJson(content),
+      summary: summarizeQueueContent(content),
+    }
+  }
+
+  /** Snapshot the live Agent's inbox in delivery order. */
+  queueSnapshot(sessionId, agent) {
+    const inbox = agent?.inbox
+    const nextTurnMessages = Array.isArray(inbox?.nextTurn) ? inbox.nextTurn : undefined
+    const nextStepMessages = Array.isArray(inbox?.nextStep) ? inbox.nextStep : undefined
+    if (nextTurnMessages === undefined && nextStepMessages === undefined) return undefined
+    const session = getSession(this.ctx, sessionId)
+    let ordinal = 0
+    const nextTurn = (nextTurnMessages ?? []).map(message => (
+      this.queueItemFor(sessionId, session, message, 'queued', ordinal++)
+    ))
+    const nextStep = (nextStepMessages ?? []).map(message => {
+      const placement = message?.source?.kind === 'user' ? 'steering' : 'context'
+      return this.queueItemFor(sessionId, session, message, placement, ordinal++)
+    })
+    return {
+      sessionId,
+      running: agent?.status === 'running',
+      nextTurn,
+      nextStep,
+      items: [...nextTurn, ...nextStep],
+    }
+  }
+
+  /** Broadcast one deduplicated queue/updated replacement snapshot. */
+  publishQueueUpdate(sessionId, agent, { seq, source } = {}) {
+    if (this.closed) return
+    const snapshot = this.queueSnapshot(sessionId, agent)
+    if (snapshot === undefined) return
+    const signature = JSON.stringify({
+      running: snapshot.running,
+      nextTurn: snapshot.nextTurn.map(item => [item.id, item.placement, item.mode, item.rpcId ?? null, item.content]),
+      nextStep: snapshot.nextStep.map(item => [item.id, item.placement, item.mode, item.rpcId ?? null, item.content]),
+    })
+    if (this.queueFingerprints.get(sessionId) === signature) return
+    this.queueFingerprints.set(sessionId, signature)
+    this.broadcast('queue', sessionId, 'queue/updated', {
+      ...snapshot,
+      ...(typeof seq === 'number' ? { seq } : {}),
+    })
+  }
+
+  /** Observe live agent/inbox/inserted|claimed|discarded notifications. */
+  handleInboxEvent(kind, payload) {
+    try {
+      const agent = payload?.agent
+      const sessionId = sessionIdOf(agent)
+      if (sessionId === undefined) return
+      const message = payload?.message
+      if (kind === 'inserted' && isRecord(message) && typeof message.id === 'string') {
+        this.noteQueueMeta(sessionId, message.id, Date.now())
+      }
+      const currentAgent = agent ?? getAgent(this.ctx, sessionId)
+      if (currentAgent === undefined) return
+      this.publishQueueUpdate(sessionId, currentAgent, { source: `agent/inbox/${kind}` })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Fold durable `agent/inbox/spliced` session events into queue snapshots. */
+  handleInboxSplicedEvent(sessionId, event) {
+    try {
+      const data = event?.data
+      if (isRecord(data) && Array.isArray(data.inserted)) {
+        const time = typeof event.time === 'number' ? event.time : Date.now()
+        for (const message of data.inserted) {
+          if (isRecord(message) && typeof message.id === 'string') {
+            this.noteQueueMeta(sessionId, message.id, time)
+          }
+        }
+      }
+      const agent = getAgent(this.ctx, sessionId)
+      if (agent === undefined) return
+      this.publishQueueUpdate(sessionId, agent, {
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+        source: 'session/event',
+      })
+    } catch {
+      // Observer failures never disturb event forwarding.
+    }
+  }
+
+  /** Handle queue.list / queue/list. */
+  handleQueueList(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'queue.list params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const agent = this.requireQueueAgent(sessionId)
+    const snapshot = this.queueSnapshot(sessionId, agent)
+    if (snapshot === undefined) {
+      throw new RpcError(ERRORS.FEATURE_UNAVAILABLE, 'Agent inbox is unavailable', {
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'queue',
+        services: ['agents'],
+      })
+    }
+    return snapshot
+  }
+
+  /** Serialize image admission and enqueue per session, honoring abort. */
+  async serializeQueueAdmission(sessionId, task, signal) {
+    const prior = this.queueAdmissionChains.get(sessionId) ?? Promise.resolve()
+    let release
+    const gate = new Promise(resolve => {
+      release = resolve
+    })
+    const tail = prior.catch(() => {}).then(() => gate)
+    this.queueAdmissionChains.set(sessionId, tail)
+    try {
+      await awaitWithAbort(prior.catch(() => {}), signal)
+      if (signal?.aborted === true) throw cancelledError()
+      return await task()
+    } finally {
+      release()
+      void tail.then(() => {
+        if (this.queueAdmissionChains.get(sessionId) === tail) {
+          this.queueAdmissionChains.delete(sessionId)
+        }
+      })
+    }
+  }
+
+  /** Look up an already accepted prompt request id in local tracking or the log. */
+  findAcceptedQueueMessage(sessionId, session, requestId) {
+    const tracked = this.queueRequests.get(sessionId)?.get(requestId)
+    if (tracked !== undefined) return { id: tracked.itemId }
+    if (session === undefined) return undefined
+    const events = sessionEvents(session)
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      const messages = event?.type === 'agent/inbox/spliced'
+        ? event?.data?.inserted
+        : event?.type === 'user/message' ? [event?.data] : undefined
+      if (!Array.isArray(messages)) continue
+      for (const message of messages) {
+        if (!isRecord(message) || !isRecord(message.source)) continue
+        const source = message.source
+        if ((source.kind === 'user' || source.kind === 'retry') && source.rpcId === requestId) {
+          return { id: typeof message.id === 'string' ? message.id : '' }
+        }
+      }
+    }
+    return undefined
+  }
+
+  /** Best-effort model image capability validation matching the session controller. */
+  async checkQueueImageModel(agent, signal) {
+    const current = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+    const llm = safeGet(this.ctx, 'llm')
+    if (!isRecord(current) || llm === undefined || typeof llm.resolveModelInfo !== 'function') return
+    let model
+    try {
+      model = await awaitWithAbort(llm.resolveModelInfo(current.provider, current.model), signal)
+    } catch (error) {
+      if (error instanceof RpcError || signal?.aborted === true) throw error
+      throw mapQueueError(error, 'Failed to resolve model image support')
+    }
+    if (Array.isArray(model?.inputModalities) && !model.inputModalities.includes('image')) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, `Model "${current.model}" does not support image input.`, {
+        code: 'MODEL_DOES_NOT_SUPPORT_IMAGES',
+      })
+    }
+  }
+
+  /** Handle queue.submit / queue/submit (queue or steer). */
+  async handleQueueSubmit(params, signal) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'queue.submit params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const mode = params.mode === undefined ? 'queue' : params.mode
+    if (mode !== 'queue' && mode !== 'steer') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'mode must be "queue" or "steer"', {
+        code: 'INVALID_PARAMS',
+        field: 'mode',
+      })
+    }
+    const agent = this.requireQueueAgent(sessionId)
+    this.requireQueueMutableAgent(agent, sessionId)
+    if (mode === 'steer' && typeof agent.steer !== 'function') {
+      throw featureUnavailable('queue', ['agents'])
+    }
+    if (mode === 'queue' && typeof agent.followup !== 'function') {
+      throw featureUnavailable('queue', ['agents'])
+    }
+    const { parts, hasImage } = parsePromptContentParts(params.content)
+    const requestId = optionalString(params, 'requestId')
+      ?? `sideband-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
+    let clientTimeZone
+    if (params.clientTimeZone !== undefined) {
+      const canonical = canonicalClientTimeZone(params.clientTimeZone)
+      if (canonical === undefined) {
+        throw new RpcError(
+          ERRORS.INVALID_PARAMS,
+          'clientTimeZone must be UTC or a valid IANA Area/Location name',
+          { code: 'SESSION_INVALID_TIME_ZONE', field: 'clientTimeZone' },
+        )
+      }
+      clientTimeZone = canonical
+    }
+    if (signal?.aborted === true) throw cancelledError('Queue submission cancelled')
+    return await this.serializeQueueAdmission(sessionId, async () => {
+      if (signal?.aborted === true) throw cancelledError('Queue submission cancelled')
+      const currentAgent = this.requireQueueAgent(sessionId)
+      this.requireQueueMutableAgent(currentAgent, sessionId)
+      const duplicate = this.findAcceptedQueueMessage(sessionId, currentAgent.session, requestId)
+      if (duplicate !== undefined) {
+        const snapshot = this.queueSnapshot(sessionId, currentAgent)
+        return {
+          accepted: true,
+          sessionId,
+          requestId,
+          itemId: duplicate.id,
+          mode,
+          duplicate: true,
+          ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+          ...(snapshot === undefined ? {} : { queue: snapshot }),
+        }
+      }
+      let contentBlocks
+      try {
+        if (hasImage) {
+          await this.checkQueueImageModel(currentAgent, signal)
+          const attachments = this.requireService('attachments', ['admitPromptContent'], 'queue')
+          const admitted = await awaitWithAbort(attachments.admitPromptContent(parts), signal)
+          if (!Array.isArray(admitted)) {
+            throw new RpcError(ERRORS.INTERNAL, 'attachments.admitPromptContent returned an invalid result')
+          }
+          contentBlocks = admitted.map(part => {
+            if (part?.type === 'text') return { type: 'text', text: part.text }
+            if (part?.type === 'image') return { type: 'image', attachment: cloneJson(part.attachment) }
+            if (part?.type === 'file') return { type: 'file', attachment: cloneJson(part.attachment) }
+            return cloneJson(part)
+          })
+        } else {
+          contentBlocks = parts.map(part => ({ type: 'text', text: part.text }))
+        }
+      } catch (error) {
+        if (error instanceof RpcError) throw error
+        if (isAbortError(error, signal)) throw cancelledError('Queue submission cancelled')
+        throw mapQueueError(error, 'Queue content admission failed')
+      }
+      if (signal?.aborted === true) throw cancelledError('Queue submission cancelled')
+      const agents = this.requireService('agents', ['get'], 'queue')
+      let liveCheck
+      try {
+        liveCheck = agents.get(sessionId)
+      } catch {
+        liveCheck = undefined
+      }
+      if (liveCheck !== currentAgent) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+          code: 'SESSION_NOT_LIVE',
+          sessionId,
+        })
+      }
+      const itemId = randomUUID()
+      const message = freezeDeep({
+        id: itemId,
+        role: 'user',
+        content: contentBlocks,
+        source: {
+          kind: 'user',
+          rpcId: requestId,
+          ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+        },
+      })
+      try {
+        if (mode === 'steer') currentAgent.steer(message)
+        else currentAgent.followup(message)
+      } catch (error) {
+        if (error instanceof RpcError) throw error
+        if (isAbortError(error, signal)) throw cancelledError('Queue submission cancelled')
+        throw mapQueueError(error, `queue.submit ${mode} failed`)
+      }
+      let requests = this.queueRequests.get(sessionId)
+      if (requests === undefined) {
+        requests = new Map()
+        this.queueRequests.set(sessionId, requests)
+      }
+      requests.set(requestId, {
+        itemId,
+        mode,
+        ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+      })
+      const snapshot = this.queueSnapshot(sessionId, currentAgent)
+      if (snapshot !== undefined) this.publishQueueUpdate(sessionId, currentAgent, { source: 'queue.submit' })
+      return {
+        accepted: true,
+        sessionId,
+        requestId,
+        itemId,
+        mode,
+        ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+        ...(snapshot === undefined ? {} : { queue: snapshot }),
+      }
+    }, signal)
+  }
+
+  /** Handle queue.update / queue/update for pending inbox mutations. */
+  handleQueueUpdate(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'queue.update params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const itemId = requiredString(params, 'itemId')
+    const action = params.action
+    if (!isRecord(action) || (action.kind !== 'edit' && action.kind !== 'remove' && action.kind !== 'steer')) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'action.kind must be "edit", "remove", or "steer"', {
+        code: 'INVALID_PARAMS',
+        field: 'action',
+      })
+    }
+    let editContent
+    if (action.kind === 'edit') editContent = parseQueueEditContent(action.content)
+    const agent = this.requireQueueAgent(sessionId)
+    this.requireQueueMutableAgent(agent, sessionId)
+    const inbox = agent.inbox
+    if (!isRecord(inbox)
+      || !Array.isArray(inbox.nextTurn)
+      || !Array.isArray(inbox.nextStep)) {
+      throw new RpcError(ERRORS.FEATURE_UNAVAILABLE, 'Agent inbox is unavailable', {
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'queue',
+        services: ['agents'],
+      })
+    }
+    const nextTurn = inbox.nextTurn.find(message => message?.id === itemId)
+    const nextStep = inbox.nextStep.find(message => message?.id === itemId)
+    const target = nextTurn !== undefined ? 'next-turn' : nextStep !== undefined ? 'next-step' : undefined
+    if (target === undefined) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Queue item is no longer pending: ${itemId}`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        sessionId,
+        itemId,
+      })
+    }
+    const located = target === 'next-turn' ? nextTurn : nextStep
+    if (action.kind === 'edit') {
+      if (typeof inbox.replace !== 'function') {
+        throw featureUnavailable('queue', ['agents'])
+      }
+      const replacement = freezeDeep({
+        ...cloneJson(located),
+        content: editContent,
+      })
+      let replaced
+      try {
+        replaced = inbox.replace(itemId, replacement)
+      } catch (error) {
+        throw mapQueueError(error, 'queue.update edit failed')
+      }
+      if (replaced === false) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Queue item is no longer pending: ${itemId}`, {
+          code: 'QUEUE_ITEM_NOT_FOUND',
+          sessionId,
+          itemId,
+        })
+      }
+    } else if (action.kind === 'remove') {
+      if (typeof inbox.remove !== 'function') {
+        throw featureUnavailable('queue', ['agents'])
+      }
+      let removed
+      try {
+        removed = inbox.remove(itemId)
+      } catch (error) {
+        throw mapQueueError(error, 'queue.update remove failed')
+      }
+      if (removed === false) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Queue item is no longer pending: ${itemId}`, {
+          code: 'QUEUE_ITEM_NOT_FOUND',
+          sessionId,
+          itemId,
+        })
+      }
+      const source = located?.source
+      if (source?.kind === 'user' && typeof source.rpcId === 'string') {
+        const fileUploads = safeGet(this.ctx, 'fileUploads')
+        if (fileUploads !== undefined && typeof fileUploads.retirePrompt === 'function') {
+          try {
+            fileUploads.retirePrompt(agent, source.rpcId)
+          } catch {
+            // Upload retirement is best effort.
+          }
+        }
+      }
+    } else {
+      if (target !== 'next-turn' || agent.status !== 'running') {
+        throw new RpcError(ERRORS.CONFLICT, 'Current turn no longer accepts steering', {
+          code: 'STEER_UNAVAILABLE',
+          sessionId,
+          itemId,
+        })
+      }
+      if (typeof inbox.remove !== 'function' || typeof agent.steer !== 'function') {
+        throw featureUnavailable('queue', ['agents'])
+      }
+      let removed
+      try {
+        removed = inbox.remove(itemId)
+      } catch (error) {
+        throw mapQueueError(error, 'queue.update steer failed')
+      }
+      if (removed === false) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Queue item is no longer pending: ${itemId}`, {
+          code: 'QUEUE_ITEM_NOT_FOUND',
+          sessionId,
+          itemId,
+        })
+      }
+      try {
+        agent.steer(freezeDeep(cloneJson(located)))
+      } catch (error) {
+        throw mapQueueError(error, 'queue.update steer failed')
+      }
+    }
+    const snapshot = this.queueSnapshot(sessionId, agent)
+    if (snapshot !== undefined) this.publishQueueUpdate(sessionId, agent, { source: 'queue.update' })
+    return {
+      accepted: true,
+      sessionId,
+      itemId,
+      action: action.kind,
+      ...(snapshot === undefined ? {} : { queue: snapshot }),
+    }
+  }
+
+  /** Handle queue.clear / queue.cancel for clearing all pending inbox input. */
+  handleQueueClear(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'queue.clear params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const agent = this.requireQueueAgent(sessionId)
+    this.requireQueueMutableAgent(agent, sessionId)
+    const inbox = agent.inbox
+    if (!isRecord(inbox)
+      || typeof inbox.clear !== 'function'
+      || !Array.isArray(inbox.nextTurn)
+      || !Array.isArray(inbox.nextStep)) {
+      throw new RpcError(ERRORS.FEATURE_UNAVAILABLE, 'Agent inbox is unavailable', {
+        code: 'FEATURE_UNAVAILABLE',
+        feature: 'queue',
+        services: ['agents'],
+      })
+    }
+    const cleared = inbox.nextTurn.length + inbox.nextStep.length
+    try {
+      inbox.clear()
+    } catch (error) {
+      throw mapQueueError(error, 'queue.clear failed')
+    }
+    const snapshot = this.queueSnapshot(sessionId, agent)
+    if (snapshot !== undefined) this.publishQueueUpdate(sessionId, agent, { source: 'queue.clear' })
+    return {
+      accepted: true,
+      sessionId,
+      cleared,
+      ...(snapshot === undefined ? {} : { queue: snapshot }),
+    }
   }
 
   /** Collect the current subagent snapshot for resync. */
