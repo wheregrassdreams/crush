@@ -13,7 +13,7 @@ metadata/title/rename/list/transcript, and basic snapshot resync. It writes
 nothing to stdout: the `acp` profile reserves stdout for ACP frames. It uses
 only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
 
-## Status: P0 + P1 features implemented, tested only against a mock ctx
+## Status: P0 + P1 features implemented; mock smoke test + isolated real-DSH e2e
 
 - **Tested (Node 22, mock ctx, no DSH):** discovery file and mode `0600`,
   Unix socket and TCP fallback, bearer-token rejection, protocol-version
@@ -49,12 +49,33 @@ only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
     `sessions/updated` title/lifecycle/status/error/flush notifications;
   - resync: `resync` snapshot (subagents/compaction/session-meta/cursors/limits)
     and `session/resync` per-session snapshot with `afterSeq`.
-- **Not tested with a real DSH process:** loading the row through the Cordis
-  loader, `inject: [acpAppStartup]` gating, live event payloads, approval
-  ordering with `dsh-acp`, real `ctx.jobs`/`permissionPresets`/`subagents`/
-  `compaction`/`sessionTitle` behavior, and real `llm/stream` compaction
-  chunks. Those payload shapes come from the installed DSH `0.2.2-rc.5`
-  sources.
+- **Verified against a real DSH process (isolated e2e, no model request):**
+  `test/e2e-real-dsh.mjs` runs against DSH `0.2.2-rc.5` with temp
+  `HOME`/`DSH_HOME`/XDG dirs and verifies Cordis loader mounting plus
+  `inject: [acpAppStartup]` gating; discovery/socket permissions and bearer
+  auth; the ten-feature ready manifest (`streaming`, `session-events`,
+  `resync`, `commands`, `user-questions`, `permissions`, `subagents`,
+  `compaction`, `sessions`, `jobs`) with all eight service-backed features
+  reporting `servicesAvailable: true`, plus planned `goals`/`queue`;
+  subscription to all nine implemented channels and rejection of planned
+  channels; ACP `session/new`/`session/close`; live `session/event`,
+  `permissions/changed`, and `sessions/updated` notifications; commands,
+  permissions, and jobs reads; P1 `sessions.list`/`metadata`/detail/
+  transcript (log + surface)/rename and title notifications;
+  no-compaction `compaction.summary`; empty `subagents.list`; and
+  `resync`/`session/resync` snapshots with limits. See
+  [`docs/DSH_ACP_SIDEBAND_E2E.md`](../../docs/DSH_ACP_SIDEBAND_E2E.md) for
+  the full run report.
+- **Still not exercised in real DSH (model/turn-driven paths):** live
+  `assistant/stream` frames and broader durable message/tool/compaction
+  events, subagent lifecycle/prompt/interrupt/transcript with a real child,
+  compaction start/summary/end/prune and live `llm/stream` summary chunks,
+  approval waterfall ordering with `dsh-acp`, interactive
+  `userQuestions/request`/answer flow, active background `jobs` lifecycle,
+  successful `permissions.set`, matched/abortable `commands.execute`,
+  cold/persisted `sessionQuery` reads, and TCP fallback on a real DSH
+  process (TCP is covered by the mock smoke test). Those payload shapes
+  come from the installed DSH `0.2.2-rc.5` sources and the mock smoke test.
 - **Planned (advertised as `planned` in the handshake):** goals, queue/steer,
   and session fork/cancel/rewind. Full journal replay and active
   assistant-stream resync baseline are not included (basic snapshot only);
@@ -69,6 +90,7 @@ only Node built-ins (no dependencies, no `@deepseek-ai/*` imports).
 | `cordis.patch.yml` | Inserts `acp-completion-sideband` with `inject: [acpAppStartup]`; does not touch `acp`. |
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
 | `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx. |
+| `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access). |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
 | `icon.svg` | Original icon. |
 
@@ -165,7 +187,16 @@ dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events
 ```
 
 The mock does not exercise Cordis loader row activation or real DSH event
-payloads; those remain manual verification steps.
+payloads. For real-loader and subscriber coverage without a model request,
+run the isolated e2e test (requires Node 22+ and a local DSH
+`0.2.2-rc.5`):
+
+```sh
+DSH_BIN=/path/to/dsh node integrations/dsh-acp-completion/test/e2e-real-dsh.mjs
+```
+
+It uses temp `HOME`/`DSH_HOME`/XDG dirs and never reads or writes `~/.dsh`;
+model-driven paths listed under Status remain unexercised.
 
 ## Protocol
 

@@ -1,15 +1,17 @@
 # DSH ACP-completion sideband: real-DSH E2E (2026-12-15)
 
 Isolated end-to-end verification of `integrations/dsh-acp-completion/`
-against the real installed DSH `0.2.2-rc.5`. No plugin `index.js` or Go
-source was edited; the user's `~/.dsh`, running `dsh --profile acp`
-process, Nix store, and runtime directory were not modified.
+against the real installed DSH `0.2.2-rc.5`, updated for the P1 feature set
+(subagents, compaction, sessions metadata/title/list/transcript, basic
+snapshot resync). No plugin `index.js` or Go source was edited; the user's
+`~/.dsh`, running `dsh --profile acp` process, Nix store, and runtime
+directory were not modified.
 
 ## Environment
 
-- Worktree: `/tmp/crush-sb-e2e`, branch `test/sideband-e2e`, base
-  `8afd569ae` (`feat(sideband): support inbound userQuestions requests
-  and client calls`).
+- Worktree: `/tmp/crush-e2e-fix`, branch `fix/sideband-e2e-p1`, base
+  `687d2b9b4` (`test(sideband): add isolated real-DSH e2e test and report`,
+  which includes plugin P1 in `842e6d7d7`).
 - DSH: `/etc/profiles/per-user/zane/bin/dsh` (`dsh --version` =
   `0.2.2-rc.5`), Node v24.22.3
   (`/nix/store/c3whhi07xzraxd4xz0q9ac8f0krcnda1-nodejs-slim-24.22.3/bin/node`;
@@ -34,22 +36,10 @@ process, Nix store, and runtime directory were not modified.
 ## Exact command
 
 ```sh
-cd /tmp/crush-sb-e2e
+cd /tmp/crush-e2e-fix
 DSH_BIN=/etc/profiles/per-user/zane/bin/dsh \
   /nix/store/c3whhi07xzraxd4xz0q9ac8f0krcnda1-nodejs-slim-24.22.3/bin/node \
   integrations/dsh-acp-completion/test/e2e-real-dsh.mjs
-```
-
-The config composition was also checked read-only first with an
-equivalent temp environment:
-
-```sh
-dsh --profile acp --dump-config
-# composed tree contains:
-# - id: acp-completion-sideband
-#   name: '@local/dsh-acp-completion'
-#   inject: [acpAppStartup]
-#   config: {}
 ```
 
 ## Verified (final run: PASS)
@@ -58,21 +48,26 @@ Output of the committed script:
 
 ```text
 PASS ACP stdio initialize (deepseek-harness-acp protocol 1)
-PASS sideband discovery pid=1966232 transport=unix mode=0600
+PASS sideband discovery pid=2211269 transport=unix mode=0600
 PASS sideband rejects wrong bearer token (-32001 UNAUTHENTICATED)
-PASS sideband initialize + feature manifest (6 ready, 4 ready servicesAvailable=true, 6 planned)
+PASS sideband initialize + feature manifest (10 ready, 8 ready servicesAvailable=true, 2 planned)
 PASS sideband ping + live features
-PASS sideband subscribe (sub-1, channels=stream,session,commands,user-questions,permissions,jobs)
-PASS ACP session/new sessionId=bc3aa190-b545-4d27-8b87-e03cf5018b41
-PASS live sideband forwarding (3 session/event, 3 permissions/changed)
+PASS sideband subscribe (sub-1, channels=stream,session,commands,user-questions,permissions,jobs,subagents,compaction,session-meta)
+PASS sideband rejects planned subscribe channel (goals)
+PASS ACP session/new sessionId=f26f169c-bdea-4ed0-9815-3313a739250d
+PASS live sideband forwarding (3 session/event, 3 permissions/changed, sessions/updated kind=created)
 PASS sideband commands.list (5 commands) + unmatched commands.execute
 PASS sideband permissions.catalog + permissions.current + UNKNOWN_PRESET rejection
 PASS sideband jobs.list (session=0, global=0)
+PASS sideband sessions.list/metadata/transcript + rename/title notifications
+PASS sideband compaction.summary (no compaction: active=false, compactionId=null)
+PASS sideband subagents.list + subagents/list alias (0 children)
+PASS sideband resync (1 session-meta, snapshot-only) + session/resync afterSeq
 PASS ACP session/close + sideband unsubscribe
 PASS clean shutdown (exit 0, discovery/socket removed)
 PASS ACP stdout pure NDJSON (3 frames, no plugin bytes)
 PASS dsh stderr empty
-dsh-acp-completion real-DSH e2e: PASS ...
+dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)
 ```
 
 Details:
@@ -91,22 +86,33 @@ Details:
   token; discovery file and socket were mode `0600`. Wrong bearer token
   returned `-32001` with `data.code: "UNAUTHENTICATED"` and the
   connection closed.
-- **Handshake/manifest**: `requestedFeatures` included the six ready
-  names plus planned `resync`; `negotiatedFeatures` was exactly
-  `["streaming","session-events","commands","user-questions",
-  "permissions","jobs"]` (planned `resync` excluded). All six are
-  `state: "ready"`; `commands`, `user-questions`, `permissions`, and
-  `jobs` reported `servicesAvailable: true` against the real mounted
-  DSH services. `resync`, `subagents`, `compaction`, `goals`,
-  `sessions`, and `queue` are `state: "planned"`. Limits advertised
-  `maxMessageBytes: 16777216`. `ping` echoed and `features` returned the
-  live manifest.
-- **Subscribe/events**: `subscribe` with all six channels and session
-  `"*"` returned `sub-1` and empty advisory cursors. Creating a live ACP
-  session (`session/new`, cwd absolute, `mcpServers: []`) produced 3
-  durable `session/event` frames (`permission/preset`,
-  `sandbox/mode`, `approval/policy` with `seq` 0..2) and 3 matching
-  `permissions/changed` notifications over the sideband.
+- **Handshake/manifest**: `requestedFeatures` requested all 10 ready
+  features plus both planned features (`goals`, `queue`);
+  `negotiatedFeatures` was exactly the 10 ready names in manifest order:
+  `["streaming","session-events","resync","commands",
+  "user-questions","permissions","subagents","compaction","sessions",
+  "jobs"]`. All 10 reported `state: "ready"` with the expected `methods`;
+  all 8 service-backed ready features (`resync`, `commands`,
+  `user-questions`, `permissions`, `subagents`, `compaction`, `sessions`,
+  `jobs`) reported the expected `services` lists and
+  `servicesAvailable: true` because the isolated ACP profile mounts all
+  optional DSH services. `goals` and `queue` reported
+  `state: "planned"` with boolean `servicesAvailable` (both services were
+  also present, but the features were excluded from negotiation).
+  `limits.maxMessageBytes` was `16777216`. `ping` echoed and `features`
+  returned the matching live manifest.
+- **Subscribe/events**: `subscribe` with all nine channels
+  (`stream`, `session`, `commands`, `user-questions`, `permissions`,
+  `jobs`, `subagents`, `compaction`, `session-meta`) and session `"*"`
+  returned `sub-1` and empty advisory cursors. A subsequent `subscribe`
+  requesting the planned `goals` channel was rejected with `-32602` and
+  `data.supported` equal to the nine implemented channels, without
+  replacing the live subscription. Creating a live ACP session
+  (`session/new`, cwd absolute, `mcpServers: []`) produced 3 durable
+  `session/event` frames (`permission/preset`, `sandbox/mode`,
+  `approval/policy` with `seq` 0..2), 3 matching `permissions/changed`
+  notifications, and a `sessions/updated` notification with
+  `kind: "created"` over `session-meta`.
 - **Commands**: `commands.list` for the live session returned 5
   descriptors: `compact`, `feedback`, `goal`, `permission`, `plan`;
   `permission` had `source: "@deepseek-ai/dsh-permission-presets"` and
@@ -123,38 +129,89 @@ Details:
   `data.code: "UNKNOWN_PRESET"` without state change.
 - **Jobs**: `jobs.list` with the session and globally both returned
   `{jobs: []}` (no job was created).
+- **P1 sessions**: `sessions.list` returned the live session with
+  `live: true`, `running: false`, `blank: true`, `cwd` equal to the
+  workspace, and numeric `createdAt`/`updatedAt`; `session/list` with
+  `cwd` filter included it. `sessions.metadata` with the session id
+  returned one matching summary and reported a missing id as `-32005`
+  (`data.code: "SESSION_NOT_FOUND"`). `session/metadata` returned the
+  header id, `live: true`, `liveAgent: true`, and matching summary.
+  `sessions.transcript` returned `live: true`, 3 ascending durable events,
+  `hasMore: false`, numeric `cursor`, and an `afterSeq` page containing
+  only later seqs; `session/transcript` with `view: "surface"` also
+  succeeded. `sessions.rename` returned the new title, numeric `seq`, and
+  updated metadata, emitted the durable `session/title` event and a
+  `sessions/updated` (`kind: "title"`) notification; whitespace-only
+  titles were rejected with `-32602` (`SESSION_TITLE_INVALID`).
+- **P1 compaction**: `compaction.summary` for the fresh session returned
+  exactly `{sessionId, active: false, compactionId: null}` (no
+  compaction transaction).
+- **P1 subagents**: `subagents.list` for the fresh parent session
+  returned matching `sessionId`/`parentSessionId` and `entries: []`;
+  the `subagents/list` alias with `sessionId` and `recursive: false`
+  also returned no children.
+- **P1 resync**: `resync` with `sessions: [sessionId]` returned an
+  `rs-N` id, numeric `generatedAt`, all three channels
+  (`subagents.entries: []`, `compaction.snapshots: []`,
+  `session-meta.sessions` with the renamed title), a numeric cursor for
+  the session, and the exact snapshot-only limits (`snapshotOnly: true`,
+  `fullJournalReplay: false`, `assistantStreamBaseline: false`).
+  `resync` with `channels: ["session-meta"]` and no session filter
+  returned `sessions: ["*"]` and only that channel. A `resync` with
+  channel `stream` was rejected with `-32602` and
+  `data.supported: ["subagents","compaction","session-meta"]`.
+  `session/resync` with `sessionId` and `afterSeq: 0` returned the
+  header, title/titleSnapshot, only events with `seq > 0`, `hasMore:
+  false`, cursor, metadata, all three channel snapshots, and the same
+  limits.
 - **Shutdown/cleanup**: ACP `session/close` returned `{}`, sideband
   `unsubscribe` returned `{subscriptionId: null}`, stdin EOF exited
   cleanly with code 0, and the discovery file and socket were removed.
-  The script removed its temp directory. The user's real
-  `~/.dsh/profiles/acp` checksums were identical before and after, and
-  the user's existing `dsh --profile acp` process was not touched.
+  The script removed its temp directory (0 leftover
+  `dsh-sideband-e2e-*` directories before and after). The user's real
+  `~/.dsh/profiles/acp` content/size/mtime checksum was identical before
+  and after (`66cf40e3...`), and the user's existing `dsh` processes
+  (including the running `--profile acp`) were untouched.
 
 ## Blockers / findings
 
-- No blockers or plugin defects found in the exercised paths.
+- No blockers or plugin defects found in the exercised paths; no plugin
+  source change was needed.
+- The P1 feature manifest and handlers match the protocol document. The
+  test expectation was corrected from the pre-P1 six-feature set to the
+  ten ready features plus `goals`/`queue` planned, and the manifest's
+  notification method is `sessions/updated` (slash), matching the plugin
+  and protocol doc.
+- All optional DSH services referenced by ready and planned feature
+  manifests resolve in the isolated ACP profile, so all eight ready
+  service-backed features report `servicesAvailable: true`.
 - No pnpm or network install was needed; a local `node_modules` symlink
   plus `file:` dependency in the isolated profile was sufficient.
-- **Suggested follow-up (not changed in this slice)**:
-  - Update `integrations/dsh-acp-completion/README.md`, whose "Status"
-    still says "tested only against a mock ctx" / loader not tested with
-    a real DSH process; link this report and optionally add a
-    `test:e2e` package script.
-  - Consider documenting the explicit `DSH_SIDEBAND_SOCKET` /
-    `DSH_SIDEBAND_DISCOVERY` isolation requirement for tests that share
-    an `XDG_RUNTIME_DIR` with a real profile.
 
 ## Residual risks / not exercised
 
 - Actual live `assistant/stream` frames and broader durable
-  message/tool `session/event` payloads require `session/prompt` and a
-  real model/API key; only the streaming handshake/subscription and
-  session-creation events were verified here.
+  message/tool/compaction `session/event` payloads require
+  `session/prompt` and a real model/API key; only the streaming
+  handshake/subscription and session-creation events were verified here.
+- Subagent lifecycle paths (`subagents/update` start/end/catalog/status,
+  `subagents.prompt`, `subagents.interrupt`, `subagents.transcript` with
+  a real child) were not triggered because the temp profile has no model
+  turn or subagent run; only empty `subagents.list`/alias and resync
+  snapshots were verified.
+- Compaction transitions (`compaction/update` start/summary/end/prune and
+  live `compaction/summaryChunk` from `llm/stream`) were not triggered;
+  only the no-compaction `compaction.summary` and empty resync snapshot
+  paths were verified.
 - Approval waterfall observation (`approval/request`), interactive
   `userQuestions/request`/answer flow, active background `jobs` lifecycle
   (`jobs.get`/`output`/kill/events), successful `permissions.set`,
-  and abortable `commands.execute` were not triggered (they need a
-  model-driven turn or a live job).
+  matched/abortable `commands.execute`, and cold/persisted `sessionQuery`
+  paths were not triggered (they need a model-driven turn, a live job, or
+  persisted sessions).
 - Unix socket transport was verified; TCP fallback remains covered only
-  by the mock smoke test. The user's real profile/provider configuration
-  was intentionally not exercised.
+  by the mock smoke test. `servicesAvailable: true` for P1 features is
+  asserted for this DSH 0.2.2-rc.5 profile; a profile missing optional
+  services would need those assertions relaxed to typed
+  `FEATURE_UNAVAILABLE` checks. The user's real profile/provider
+  configuration was intentionally not exercised.

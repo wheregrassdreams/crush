@@ -26,10 +26,19 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const bundleDir = path.resolve(scriptDir, '..')
 const bundleName = '@local/dsh-acp-completion'
 const dshBin = process.env.DSH_BIN || 'dsh'
-const READY_FEATURES = ['streaming', 'session-events', 'commands', 'user-questions', 'permissions', 'jobs']
-const SERVICE_BACKED_READY = ['commands', 'user-questions', 'permissions', 'jobs']
-const PLANNED_FEATURES = ['resync', 'subagents', 'compaction', 'goals', 'sessions', 'queue']
-const CHANNELS = ['stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs']
+const READY_FEATURES = [
+  'streaming', 'session-events', 'resync', 'commands', 'user-questions',
+  'permissions', 'subagents', 'compaction', 'sessions', 'jobs',
+]
+const SERVICE_BACKED_READY = [
+  'resync', 'commands', 'user-questions', 'permissions',
+  'subagents', 'compaction', 'sessions', 'jobs',
+]
+const PLANNED_FEATURES = ['goals', 'queue']
+const CHANNELS = [
+  'stream', 'session', 'commands', 'user-questions', 'permissions', 'jobs',
+  'subagents', 'compaction', 'session-meta',
+]
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -284,12 +293,12 @@ async function main() {
       return message.result
     }
 
-    // Handshake with a requested-feature subset that includes a planned feature.
+    // Handshake requesting every ready feature plus both planned features.
     const handshake = await sbRequest('initialize', {
       protocolVersion: 1,
       auth: { scheme: 'bearer', token: discovery.token },
       client: { name: 'crush-e2e', version: '0.1.0' },
-      requestedFeatures: [...READY_FEATURES, 'resync'],
+      requestedFeatures: [...READY_FEATURES, ...PLANNED_FEATURES],
     })
     assert.equal(handshake.error, undefined, `sideband initialize failed: ${JSON.stringify(handshake.error)}`)
     const hello = handshake.result
@@ -302,21 +311,41 @@ async function main() {
       assert.equal(hello.features[name]?.state, 'ready', `${name} state`)
       assert.ok(Array.isArray(hello.features[name]?.methods), `${name} methods`)
       if (SERVICE_BACKED_READY.includes(name)) {
+        assert.ok(Array.isArray(hello.features[name].services), `${name} services`)
+        assert.equal(typeof hello.features[name].servicesAvailable, 'boolean', `${name} servicesAvailable`)
+        // The isolated ACP profile mounts every optional DSH service.
         assert.equal(hello.features[name].servicesAvailable, true, `${name} servicesAvailable`)
       }
     }
     for (const name of PLANNED_FEATURES) {
       assert.equal(hello.features[name]?.state, 'planned', `${name} state`)
+      assert.equal(typeof hello.features[name]?.servicesAvailable, 'boolean', `${name} servicesAvailable`)
     }
     assert.deepEqual(hello.features.streaming.methods, ['assistant/stream'])
     assert.deepEqual(hello.features['session-events'].methods, ['session/event'])
+    assert.deepEqual(hello.features.resync.methods, ['resync', 'session/resync'])
+    assert.deepEqual(hello.features.resync.services, ['sessions', 'sessionQuery'])
     assert.deepEqual(hello.features.commands.methods, ['commands.list', 'commands.execute', 'commands/changed'])
     assert.deepEqual(hello.features.permissions.methods, [
       'permissions.catalog', 'permissions.current', 'permissions.set',
       'permissions/catalog-changed', 'permissions/changed', 'approval/request',
     ])
+    assert.deepEqual(hello.features.subagents.methods, [
+      'subagents.list', 'subagents.transcript', 'subagents.prompt',
+      'subagents.interrupt', 'subagents/update',
+    ])
+    assert.deepEqual(hello.features.subagents.services, ['subagents', 'sessionQuery', 'sessions'])
+    assert.deepEqual(hello.features.compaction.methods, [
+      'compaction.summary', 'compaction/update', 'compaction/summaryChunk',
+    ])
+    assert.deepEqual(hello.features.compaction.services, ['compaction', 'sessionQuery'])
+    assert.deepEqual(hello.features.sessions.methods, [
+      'sessions.list', 'sessions.metadata', 'sessions.rename',
+      'sessions.transcript', 'sessions/updated',
+    ])
+    assert.deepEqual(hello.features.sessions.services, ['sessions', 'sessionQuery', 'sessionTitle'])
     assert.deepEqual(hello.features.jobs.methods, ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'])
-    console.log('PASS sideband initialize + feature manifest (6 ready, 4 ready servicesAvailable=true, 6 planned)')
+    console.log('PASS sideband initialize + feature manifest (10 ready, 8 ready servicesAvailable=true, 2 planned)')
 
     const pong = await sbResult('ping', { echo: 'e2e-ping' })
     assert.equal(pong.pong, true)
@@ -326,6 +355,15 @@ async function main() {
     assert.equal(live.protocolVersion, 1)
     assert.equal(live.features.commands.state, 'ready')
     assert.equal(live.features.permissions.servicesAvailable, true)
+    for (const name of READY_FEATURES) {
+      assert.equal(live.features[name].state, 'ready', `live ${name} state`)
+    }
+    for (const name of ['resync', 'subagents', 'compaction', 'sessions', 'jobs']) {
+      assert.equal(live.features[name].servicesAvailable, true, `live ${name} servicesAvailable`)
+    }
+    for (const name of PLANNED_FEATURES) {
+      assert.equal(live.features[name].state, 'planned', `live ${name} state`)
+    }
     console.log('PASS sideband ping + live features')
 
     const subscription = await sbResult('subscribe', { sessions: ['*'], channels: CHANNELS })
@@ -333,6 +371,12 @@ async function main() {
     assert.deepEqual(subscription.channels, CHANNELS)
     assert.deepEqual(subscription.sessions, ['*'])
     console.log(`PASS sideband subscribe (${subscription.subscriptionId}, channels=${CHANNELS.join(',')})`)
+
+    // Planned channels are rejected without disturbing the live subscription.
+    const rejectedSubscription = await sbRequest('subscribe', { sessions: ['*'], channels: ['goals'] })
+    assert.equal(rejectedSubscription.error?.code, -32602)
+    assert.deepEqual(rejectedSubscription.error?.data?.supported, CHANNELS)
+    console.log('PASS sideband rejects planned subscribe channel (goals)')
 
     // Create a live ACP session (no model request is sent).
     const newSession = await acpPeer.request('session/new', { cwd: workspace, mcpServers: [] })
@@ -359,7 +403,13 @@ async function main() {
     const permissionEvents = sbMessages.filter(message => message.method === 'permissions/changed' && message.params?.sessionId === sessionId)
     assert.ok(sessionEvents.length >= 1)
     assert.ok(permissionEvents.length >= 1)
-    console.log(`PASS live sideband forwarding (${sessionEvents.length} session/event, ${permissionEvents.length} permissions/changed)`)
+    const metaMessage = await waitFor(
+      () => sbMessages.find(message => message.method === 'sessions/updated' && message.params?.sessionId === sessionId),
+      5000,
+      'sideband sessions/updated',
+    )
+    assert.equal(typeof metaMessage.params.kind, 'string')
+    console.log(`PASS live sideband forwarding (${sessionEvents.length} session/event, ${permissionEvents.length} permissions/changed, sessions/updated kind=${metaMessage.params.kind})`)
 
     // Commands list on the live session, plus a harmless unmatched execute.
     const commands = await sbResult('commands.list', { sessionId })
@@ -403,6 +453,133 @@ async function main() {
     assert.ok(Array.isArray(jobsGlobal.jobs))
     console.log(`PASS sideband jobs.list (session=${jobsForSession.jobs.length}, global=${jobsGlobal.jobs.length})`)
 
+    // P1 sessions: list, metadata, detail, transcript, rename + notifications.
+    const listed = await sbResult('sessions.list', {})
+    assert.ok(Array.isArray(listed.sessions))
+    const listedSession = listed.sessions.find(summary => summary.sessionId === sessionId)
+    assert.ok(listedSession, 'sessions.list includes the live session')
+    assert.equal(listedSession.live, true)
+    assert.equal(listedSession.running, false)
+    assert.equal(listedSession.blank, true)
+    assert.equal(listedSession.cwd, workspace)
+    assert.equal(typeof listedSession.createdAt, 'number')
+    assert.equal(typeof listedSession.updatedAt, 'number')
+    const filteredSessions = await sbResult('session/list', { cwd: workspace })
+    assert.ok(filteredSessions.sessions.some(summary => summary.sessionId === sessionId))
+    const metadata = await sbResult('sessions.metadata', { sessionIds: [sessionId] })
+    assert.equal(metadata.sessions.length, 1)
+    assert.equal(metadata.sessions[0].sessionId, sessionId)
+    assert.equal(metadata.sessions[0].live, true)
+    const detail = await sbResult('session/metadata', { sessionId })
+    assert.equal(detail.sessionId, sessionId)
+    assert.equal(detail.header.id, sessionId)
+    assert.equal(detail.live, true)
+    assert.equal(detail.liveAgent, true)
+    assert.equal(detail.summary.sessionId, sessionId)
+    const missingMetadata = await sbRequest('sessions.metadata', { sessionIds: ['missing-e2e-session'] })
+    assert.equal(missingMetadata.error?.code, -32005)
+    assert.equal(missingMetadata.error?.data?.code, 'SESSION_NOT_FOUND')
+    const transcript = await sbResult('sessions.transcript', { sessionId })
+    assert.equal(transcript.sessionId, sessionId)
+    assert.equal(transcript.live, true)
+    assert.ok(Array.isArray(transcript.events))
+    assert.ok(transcript.events.length >= 3)
+    assert.equal(transcript.hasMore, false)
+    assert.equal(typeof transcript.cursor, 'number')
+    for (let index = 1; index < transcript.events.length; index += 1) {
+      assert.ok(transcript.events[index].seq > transcript.events[index - 1].seq, 'transcript events ascending')
+    }
+    const firstSeq = transcript.events[0].seq
+    const afterTranscript = await sbResult('sessions.transcript', { sessionId, afterSeq: firstSeq })
+    assert.ok(afterTranscript.events.length >= 1)
+    assert.ok(afterTranscript.events.every(event => event.seq > firstSeq))
+    const surface = await sbResult('session/transcript', { sessionId, view: 'surface' })
+    assert.equal(surface.sessionId, sessionId)
+    assert.ok(Array.isArray(surface.events))
+    const renamed = await sbResult('sessions.rename', { sessionId, title: 'E2E Sideband Title' })
+    assert.equal(renamed.sessionId, sessionId)
+    assert.equal(renamed.title, 'E2E Sideband Title')
+    assert.equal(typeof renamed.seq, 'number')
+    assert.equal(renamed.metadata?.title, 'E2E Sideband Title')
+    const titleUpdate = await waitFor(
+      () => sbMessages.find(message => (
+        message.method === 'sessions/updated'
+        && message.params?.sessionId === sessionId
+        && message.params?.kind === 'title'
+        && message.params?.title === 'E2E Sideband Title'
+      )),
+      5000,
+      'sideband sessions/updated title',
+    )
+    assert.equal(titleUpdate.params.session?.title, 'E2E Sideband Title')
+    const titleEvent = await waitFor(
+      () => sbMessages.find(message => (
+        message.method === 'session/event'
+        && message.params?.sessionId === sessionId
+        && message.params?.event?.type === 'session/title'
+      )),
+      5000,
+      'sideband session/title event',
+    )
+    assert.equal(titleEvent.params.event.data?.title, 'E2E Sideband Title')
+    const badRename = await sbRequest('sessions.rename', { sessionId, title: '   ' })
+    assert.equal(badRename.error?.code, -32602)
+    assert.equal(badRename.error?.data?.code, 'SESSION_TITLE_INVALID')
+    console.log('PASS sideband sessions.list/metadata/transcript + rename/title notifications')
+
+    // P1 compaction: no compaction on a fresh session stays silent.
+    const compactionSummary = await sbResult('compaction.summary', { sessionId })
+    assert.deepEqual(compactionSummary, { sessionId, active: false, compactionId: null })
+    console.log('PASS sideband compaction.summary (no compaction: active=false, compactionId=null)')
+
+    // P1 subagents: a fresh session has no children.
+    const subagents = await sbResult('subagents.list', { parentSessionId: sessionId })
+    assert.equal(subagents.sessionId, sessionId)
+    assert.equal(subagents.parentSessionId, sessionId)
+    assert.deepEqual(subagents.entries, [])
+    const subagentsShallow = await sbResult('subagents/list', { sessionId, recursive: false })
+    assert.deepEqual(subagentsShallow.entries, [])
+    console.log('PASS sideband subagents.list + subagents/list alias (0 children)')
+
+    // P1 resync: all-channel and filtered snapshots plus per-session resync.
+    const resync = await sbResult('resync', { sessions: [sessionId] })
+    assert.match(resync.resyncId, /^rs-\d+$/u)
+    assert.equal(typeof resync.generatedAt, 'number')
+    assert.deepEqual(resync.sessions, [sessionId])
+    assert.deepEqual(Object.keys(resync.channels).sort(), ['compaction', 'session-meta', 'subagents'])
+    assert.deepEqual(resync.channels.subagents.entries, [])
+    assert.deepEqual(resync.channels.compaction.snapshots, [])
+    const metaSnapshot = resync.channels['session-meta'].sessions.find(summary => summary.sessionId === sessionId)
+    assert.equal(metaSnapshot?.title, 'E2E Sideband Title')
+    assert.equal(typeof resync.cursors[sessionId], 'number')
+    assert.deepEqual(resync.limits, {
+      snapshotOnly: true,
+      fullJournalReplay: false,
+      assistantStreamBaseline: false,
+    })
+    const filteredResync = await sbResult('resync', { channels: ['session-meta'] })
+    assert.deepEqual(filteredResync.sessions, ['*'])
+    assert.deepEqual(Object.keys(filteredResync.channels), ['session-meta'])
+    assert.ok(filteredResync.channels['session-meta'].sessions.some(summary => summary.sessionId === sessionId))
+    const badResync = await sbRequest('resync', { channels: ['stream'] })
+    assert.equal(badResync.error?.code, -32602)
+    assert.deepEqual(badResync.error?.data?.supported, ['subagents', 'compaction', 'session-meta'])
+    const sessionResync = await sbResult('session/resync', { sessionId, afterSeq: 0 })
+    assert.equal(sessionResync.sessionId, sessionId)
+    assert.equal(sessionResync.header.id, sessionId)
+    assert.equal(sessionResync.title, 'E2E Sideband Title')
+    assert.equal(sessionResync.titleSnapshot?.title, 'E2E Sideband Title')
+    assert.ok(sessionResync.events.length >= 1)
+    assert.ok(sessionResync.events.every(event => event.seq > 0))
+    assert.equal(sessionResync.hasMore, false)
+    assert.equal(typeof sessionResync.cursor, 'number')
+    assert.equal(sessionResync.metadata?.sessionId, sessionId)
+    assert.deepEqual(sessionResync.channels.subagents.entries, [])
+    assert.deepEqual(sessionResync.channels.compaction.snapshot, { sessionId, active: false, compactionId: null })
+    assert.equal(sessionResync.channels['session-meta'].session?.sessionId, sessionId)
+    assert.deepEqual(sessionResync.limits, resync.limits)
+    console.log(`PASS sideband resync (${resync.channels['session-meta'].sessions.length} session-meta, snapshot-only) + session/resync afterSeq`)
+
     // Streaming handshake was part of subscribe; no assistant/stream frame is
     // expected without a model request.
     assert.equal(sbMessages.some(message => message.method === 'assistant/stream'), false)
@@ -444,7 +621,7 @@ async function main() {
       console.log('PASS dsh stderr empty')
     }
 
-    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/jobs/stdout-purity/cleanup)')
+    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; handshake/features/ping/subscribe/events/commands/permissions/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
   } catch (error) {
     if (acpPeer?.messages) {
       console.error(`ACP frames observed: ${acpPeer.messages.length}`)
