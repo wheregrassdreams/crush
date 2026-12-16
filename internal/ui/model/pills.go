@@ -402,9 +402,13 @@ func (m *UI) effectiveFocusedSection() pillSection {
 }
 
 // pillsAttachmentGap reports whether the open list needs a blank row above
-// the attachments, which otherwise sit flush against it.
+// the compact image strip, which otherwise sits flush against it.
 func (m *UI) pillsAttachmentGap() bool {
-	return m.pillsExpanded && m.hasAttachments()
+	if !m.pillsExpanded || m.attachments == nil {
+		return false
+	}
+	images := m.composerImagePreviewAttachments(m.textarea.Value())
+	return m.attachments.ComposerHeight(m.editorContentWidth(), images) > 0
 }
 
 // hasAttachments reports whether the editor holds any attachments.

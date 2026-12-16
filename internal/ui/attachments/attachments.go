@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
@@ -25,7 +24,8 @@ const maxFilename = 15
 // ellipsis and identifies nothing, so the hint gives way to the name.
 const minFilename = 5
 
-// attachmentGap is the horizontal space between two attachment blocks.
+// attachmentGap is the horizontal space between two attachment blocks in the
+// transcript renderer.
 const attachmentGap = 1
 
 // ImageTransmittedMsg reports that a composer or echoed-message thumbnail
@@ -34,39 +34,21 @@ type ImageTransmittedMsg struct {
 	ID string
 }
 
-type Keymap struct {
-	DeleteMode,
-	DeleteAll,
-	Prev,
-	Next,
-	Preview,
-	Remove,
-	Escape key.Binding
+// New creates the composer attachment list backed by renderer.
+func New(renderer *Renderer) *Attachments {
+	return &Attachments{renderer: renderer}
 }
 
-func New(renderer *Renderer, keyMap Keymap) *Attachments {
-	return &Attachments{
-		keyMap:         keyMap,
-		renderer:       renderer,
-		focused:        -1,
-		previewRequest: -1,
-	}
-}
-
+// Attachments holds the composer's staged attachments. Composer presentation
+// is token-first; the only persistent visual surface is the compact image
+// preview strip rendered above the textarea.
 type Attachments struct {
 	renderer *Renderer
-	keyMap   Keymap
 	list     []message.Attachment
 	nextID   uint64
-	deleting bool
-	// focused is the attachment index selected in attachment navigation
-	// mode, or -1 when none is selected.
-	focused int
-	// previewRequest is an image index requested by the keyboard for the UI
-	// to open in the shared preview overlay, or -1 when none is pending.
-	previewRequest int
 }
 
+// List returns the staged attachments in staging order.
 func (m *Attachments) List() []message.Attachment { return m.list }
 
 // Add stages an attachment and returns its index and composer-local staging
@@ -92,7 +74,6 @@ func (m *Attachments) RemoveByID(id uint64) bool {
 	for i, att := range m.list {
 		if att.StagingID == id {
 			m.list = slices.Delete(m.list, i, i+1)
-			m.clampFocus()
 			return true
 		}
 	}
@@ -111,212 +92,40 @@ func (m *Attachments) IndexOfID(id uint64) int {
 	}
 	return -1
 }
+
+// Reset clears every staged attachment.
 func (m *Attachments) Reset() {
 	m.list = nil
-	m.deleting = false
-	m.focused = -1
-	m.previewRequest = -1
-	m.ClearHover()
 }
 
-// Deleting reports whether attachment navigation/delete mode is active.
-func (m *Attachments) Deleting() bool { return m.deleting }
-
-// FocusedIndex returns the selected attachment index in navigation mode, or
-// -1 when no attachment is focused.
-func (m *Attachments) FocusedIndex() int {
-	if !m.deleting || m.focused < 0 || m.focused >= len(m.list) {
-		return -1
-	}
-	return m.focused
-}
-
-// FocusedAttachment returns the attachment selected in navigation mode.
-func (m *Attachments) FocusedAttachment() (message.Attachment, bool) {
-	idx := m.FocusedIndex()
-	if idx < 0 {
-		return message.Attachment{}, false
-	}
-	return m.list[idx], true
-}
-
-// ConsumePreviewRequest returns and clears the image index the keyboard
-// asked to preview, or -1 when none was requested.
-func (m *Attachments) ConsumePreviewRequest() int {
-	idx := m.previewRequest
-	m.previewRequest = -1
-	return idx
-}
-
-// clampFocus keeps the selected attachment index inside the current list.
-// Callers handle an empty list by leaving navigation mode.
-func (m *Attachments) clampFocus() {
-	if len(m.list) == 0 {
-		m.deleting = false
-		m.focused = -1
-		return
-	}
-	if m.focused < 0 || m.focused >= len(m.list) {
-		m.focused = max(0, min(m.focused, len(m.list)-1))
-	}
-}
-
-func (m *Attachments) moveFocus(delta int) {
-	if len(m.list) == 0 {
-		return
-	}
-	if m.focused < 0 || m.focused >= len(m.list) {
-		m.focused = 0
-		return
-	}
-	m.focused = (m.focused + delta + len(m.list)) % len(m.list)
-}
-
-func (m *Attachments) removeFocused() {
-	idx := m.focused
-	if idx < 0 || idx >= len(m.list) {
-		return
-	}
-	m.list = slices.Delete(m.list, idx, idx+1)
-	m.focused = min(idx, len(m.list)-1)
-	if len(m.list) == 0 {
-		m.deleting = false
-		m.focused = -1
-	}
-}
-
-// HoveredAttachment returns the attachment whose chip or thumbnail is
-// currently hovered, as last reported by HoverAt. It reports false when no
-// chip is hovered or the hover index went stale after the list changed.
-func (m *Attachments) HoveredAttachment() (message.Attachment, bool) {
+// RenderComposer renders the compact one-row image preview strip for the
+// ordered image attachments. It returns "" when the terminal has no image
+// graphics protocol, there are no images, or the width cannot fit a usable
+// tile.
+func (m *Attachments) RenderComposer(width int, images []message.Attachment) string {
 	if m.renderer == nil {
-		return message.Attachment{}, false
+		return ""
 	}
-	idx := m.renderer.Hovered()
-	if idx < 0 || idx >= len(m.list) {
-		return message.Attachment{}, false
-	}
-	return m.list[idx], true
+	return m.renderer.RenderComposer(images, width)
 }
 
-// HoverAt marks the chip or thumbnail under (x, y) within the band as
-// hovered. It reports whether the highlighted attachment changed.
-func (m *Attachments) HoverAt(x, y int) bool {
+// ComposerHeight reports the compact image strip height in rows: 3 when at
+// least one tile is visible, 0 otherwise. It never includes the separator row
+// above the textarea.
+func (m *Attachments) ComposerHeight(width int, images []message.Attachment) int {
 	if m.renderer == nil {
-		return false
-	}
-	return m.renderer.SetHover(m.renderer.AttachmentAt(x, y))
-}
-
-// ClearHover drops the chip highlight. It reports whether one was active.
-func (m *Attachments) ClearHover() bool {
-	if m.renderer == nil {
-		return false
-	}
-	return m.renderer.SetHover(-1)
-}
-
-func (m *Attachments) Update(msg tea.Msg) bool {
-	switch msg := msg.(type) {
-	case message.Attachment:
-		m.Add(msg)
-		return true
-	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, m.keyMap.DeleteMode):
-			if len(m.list) > 0 {
-				m.deleting = true
-				if m.focused < 0 || m.focused >= len(m.list) {
-					m.focused = 0
-				}
-			}
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.Escape):
-			m.deleting = false
-			m.focused = -1
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.DeleteAll):
-			m.deleting = false
-			m.focused = -1
-			m.list = nil
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.Prev):
-			m.moveFocus(-1)
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.Next):
-			m.moveFocus(1)
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.Preview):
-			if att, ok := m.FocusedAttachment(); ok && att.IsImage() && len(att.Content) > 0 {
-				m.previewRequest = m.focused
-			}
-			return true
-		case m.deleting && key.Matches(msg, m.keyMap.Remove):
-			m.removeFocused()
-			return true
-		case m.deleting:
-			// Handle digit keys for individual attachment deletion.
-			r := msg.Code
-			if r >= '0' && r <= '9' {
-				num := int(r - '0')
-				if num < len(m.list) {
-					m.list = slices.Delete(m.list, num, num+1)
-				}
-				m.deleting = false
-				m.focused = -1
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// HandleClick processes a mouse click at the given x offset within the
-// attachment band. If the click lands on a remove button, the corresponding
-// attachment is removed. It returns true if the click was handled.
-func (m *Attachments) HandleClick(x int) bool {
-	removed, _ := m.HandleClickAt(x, 0)
-	return removed
-}
-
-// HandleClickAt processes a click at (x, y) within the attachment band. It
-// reports whether a remove button was hit, and, when the click landed on an
-// image thumbnail, the attachment index to preview (-1 otherwise).
-func (m *Attachments) HandleClickAt(x, y int) (removed bool, imageIndex int) {
-	if m.renderer == nil {
-		return false, -1
-	}
-	removeIdx, imageIdx := m.renderer.HitTestAt(x, y)
-	if !m.deleting && removeIdx >= 0 && removeIdx < len(m.list) {
-		m.list = slices.Delete(m.list, removeIdx, removeIdx+1)
-		m.clampFocus()
-		return true, -1
-	}
-	if imageIdx >= 0 && imageIdx < len(m.list) {
-		return false, imageIdx
-	}
-	return false, -1
-}
-
-// Render renders the attachment band: a thumbnail for every image with a
-// decodable payload, and the familiar chip for everything else.
-func (m *Attachments) Render(width int) string {
-	// The editor is interactive, so the remove button is shown.
-	if m.renderer != nil {
-		m.renderer.SetFocused(m.focused)
-		return m.renderer.Render(m.list, m.deleting, true, width)
-	}
-	return ""
-}
-
-// Height reports how many rows the attachment band occupies at the given
-// width. It is zero when there is nothing to show and at least one row
-// otherwise.
-func (m *Attachments) Height(width int) int {
-	if m.renderer == nil || len(m.list) == 0 {
 		return 0
 	}
-	return m.renderer.Height(m.list, m.deleting, true, width)
+	return m.renderer.ComposerHeight(images, width)
+}
+
+// ComposerImageAt resolves the ordered image index whose tile contains (x, y)
+// within the last rendered compact strip, or -1.
+func (m *Attachments) ComposerImageAt(x, y int) int {
+	if m.renderer == nil {
+		return -1
+	}
+	return m.renderer.ComposerImageAt(x, y)
 }
 
 // ImageCmds returns the upload commands for thumbnails rendered since the
@@ -338,7 +147,7 @@ func (m *Attachments) HasPendingImages() bool {
 	return m.renderer.HasPendingImages(m.list)
 }
 
-// SetStyles updates the chip styles used when rendering.
+// SetStyles updates the chip and tile styles used when rendering.
 func (m *Attachments) SetStyles(s styles.AttachmentStyles) { m.renderer.SetStyles(s) }
 
 // SetImageSupport shares the terminal capability set with the renderer.
@@ -882,18 +691,4 @@ func (r *Renderer) recordBounds(blocks []block) {
 		}
 		x += b.width + attachmentGap
 	}
-}
-
-// imageSig is a cheap change detector for the image subset of a list. It
-// only hashes lengths and media types; the renderer just needs to know when
-// a new frame must run, not identify the bytes.
-func imageSig(attachments []message.Attachment) string {
-	var sb strings.Builder
-	for _, att := range attachments {
-		if !att.IsImage() || att.Content == nil {
-			continue
-		}
-		fmt.Fprintf(&sb, "%s:%d;", att.MimeType, len(att.Content))
-	}
-	return sb.String()
 }

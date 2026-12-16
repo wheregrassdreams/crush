@@ -81,6 +81,7 @@ func (m *UI) handleHistoryUp(msg tea.Msg) tea.Cmd {
 	// Navigate to older history entry from cursor position (0,0).
 	if m.textarea.Length() == 0 || m.isAtEditorStart() {
 		if m.historyPrev() {
+			m.reconcileComposerTokensAfterTextEdit()
 			// we send this so that the textarea moves the view to the correct position
 			// without this the cursor will show up in the wrong place.
 			return m.updateTextareaWithPrevHeight(nil, prevHeight)
@@ -103,6 +104,7 @@ func (m *UI) handleHistoryDown(msg tea.Msg) tea.Cmd {
 	// Navigate to newer history entry from end of text.
 	if m.isAtEditorEnd() {
 		if m.historyNext() {
+			m.reconcileComposerTokensAfterTextEdit()
 			// we send this so that the textarea moves the view to the correct position
 			// without this the cursor will show up in the wrong place.
 			return m.updateTextareaWithPrevHeight(nil, prevHeight)
@@ -128,6 +130,7 @@ func (m *UI) handleHistoryEscape(msg tea.Msg) tea.Cmd {
 		m.textarea.Reset()
 		m.textarea.InsertString(m.promptHistory.draft)
 		m.syncBangModeFromTextarea()
+		m.reconcileComposerTokensAfterTextEdit()
 		return m.updateTextareaWithPrevHeight(nil, prevHeight)
 	}
 

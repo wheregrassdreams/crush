@@ -183,21 +183,17 @@ func TestCompactActionTogglesLayoutOnly(t *testing.T) {
 	com := &common.Common{Workspace: ws, Styles: &sty}
 	keyMap := DefaultKeyMap()
 	u := &UI{
-		com:      com,
-		keyMap:   keyMap,
-		state:    uiChat,
-		focus:    uiFocusEditor,
-		session:  &session.Session{ID: "sess-1"},
-		chat:     NewChat(com, config.ScrollbarDefault),
-		textarea: textarea.New(),
-		dialog:   dialog.NewOverlay(),
-		attachments: attachments.New(nil, attachments.Keymap{
-			DeleteMode: keyMap.Editor.AttachmentDeleteMode,
-			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
-			Escape:     keyMap.Editor.Escape,
-		}),
-		width:  140,
-		height: 45,
+		com:         com,
+		keyMap:      keyMap,
+		state:       uiChat,
+		focus:       uiFocusEditor,
+		session:     &session.Session{ID: "sess-1"},
+		chat:        NewChat(com, config.ScrollbarDefault),
+		textarea:    textarea.New(),
+		dialog:      dialog.NewOverlay(),
+		attachments: attachments.New(nil),
+		width:       140,
+		height:      45,
 	}
 	u.status = NewStatus(com, u)
 

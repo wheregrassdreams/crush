@@ -26,14 +26,16 @@ type composerPointerState struct {
 	dragging bool
 }
 
-// composerAttachmentsRect is the attachment band at the top of the editor.
-// It is empty when the composer holds no attachments.
+// composerAttachmentsRect is the compact image preview strip at the top of
+// the editor. It is empty when the strip is hidden (no images, no terminal
+// graphics support, or too narrow for a useful tile).
 func (m *UI) composerAttachmentsRect() image.Rectangle {
-	if m.attachments == nil || len(m.attachments.List()) == 0 {
+	if m.attachments == nil || m.layout.editor.Empty() {
 		return image.Rectangle{}
 	}
-	h := m.editorAttachmentsHeight()
-	if h <= 0 || m.layout.editor.Empty() {
+	images := m.composerImagePreviewAttachments(m.textarea.Value())
+	h := m.attachments.ComposerHeight(m.editorContentWidth(), images)
+	if h <= 0 {
 		return image.Rectangle{}
 	}
 	return image.Rectangle{
@@ -58,9 +60,9 @@ func (m *UI) composerTextareaRect() image.Rectangle {
 }
 
 // registerComposerMouseRegions publishes the composer textarea and the
-// attachment band as router regions. Keeping both on the router means the
-// press that selects text cannot also be seen by the chat, and the hover
-// state of a chip never changes what its click does.
+// compact image strip as router regions. Keeping both on the router means
+// the press that selects text cannot also be seen by the chat, and a press on
+// the image strip cannot start a text selection.
 func (m *UI) registerComposerMouseRegions(r *mouse.Router) {
 	// An inline editor replaces the composer and owns its own pointer
 	// handling, so neither region may sit on top of it.
@@ -86,35 +88,9 @@ func (m *UI) registerComposerMouseRegions(r *mouse.Router) {
 	}
 
 	if rect := m.composerAttachmentsRect(); !rect.Empty() {
-		// Hover drives both the chip underline and the floating filename
-		// tooltip; the tooltip placement follows the pointer cell stored
-		// here so chips never need a second geometry table.
 		r.Push(mouse.Region{
 			ID:   "composer-attachments",
 			Rect: rect,
-			Hover: func(e mouse.HoverEvent) bool {
-				changed := false
-				if e.Leave {
-					changed = m.attachments.ClearHover()
-					m.attachmentsHoverSet = false
-				} else {
-					pt := image.Pt(e.Mouse.X, e.Mouse.Y)
-					pointChanged := !m.attachmentsHoverSet ||
-						pt != m.attachmentsHoverPoint
-					m.attachmentsHoverPoint = pt
-					m.attachmentsHoverSet = true
-					changed = m.attachments.HoverAt(e.Point.X, e.Point.Y)
-					if pointChanged {
-						if _, ok := m.attachments.HoveredAttachment(); ok {
-							changed = true
-						}
-					}
-				}
-				if changed {
-					m.invalidateFrames()
-				}
-				return changed
-			},
 			Press: func(e mouse.Event) tea.Cmd {
 				return m.composerAttachmentsPress(e)
 			},
@@ -124,13 +100,17 @@ func (m *UI) registerComposerMouseRegions(r *mouse.Router) {
 
 // composerTextareaPress starts a selection, or resolves a double/triple
 // click into a word or line selection. The click count is local to the
-// textarea so it cannot collide with clicks in the transcript.
+// textarea so it cannot collide with clicks in the transcript. Clicking a
+// bound image token opens the shared image preview instead of selecting it.
 func (m *UI) composerTextareaPress(e mouse.Event) tea.Cmd {
 	m.clearChatHover()
 	if m.chat != nil {
 		m.chat.ClearMessageFocus()
 	}
 	cmd := m.handleClickFocus(tea.MouseClickMsg(e.Mouse))
+	if previewCmd := m.composerTokenClickPreviewAt(e.Point.X, e.Point.Y); previewCmd != nil {
+		return tea.Batch(cmd, previewCmd)
+	}
 
 	now := time.Now()
 	if now.Sub(m.composerMouse.last) <= doubleClickThreshold &&
@@ -218,29 +198,51 @@ func (m *UI) composerTextareaRelease() {
 	m.textarea.EndSelection()
 }
 
-// composerAttachmentsPress preserves the two chip actions: the remove button
-// deletes, and an image thumbnail opens the preview. Hover is tracked by the
-// renderer and never participates in this decision.
+// composerAttachmentsPress opens the preview overlay when a compact image
+// tile is clicked. Tiles carry no captions or remove buttons.
 func (m *UI) composerAttachmentsPress(e mouse.Event) tea.Cmd {
 	m.clearChatHover()
 	if m.chat != nil {
 		m.chat.ClearMessageFocus()
 	}
 	cmd := m.handleClickFocus(tea.MouseClickMsg(e.Mouse))
-
-	removed, imageIndex := m.attachments.HandleClickAt(e.Point.X, e.Point.Y)
-	switch {
-	case removed:
-		m.attachments.ClearHover()
-		m.attachmentsHoverSet = false
-		m.changeAttachments(func() bool { return true })
-		if tokenCmd := m.syncComposerImageTokensAfterAttachmentChange(); tokenCmd != nil {
-			cmd = tea.Batch(cmd, tokenCmd)
-		}
-	case imageIndex >= 0:
+	if imageIndex := m.attachments.ComposerImageAt(e.Point.X, e.Point.Y); imageIndex >= 0 {
 		cmd = tea.Batch(cmd, m.openComposerImagePreview(imageIndex))
 	}
 	return cmd
+}
+
+// composerTokenClickPreviewAt opens the preview overlay when a click lands on
+// a bound inline image token in the textarea.
+func (m *UI) composerTokenClickPreviewAt(x, y int) tea.Cmd {
+	if m.attachments == nil || len(m.composerTokens) == 0 {
+		return nil
+	}
+	pos := m.textarea.PositionAt(x, y)
+	lines := m.composerLines()
+	if pos.Row < 0 || pos.Row >= len(lines) {
+		return nil
+	}
+	for _, span := range lineTokenSpans(lines[pos.Row], m.boundComposerTokenLabels()) {
+		if pos.Col < span.Start || pos.Col >= span.End {
+			continue
+		}
+		labelToID := make(map[string]uint64, len(m.composerTokens))
+		for id, label := range m.composerTokens {
+			labelToID[label] = id
+		}
+		id, ok := labelToID[span.Label]
+		if !ok {
+			return nil
+		}
+		for i, att := range m.composerImagePreviewAttachments(m.textarea.Value()) {
+			if att.StagingID == id {
+				return m.openComposerImagePreview(i)
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 // selectComposerWord selects the space-delimited word at a textarea-local

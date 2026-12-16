@@ -84,7 +84,7 @@ func newAgentRefreshUI(ws workspace.Workspace) *UI {
 		height:      45,
 		keyMap:      DefaultKeyMap(),
 		dialog:      dialog.NewOverlay(),
-		attachments: attachments.New(nil, attachments.Keymap{}),
+		attachments: attachments.New(nil),
 	}
 	u.agentReady = true
 	return u

@@ -70,9 +70,9 @@ func TestAuthRequiredSendKeepsDraftAndRetriesAfterAuth(t *testing.T) {
 	u, aw := newAuthUI(t, ws)
 	u.dialog = dialog.NewOverlay()
 	noSessionComposer(t, u, "hello")
-	require.True(t, u.attachments.Update(message.Attachment{
+	_, _ = u.attachments.Add(message.Attachment{
 		FileName: "note.txt", MimeType: "text/plain", Content: []byte("attachment"),
-	}))
+	})
 
 	cmd := pressEnter(t, u)
 	var created *sessionCreatedMsg

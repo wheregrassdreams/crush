@@ -319,7 +319,8 @@ func queueContentFromPrompt(prompt string, attachments []message.Attachment, ima
 	parts := make([]QueueContentPart, 0, 1+len(attachments))
 	var images []QueueContentPart
 	var fallbackImages []string
-	for _, att := range attachments {
+	pasted, others := splitPastedTextAttachments(attachments)
+	for _, att := range others {
 		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
 			images = append(images, QueueContentPart{
 				Type:      "image",
@@ -349,6 +350,7 @@ func queueContentFromPrompt(prompt string, attachments []message.Attachment, ima
 			}
 		}
 	}
+	text = expandPromptPastedTextTokens(text, pasted)
 	if strings.TrimSpace(text) != "" {
 		parts = append(parts, QueueContentPart{Type: "text", Text: text})
 	}

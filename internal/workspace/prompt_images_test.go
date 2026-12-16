@@ -61,3 +61,72 @@ func TestQueueContentFromPromptReplacesImageTokensOnPathFallback(t *testing.T) {
 	require.Equal(t, "text", parts[0].Type)
 	require.Equal(t, "first @/tmp/a.png then @/tmp/b.png", parts[0].Text)
 }
+
+func TestBuildPromptPayloadExpandsPastedTextInline(t *testing.T) {
+	t.Parallel()
+
+	pasted := message.Attachment{
+		FilePath: "paste_1.txt",
+		FileName: "paste_1.txt",
+		MimeType: "text/plain; charset=utf-8",
+		Content:  []byte("alpha\nbeta"),
+	}
+	file := message.Attachment{FilePath: "/tmp/notes.txt", FileName: "notes.txt", MimeType: "text/plain"}
+	payload := buildPromptPayload(
+		"read [Pasted text #1 +2 lines] and [File #1: notes.txt]",
+		[]message.Attachment{pasted, file},
+		Strategy{Kind: StrategyPromptImages},
+	)
+	require.Equal(t, "read alpha\nbeta and [File #1: notes.txt]\n\n@/tmp/notes.txt", payload.Text)
+	require.NotContains(t, payload.Text, "@paste_1.txt", "pasted text must not leak a dangling virtual path")
+	require.NotContains(t, payload.Text, "[Pasted text #1", "the pasted placeholder must be expanded")
+}
+
+func TestBuildPromptPayloadPastedTextWithoutTokenIsAppended(t *testing.T) {
+	t.Parallel()
+
+	pasted := message.Attachment{
+		FilePath: "paste_2.txt",
+		FileName: "paste_2.txt",
+		MimeType: "text/plain",
+		Content:  []byte("line one\nline two"),
+	}
+	payload := buildPromptPayload("summarize", []message.Attachment{pasted}, Strategy{Kind: StrategyPromptImagePaths})
+	require.Equal(t, "summarize\n\nline one\nline two", payload.Text)
+	require.NotContains(t, payload.Text, "@paste_2.txt")
+}
+
+func TestBuildPromptPayloadPastedTextDoesNotRewriteLiteralImageTokens(t *testing.T) {
+	t.Parallel()
+
+	image := message.Attachment{FilePath: "/tmp/a.png", FileName: "a.png", MimeType: "image/png", Content: []byte("a")}
+	pasted := message.Attachment{
+		FilePath: "paste_1.txt",
+		FileName: "paste_1.txt",
+		MimeType: "text/plain",
+		Content:  []byte("literal [Image #1] inside paste"),
+	}
+	payload := buildPromptPayload(
+		"see [Image #1] then [Pasted text #1 +1 lines]",
+		[]message.Attachment{image, pasted},
+		Strategy{Kind: StrategyPromptImagePaths},
+	)
+	require.Equal(t, "see @/tmp/a.png then literal [Image #1] inside paste", payload.Text)
+}
+
+func TestQueueContentFromPromptExpandsPastedText(t *testing.T) {
+	t.Parallel()
+
+	pasted := message.Attachment{
+		FilePath: "paste_1.txt",
+		FileName: "paste_1.txt",
+		MimeType: "text/plain",
+		Content:  []byte("alpha\nbeta"),
+	}
+	file := message.Attachment{FilePath: "/tmp/notes.txt", FileName: "notes.txt", MimeType: "text/plain"}
+	parts := queueContentFromPrompt("read [Pasted text #1 +2 lines]", []message.Attachment{pasted, file}, true)
+	require.Len(t, parts, 1)
+	require.Equal(t, "text", parts[0].Type)
+	require.Equal(t, "read alpha\nbeta\n\n@/tmp/notes.txt", parts[0].Text)
+	require.NotContains(t, parts[0].Text, "@paste_1.txt")
+}

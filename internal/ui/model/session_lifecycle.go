@@ -45,6 +45,9 @@ type pendingSessionAction struct {
 	hidden       bool
 	attachments  []message.Attachment
 	fromComposer bool
+	// composerDraft is the raw composer text (with inline tokens) used to
+	// check whether the draft can be cleared after a deferred send.
+	composerDraft string
 	// sessionID is set when the action targets an existing session (a
 	// mid-session auth retry) instead of creating one.
 	sessionID string
@@ -138,7 +141,11 @@ func (m *UI) handleSessionCreated(msg sessionCreatedMsg) []tea.Cmd {
 	switch action.kind {
 	case sessionActionPrompt:
 		if action.fromComposer {
-			if cmd := m.clearComposerDraftFor(action.prompt); cmd != nil {
+			draft := action.composerDraft
+			if draft == "" {
+				draft = action.prompt
+			}
+			if cmd := m.clearComposerDraftFor(draft); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
 		}
@@ -163,12 +170,15 @@ func (m *UI) submitComposerMessage(content string, attachments []message.Attachm
 	if err := m.com.Workspace.AgentReadyErr(); err != nil {
 		return util.ReportError(err)
 	}
+	rawDraft := content
+	content, attachments = m.expandComposerPastedText(content, attachments)
 	if !m.hasSession() {
 		action := &pendingSessionAction{
-			kind:         sessionActionPrompt,
-			prompt:       content,
-			attachments:  append([]message.Attachment(nil), attachments...),
-			fromComposer: true,
+			kind:          sessionActionPrompt,
+			prompt:        content,
+			attachments:   append([]message.Attachment(nil), attachments...),
+			fromComposer:  true,
+			composerDraft: rawDraft,
 		}
 		return m.startSessionCreation(action)
 	}
@@ -187,7 +197,7 @@ func (m *UI) resetComposerDraft(prevHeight int, clearAttachments bool) tea.Cmd {
 		m.textarea.Reset()
 	}
 	if clearAttachments {
-		m.clearComposerImageTokens()
+		m.clearComposerTokens()
 	}
 	if clearAttachments && m.attachments != nil {
 		m.changeAttachments(func() bool { m.attachments.Reset(); return true })
@@ -208,7 +218,7 @@ func (m *UI) clearComposerDraftFor(prompt string) tea.Cmd {
 	}
 	prevHeight := m.textarea.Height()
 	m.textarea.Reset()
-	m.clearComposerImageTokens()
+	m.clearComposerTokens()
 	if m.attachments != nil {
 		m.changeAttachments(func() bool { m.attachments.Reset(); return true })
 	}

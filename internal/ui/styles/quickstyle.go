@@ -1333,6 +1333,8 @@ func quickStyle(o quickStyleOpts) Styles {
 	s.Attachments.Remove = base.Padding(0, 1).MarginRight(1).Background(o.bgLessVisible).Foreground(o.fgSubtle).SetString(RemoveIcon)
 	s.Attachments.Deleting = base.Padding(0, 1).MarginRight(1).Bold(true).Background(o.destructive).Foreground(o.fgBase)
 	s.Attachments.More = base.Foreground(o.fgSubtle)
+	s.Attachments.Token = base.Bold(true).Foreground(o.fgBase).Background(o.fgMoreSubtle)
+	s.Attachments.Tile = base.Background(o.bgLessVisible)
 
 	// Pills styles
 	s.Pills.Base = base.Padding(0, 1)

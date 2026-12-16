@@ -15,10 +15,7 @@ func newSelectionTestUI() *UI {
 	u := newTestUI()
 	u.dialog = dialog.NewOverlay()
 	sty := u.com.Styles.Attachments
-	u.attachments = attachments.New(
-		attachments.NewRenderer(sty),
-		attachments.Keymap{},
-	)
+	u.attachments = attachments.New(attachments.NewRenderer(sty))
 	u.updateLayoutAndSize()
 	// Publish the composer regions the way a painted frame does; the router
 	// only knows the targets registered for the current frame.

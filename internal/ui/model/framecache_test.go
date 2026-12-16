@@ -181,7 +181,7 @@ func newFrameTestUI(t testing.TB) *UI {
 	u.keyMap = DefaultKeyMap()
 	u.focus = uiFocusMain
 	u.status = NewStatus(u.com, u)
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	u.chat.scrollbarMode = config.ScrollbarAlways
 	u.chat.SetMessages(frameTestItems("line")...)
 	u.updateLayoutAndSize()

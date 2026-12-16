@@ -134,7 +134,7 @@ func newBusyUI(ws *countingWorkspace) *UI {
 		session:     &session.Session{ID: "s1"},
 		keyMap:      DefaultKeyMap(),
 		dialog:      dialog.NewOverlay(),
-		attachments: attachments.New(nil, attachments.Keymap{}),
+		attachments: attachments.New(nil),
 	}
 }
 

@@ -49,10 +49,15 @@ type steerPromptResultMsg struct {
 	itemID      string
 	content     string
 	attachments []message.Attachment
-	imageTokens map[uint64]string
-	items       []workspace.QueueItem
-	available   bool
-	err         error
+	// draftContent and draftAttachments preserve the raw composer draft
+	// (including inline tokens and pasted-text attachments) so a failed
+	// steer can restore exactly what the user had typed.
+	draftContent     string
+	draftAttachments []message.Attachment
+	tokenSnapshot    map[uint64]string
+	items            []workspace.QueueItem
+	available        bool
+	err              error
 }
 
 type nativeQueueActionSpan struct {
@@ -925,21 +930,27 @@ func (m *UI) applySteerPromptResult(msg steerPromptResultMsg) tea.Cmd {
 		if (msg.sessionID == "" || msg.sessionID == m.currentSessionID()) &&
 			strings.TrimSpace(m.textarea.Value()) == "" && !m.hasAttachments() {
 			prevHeight := m.textarea.Height()
-			if msg.content != "" {
-				m.textarea.SetValue(msg.content)
+			restoreContent := msg.draftContent
+			restoreAttachments := msg.draftAttachments
+			if restoreContent == "" && len(restoreAttachments) == 0 {
+				restoreContent = msg.content
+				restoreAttachments = msg.attachments
+			}
+			if restoreContent != "" {
+				m.textarea.SetValue(restoreContent)
 				m.textarea.MoveToEnd()
 			}
-			if len(msg.attachments) > 0 && m.attachments != nil {
-				restore := append([]message.Attachment(nil), msg.attachments...)
+			if len(restoreAttachments) > 0 && m.attachments != nil {
+				restore := append([]message.Attachment(nil), restoreAttachments...)
 				m.changeAttachments(func() bool {
 					for _, at := range restore {
-						m.attachments.Update(at)
+						m.attachments.Add(at)
 					}
 					return true
 				})
 			}
-			if len(msg.attachments) > 0 || msg.content != "" {
-				m.restoreComposerImageTokens(msg.imageTokens)
+			if len(restoreAttachments) > 0 || restoreContent != "" {
+				m.restoreComposerTokens(msg.tokenSnapshot)
 			}
 			if cmd := m.handleTextareaHeightChange(prevHeight); cmd != nil {
 				cmds = append(cmds, cmd)
@@ -1058,18 +1069,19 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 	if !m.turnInFlight(sessionID) {
 		return util.ReportWarn("No turn is in flight to steer.")
 	}
-	content := strings.TrimSpace(m.textarea.Value())
-	attachments := m.orderedComposerImageAttachments(content)
-	if content == "" && len(attachments) == 0 {
+	rawContent := strings.TrimSpace(m.textarea.Value())
+	draftAttachments := m.orderedComposerAttachments(rawContent)
+	if rawContent == "" && len(draftAttachments) == 0 {
 		return util.ReportInfo("Type a prompt to steer first.")
 	}
+	content, attachments := m.expandComposerPastedText(rawContent, draftAttachments)
 	var cmds []tea.Cmd
 	if content != "" {
 		if cmd := m.recordPrompt(content); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}
-	imageTokens := m.composerImageTokenSnapshot()
+	tokenSnapshot := m.composerTokenSnapshot()
 	prevHeight := m.textarea.Height()
 	if cmd := m.resetComposerDraft(prevHeight, true); cmd != nil {
 		cmds = append(cmds, cmd)
@@ -1083,14 +1095,16 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 			parts := workspace.QueueContentFromPrompt(content, ownedAttachments...)
 			res, err := host.SubmitQueueItem(ctx, sessionID, parts, workspace.QueueModeSteer)
 			msg := steerPromptResultMsg{
-				sessionID:   sessionID,
-				usedQueue:   true,
-				itemID:      res.ItemID,
-				content:     content,
-				attachments: ownedAttachments,
-				imageTokens: imageTokens,
-				available:   host.QueueAvailable(),
-				err:         err,
+				sessionID:        sessionID,
+				usedQueue:        true,
+				itemID:           res.ItemID,
+				content:          content,
+				attachments:      ownedAttachments,
+				draftContent:     rawContent,
+				draftAttachments: draftAttachments,
+				tokenSnapshot:    tokenSnapshot,
+				available:        host.QueueAvailable(),
+				err:              err,
 			}
 			if err == nil {
 				msg.items = host.QueueItems(sessionID)
@@ -1100,11 +1114,13 @@ func (m *UI) steerComposerPrompt() tea.Cmd {
 		if steer, ok := ws.(workspace.SteerHost); ok {
 			err := steer.AgentSteer(ctx, sessionID, content, ownedAttachments...)
 			msg := steerPromptResultMsg{
-				sessionID:   sessionID,
-				content:     content,
-				attachments: ownedAttachments,
-				imageTokens: imageTokens,
-				err:         err,
+				sessionID:        sessionID,
+				content:          content,
+				attachments:      ownedAttachments,
+				draftContent:     rawContent,
+				draftAttachments: draftAttachments,
+				tokenSnapshot:    tokenSnapshot,
+				err:              err,
 			}
 			if err == nil {
 				msg.itemID = newLocalSteerMessageID()

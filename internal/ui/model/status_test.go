@@ -34,7 +34,7 @@ func TestStatusDrawExpandedHelpRowsAlignWithBadge(t *testing.T) {
 	t.Parallel()
 
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 	st.SetWidth(100)
@@ -62,7 +62,7 @@ func TestStatusDrawExpandedHelpRowsAlignWithoutBadge(t *testing.T) {
 	t.Parallel()
 
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 	st.SetWidth(100)
@@ -131,7 +131,7 @@ func helpSegRect(seg helpSegment, y int) image.Rectangle {
 func statusWithShortHelp(t *testing.T, width int) (*Status, uv.ScreenBuffer) {
 	t.Helper()
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 	st.SetWidth(width)
@@ -156,7 +156,7 @@ func TestStatusShortHelpMatchesBubblesView(t *testing.T) {
 	}
 	for _, tc := range cases {
 		u := newPrismTestUI()
-		u.attachments = attachments.New(nil, attachments.Keymap{})
+		u.attachments = attachments.New(nil)
 		st := u.status
 		st.helpKm = u
 		st.SetMode(tc.mode, tc.perm)
@@ -228,7 +228,7 @@ func TestStatusHelpHoverFullHelpUnderlinesWholeBar(t *testing.T) {
 	t.Parallel()
 
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 	st.SetWidth(100)
@@ -271,7 +271,7 @@ func TestStatusHelpHoverNoEscapesWhenTruncated(t *testing.T) {
 	t.Parallel()
 
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 
@@ -348,7 +348,7 @@ func TestStatusHelpHoverUnderlinesHintWithBadge(t *testing.T) {
 	t.Parallel()
 
 	u := newPrismTestUI()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	st := u.status
 	st.helpKm = u
 	st.SetWidth(100)

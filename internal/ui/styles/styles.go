@@ -772,9 +772,10 @@ func ChromaEntries(c *ansi.Chroma) chroma.StyleEntries {
 	}
 }
 
-// AttachmentStyles are the styles for one attachment chip row. They are
-// passed to the attachments renderer as a unit so adding a style does not
-// mean touching every construction site.
+// AttachmentStyles are the styles for transcript attachment chips and the
+// composer's inline tokens and compact image tiles. They are passed to the
+// attachments renderer as a unit so adding a style does not mean touching
+// every construction site.
 type AttachmentStyles struct {
 	Normal   lipgloss.Style
 	Focused  lipgloss.Style // Selected chip/thumbnail in attachment navigation mode.
@@ -784,6 +785,8 @@ type AttachmentStyles struct {
 	Remove   lipgloss.Style
 	Deleting lipgloss.Style
 	More     lipgloss.Style // "N more…" hint for chips that didn't fit
+	Token    lipgloss.Style // Inline composer attachment token styling.
+	Tile     lipgloss.Style // Letterbox background behind compact image tiles.
 }
 
 // DialogHelpStyles returns the styles for dialog help.

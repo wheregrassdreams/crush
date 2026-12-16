@@ -120,7 +120,7 @@ func newSidebandCommandUI(ws workspace.Workspace) *UI {
 		session:     sessionForTest("s1"),
 		keyMap:      DefaultKeyMap(),
 		dialog:      dialog.NewOverlay(),
-		attachments: attachments.New(nil, attachments.Keymap{}),
+		attachments: attachments.New(nil),
 		agentReady:  true,
 	}
 	u.textarea.Focus()

@@ -34,11 +34,7 @@ func newThemeTestUI(t testing.TB, cfg *config.Config) *UI {
 			com.Styles.Completions.Hovered,
 			com.Styles.Completions.Match,
 		),
-		attachments: attachments.New(attachments.NewRenderer(com.Styles.Attachments), attachments.Keymap{
-			DeleteMode: keyMap.Editor.AttachmentDeleteMode,
-			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
-			Escape:     keyMap.Editor.Escape,
-		}),
+		attachments:   attachments.New(attachments.NewRenderer(com.Styles.Attachments)),
 		isTransparent: cfg.Options.TUI.IsTransparent(),
 	}
 	u.status = NewStatus(com, u)

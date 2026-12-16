@@ -1348,7 +1348,10 @@ type promptPayload struct {
 // content blocks according to the resolved prompt-images strategy. Image
 // attachments become base64 ImageBlock blocks when the strategy is
 // StrategyPromptImages; otherwise they keep the text @path fallback so an
-// agent with file access can still open them.
+// agent with file access can still open them. Inline file/audio tokens stay
+// in the prompt as readable references while their real @path lines are
+// appended, and [Pasted text ...] tokens are expanded inline instead of
+// emitting a dangling virtual paste path.
 func buildPromptPayload(prompt string, attachments []message.Attachment, strategy Strategy) promptPayload {
 	text := prompt
 	var imageBlocks []acpsdk.ContentBlock
@@ -1357,8 +1360,9 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, strateg
 	unsent := 0
 	imagesSupported := strategy.Kind == StrategyPromptImages
 	var fallbackImages []string
+	pasted, others := splitPastedTextAttachments(attachments)
 
-	for _, att := range attachments {
+	for _, att := range others {
 		if att.IsImage() && imagesSupported && len(att.Content) > 0 {
 			imageBlocks = append(imageBlocks, acpsdk.ImageBlock(
 				base64.StdEncoding.EncodeToString(att.Content),
@@ -1402,6 +1406,7 @@ func buildPromptPayload(prompt string, attachments []message.Attachment, strateg
 			}
 		}
 	}
+	text = expandPromptPastedTextTokens(text, pasted)
 
 	parts := make([]message.ContentPart, 0, 1+len(imageParts))
 	parts = append(parts, message.TextContent{Text: text})

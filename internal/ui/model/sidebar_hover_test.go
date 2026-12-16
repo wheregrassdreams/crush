@@ -48,7 +48,7 @@ func TestSidebarFileHoverAndClick(t *testing.T) {
 
 	u := newTestUI()
 	u.dialog = dialog.NewOverlay()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	u.mouseHover = true
 	u.session = &session.Session{ID: "s1"}
 	u.state = uiChat

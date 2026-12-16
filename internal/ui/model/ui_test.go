@@ -289,11 +289,7 @@ func TestToggleSidebarKeyBinding(t *testing.T) {
 	ws := &testWorkspace{cfg: &config.Config{}}
 	com := &common.Common{Workspace: ws, Styles: &sty}
 	keyMap := DefaultKeyMap()
-	att := attachments.New(nil, attachments.Keymap{
-		DeleteMode: keyMap.Editor.AttachmentDeleteMode,
-		DeleteAll:  keyMap.Editor.DeleteAllAttachments,
-		Escape:     keyMap.Editor.Escape,
-	})
+	att := attachments.New(nil)
 	u := &UI{
 		com:         com,
 		keyMap:      keyMap,
@@ -345,7 +341,7 @@ func TestInitializeHelpListsQuitOnce(t *testing.T) {
 
 	u := newTestUI()
 	u.keyMap = DefaultKeyMap()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	u.state = uiInitialize
 
 	quits := func(binds []key.Binding) int {
@@ -533,7 +529,7 @@ func TestPlanHandoffRequestChangesAllowsChatTextSelection(t *testing.T) {
 	u := newTestUI()
 	u.com.Workspace = &testWorkspace{cfg: &config.Config{}}
 	u.dialog = dialog.NewOverlay()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	u.layout.main = image.Rect(0, 0, 60, 10)
 	u.chat.SetSize(u.layout.main.Dx(), u.layout.main.Dy())
 	u.chat.SetMessages(chat.NewAssistantMessageItem(u.com.Styles, &message.Message{

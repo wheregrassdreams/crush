@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
+	fimage "github.com/charmbracelet/crush/internal/ui/image"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +20,7 @@ type attachmentClickWorkspace struct {
 
 func (attachmentClickWorkspace) AgentIsReady() bool { return false }
 
-func newAttachmentClickTestUI(t *testing.T) (*UI, int) {
+func newAttachmentClickTestUI(t *testing.T) (*UI, *attachments.Renderer) {
 	t.Helper()
 
 	u := newTestUI()
@@ -27,25 +28,33 @@ func newAttachmentClickTestUI(t *testing.T) (*UI, int) {
 	u.dialog = dialog.NewOverlay()
 	sty := u.com.Styles.Attachments
 	renderer := attachments.NewRenderer(sty)
-	u.attachments = attachments.New(renderer, attachments.Keymap{})
+	u.attachments = attachments.New(renderer)
+	u.attachments.SetImageSupport(&fimage.ImageSupport{
+		Graphics: true,
+		Encoding: fimage.EncodingBlocks,
+		CellSize: fimage.CellSize{Width: 8, Height: 16},
+	})
 	u.updateLayoutAndSize()
-	require.True(t, u.attachments.Update(message.Attachment{FileName: "test.txt"}))
-	_ = u.attachments.Render(u.layout.editor.Dx())
+	_, _ = u.attachments.Add(message.Attachment{FileName: "test.txt"})
+	_ = u.attachments.RenderComposer(u.editorContentWidth(), nil)
 	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
+	return u, renderer
+}
 
-	for x := range u.layout.editor.Dx() {
-		if renderer.HitTestRemove(u.attachments.List(), x) == 0 {
-			return u, x
-		}
-	}
-	t.Fatal("remove button was not rendered")
-	return nil, 0
+func TestComposerTextAttachmentHasNoPersistentStrip(t *testing.T) {
+	t.Parallel()
+
+	u, _ := newAttachmentClickTestUI(t)
+	require.Equal(t, 1, u.editorAttachmentsHeight(),
+		"non-image attachments are inline tokens and add no strip row")
+	require.True(t, u.composerAttachmentsRect().Empty())
+	require.Len(t, u.attachments.List(), 1)
 }
 
 func TestAttachmentClickIgnoredWhileInlineEditorIsActive(t *testing.T) {
 	t.Parallel()
 
-	u, removeX := newAttachmentClickTestUI(t)
+	u, _ := newAttachmentClickTestUI(t)
 	u.openBatchFormDialog(question.Request{
 		Questions: []question.Question{{
 			ID:   "question",
@@ -55,7 +64,7 @@ func TestAttachmentClickIgnoredWhileInlineEditorIsActive(t *testing.T) {
 	})
 
 	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{
-		X:      u.layout.editor.Min.X + removeX,
+		X:      u.layout.editor.Min.X + 1,
 		Y:      u.layout.editor.Min.Y,
 		Button: uv.MouseLeft,
 	}))
@@ -63,31 +72,22 @@ func TestAttachmentClickIgnoredWhileInlineEditorIsActive(t *testing.T) {
 	require.Len(t, u.attachments.List(), 1)
 }
 
-func TestAttachmentClickRequiresLeftMouseButton(t *testing.T) {
+func TestComposerTextAttachmentClickDoesNotRemove(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name      string
-		button    tea.MouseButton
-		remaining int
-	}{
-		{name: "left", button: uv.MouseLeft, remaining: 0},
-		{name: "middle", button: uv.MouseMiddle, remaining: 1},
-		{name: "right", button: uv.MouseRight, remaining: 1},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, button := range []tea.MouseButton{uv.MouseLeft, uv.MouseMiddle, uv.MouseRight} {
+		t.Run(button.String(), func(t *testing.T) {
 			t.Parallel()
 
-			u, removeX := newAttachmentClickTestUI(t)
+			u, _ := newAttachmentClickTestUI(t)
 			_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{
-				X:      u.layout.editor.Min.X + removeX,
+				X:      u.layout.editor.Min.X + 1,
 				Y:      u.layout.editor.Min.Y,
-				Button: tt.button,
+				Button: button,
 			}))
 
-			require.Len(t, u.attachments.List(), tt.remaining)
+			require.Len(t, u.attachments.List(), 1,
+				"tokens are managed by editing text, not clicking the old band")
 		})
 	}
 }

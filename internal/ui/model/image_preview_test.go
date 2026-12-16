@@ -3,13 +3,18 @@ package model
 import (
 	"encoding/base64"
 	"image"
+	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
+	fimage "github.com/charmbracelet/crush/internal/ui/image"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +35,7 @@ func newImagePreviewUI(t *testing.T) (*UI, *chat.AssistantMessageItem) {
 	u := newTestUI()
 	u.com.Workspace = &testWorkspace{}
 	u.dialog = dialog.NewOverlay()
-	u.attachments = attachments.New(nil, attachments.Keymap{})
+	u.attachments = attachments.New(nil)
 	u.updateLayoutAndSize()
 
 	item := chat.NewAssistantMessageItem(u.com.Styles, &message.Message{
@@ -172,16 +177,22 @@ func TestImageHoverTarget(t *testing.T) {
 	require.Empty(t, u.chat.HoverTargetID())
 }
 
-// TestComposerImageClickOpensPreview verifies a click on an attachment
-// thumbnail in the composer opens the same preview overlay, and that the
-// thumbnail band grows the editor layout.
+// TestComposerImageClickOpensPreview verifies a click on a compact tile in
+// the composer image strip opens the shared preview overlay and the strip
+// reserves only 3 rows plus the separator row.
 func TestComposerImageClickOpensPreview(t *testing.T) {
 	t.Parallel()
 
 	u := newTestUI()
 	u.com.Workspace = &testWorkspace{}
 	u.dialog = dialog.NewOverlay()
-	u.attachments = attachments.New(attachments.NewRenderer(u.com.Styles.Attachments), attachments.Keymap{})
+	renderer := attachments.NewRenderer(u.com.Styles.Attachments)
+	u.attachments = attachments.New(renderer)
+	u.attachments.SetImageSupport(&fimage.ImageSupport{
+		Graphics: true,
+		Encoding: fimage.EncodingBlocks,
+		CellSize: fimage.CellSize{Width: 8, Height: 16},
+	})
 	u.updateLayoutAndSize()
 
 	att := message.Attachment{
@@ -190,42 +201,87 @@ func TestComposerImageClickOpensPreview(t *testing.T) {
 		MimeType: "image/png",
 		Content:  testPreviewPNGBytes(t),
 	}
-	require.True(t, u.attachments.Update(att))
+	_, _ = u.attachments.Add(att)
 	u.updateLayoutAndSize()
 
-	// The marker fallback occupies two rows (marker + caption), so the
-	// textarea moves down with it.
-	require.Equal(t, 2, u.editorAttachmentsHeight())
-	require.Equal(t, u.textarea.Height()+3, u.layout.editor.Dy())
+	// Compact strip: 3 tile rows + 1 separator row above the textarea.
+	require.Equal(t, attachments.ComposerImageTileRows+1, u.editorAttachmentsHeight())
+	require.Equal(t, u.textarea.Height()+attachments.ComposerImageTileRows+2, u.layout.editor.Dy())
 
-	// Render the band as a frame would, then find the thumbnail cell.
-	_ = u.attachments.Render(u.width)
-	var relX, relY int
-	found := false
-	for y := 0; y < u.editorAttachmentsHeight() && !found; y++ {
-		for x := 0; x < u.width; x++ {
-			_, imageIndex := u.attachments.HandleClickAt(x, y)
-			if imageIndex == 0 {
-				relX, relY, found = x, y, true
-				break
-			}
-		}
-	}
-	require.True(t, found, "the composer thumbnail must have a clickable rect")
-	u.mouseHover = true
+	// Render the editor as a frame would, then find the tile cell.
+	_ = u.renderEditorView(u.editorContentWidth())
+	require.False(t, u.composerAttachmentsRect().Empty())
+	imageIndex := u.attachments.ComposerImageAt(0, 0)
+	require.Equal(t, 0, imageIndex, "the composer tile must have a clickable rect")
 	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
 
-	// Hovering the thumbnail highlights it and must not change the click.
-	_, _ = u.Update(tea.MouseMotionMsg(tea.Mouse{
-		X: u.layout.editor.Min.X + relX,
-		Y: u.layout.editor.Min.Y + relY,
-	}))
-
 	_, _ = u.Update(tea.MouseClickMsg(tea.Mouse{
-		X:      u.layout.editor.Min.X + relX,
-		Y:      u.layout.editor.Min.Y + relY,
+		X:      u.layout.editor.Min.X,
+		Y:      u.layout.editor.Min.Y,
 		Button: tea.MouseLeft,
 	}))
 	require.True(t, u.dialog.ContainsDialog(dialog.ImagePreviewID),
-		"a composer thumbnail click must open the preview overlay")
+		"a composer tile click must open the preview overlay")
+}
+
+// TestComposerImageStripHiddenWithoutGraphics verifies the strip is hidden
+// on terminals without an image graphics protocol, while the inline
+// [Image #N] token remains and still opens the preview overlay on click.
+func TestComposerImageStripHiddenWithoutGraphics(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	u.com.Workspace = &testWorkspace{}
+	u.dialog = dialog.NewOverlay()
+	u.attachments = attachments.New(attachments.NewRenderer(u.com.Styles.Attachments))
+	u.updateLayoutAndSize()
+
+	att := message.Attachment{
+		FilePath: "/tmp/red.png",
+		FileName: "red.png",
+		MimeType: "image/png",
+		Content:  testPreviewPNGBytes(t),
+	}
+	_ = u.stageComposerAttachment(att)
+	u.updateLayoutAndSize()
+
+	require.Equal(t, "[Image #1]", u.textarea.Value())
+	require.Equal(t, 1, u.editorAttachmentsHeight(), "no graphics means no strip rows")
+	require.True(t, u.composerAttachmentsRect().Empty())
+	require.False(t, strings.Contains(u.renderEditorView(u.editorContentWidth()), "\n\n\n"),
+		"the hidden strip must not reserve blank strip rows")
+
+	// Clicking the inline token opens the preview overlay.
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
+	cell := composerCellAt(t, u, textarea.Position{Row: 0, Col: 1})
+	composerClick(u, cell)
+	require.True(t, u.dialog.ContainsDialog(dialog.ImagePreviewID),
+		"the inline image token click must open the preview overlay")
+}
+
+// TestComposerImageTokenClickOpensPreviewWithGraphics verifies token click
+// preview independently of the compact strip and confirms the token text is
+// styled distinctly without changing its geometry.
+func TestComposerImageTokenClickOpensPreviewWithGraphics(t *testing.T) {
+	t.Parallel()
+
+	u := newTokenTestUI(t)
+	u.textarea.SetValue("see ")
+	u.textarea.MoveToEnd()
+	_ = u.stageComposerAttachment(tokenImageAttachment(t, "red.png"))
+	u.updateLayoutAndSize()
+	u.com.Workspace = &testWorkspace{}
+	u.dialog = dialog.NewOverlay()
+	u.registerMouseRegions(image.Rect(0, 0, u.width, u.height))
+
+	before := ansi.Strip(u.textarea.View())
+	styled := u.styleComposerTokens(u.textarea.View())
+	require.Equal(t, before, ansi.Strip(styled), "token styling must not change geometry")
+	require.NotEqual(t, u.textarea.View(), styled, "bound tokens must be visually distinct")
+	require.LessOrEqual(t, lipgloss.Width(styled), lipgloss.Width(u.textarea.View()))
+
+	cell := composerCellAt(t, u, textarea.Position{Row: 0, Col: 6})
+	composerClick(u, cell)
+	require.True(t, u.dialog.ContainsDialog(dialog.ImagePreviewID),
+		"clicking a bound [Image #N] token must open preview")
 }

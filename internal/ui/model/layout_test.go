@@ -95,7 +95,7 @@ func TestGenerateLayout_HelpAndSidebarDoNotOverlap(t *testing.T) {
 
 			u := newTestUI()
 			u.com.Workspace = &testWorkspace{}
-			u.attachments = attachments.New(nil, attachments.Keymap{})
+			u.attachments = attachments.New(nil)
 			if tt.fullHelp {
 				u.status.ToggleHelp()
 			}

@@ -383,9 +383,9 @@ type UI struct {
 
 	// Attachment list
 	attachments *attachments.Attachments
-	// composerImageTokens binds staged image attachment StagingIDs to their
-	// inline [Image #N] tokens in the composer draft.
-	composerImageTokens map[uint64]string
+	// composerTokens binds staged attachment StagingIDs to their inline
+	// tokens in the composer draft.
+	composerTokens map[uint64]string
 
 	readyPlaceholder   string
 	workingPlaceholder string
@@ -618,11 +618,6 @@ type UI struct {
 	lastClickTime time.Time
 	hoverX        int
 	hoverY        int
-	// attachmentsHoverPoint tracks the pointer cell over a composer
-	// attachment while its tooltip is visible.
-	attachmentsHoverPoint image.Point
-	attachmentsHoverSet   bool
-
 	// animClock drives every spinner, in the transcript and the chrome,
 	// and all live elapsed timers shown in the chrome.
 	animClock animClock
@@ -702,18 +697,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	)
 
 	// Attachments component
-	attachments := attachments.New(
-		attachments.NewRenderer(com.Styles.Attachments),
-		attachments.Keymap{
-			DeleteMode: keyMap.Editor.AttachmentDeleteMode,
-			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
-			Prev:       keyMap.Editor.AttachmentPrev,
-			Next:       keyMap.Editor.AttachmentNext,
-			Preview:    keyMap.Editor.AttachmentPreview,
-			Remove:     keyMap.Editor.AttachmentRemove,
-			Escape:     keyMap.Editor.Escape,
-		},
-	)
+	attachments := attachments.New(attachments.NewRenderer(com.Styles.Attachments))
 
 	header := newHeader(com)
 
@@ -1255,6 +1239,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
 
+	case fileCompletionResultMsg:
+		if cmd := m.handleFileCompletionResult(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case infoDialogMsg:
 		m.openInfoDialog(msg.title, msg.body)
 
@@ -1613,8 +1602,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// The composer textarea and attachment band are router regions, so
-		// their presses never reach this legacy path.
+		// The composer textarea and image strip are router regions, so their
+		// presses never reach this legacy path.
 
 		switch m.state {
 		case uiChat:
@@ -1907,7 +1896,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textarea.SetValue(msg.Text)
 		m.textarea.MoveToEnd()
 		m.syncBangModeFromTextarea()
-		m.reconcileComposerImageTokensAfterTextEdit()
+		m.reconcileComposerTokensAfterTextEdit()
 		cmds = append(cmds, m.updateTextareaWithPrevHeight(msg, prevHeight))
 	case shellStreamMsg:
 		if item := m.chat.MessageItem(msg.PendingID); item != nil {
@@ -2087,8 +2076,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Attachment messages arrive asynchronously from the file picker and
 	// clipboard commands, so stage them here after the dialog routing above.
-	// Key presses are handled by the editor branch in handleKeyPressMsg;
-	// replaying them here would move attachment navigation twice.
 	if att, isAttachment := msg.(message.Attachment); isAttachment {
 		if m.attachmentsLimitReached() {
 			max := m.currentModelMaxAttachments()
@@ -2183,27 +2170,18 @@ func (m *UI) openImagePreview(request chat.ImagePreviewMsg) tea.Cmd {
 	return cmd
 }
 
-// openComposerImagePreview opens the shared preview for one image the composer
-// is about to send. Navigation covers the composer's other image attachments.
-func (m *UI) openComposerImagePreview(attachmentIndex int) tea.Cmd {
+// openComposerImagePreview opens the shared preview for one image in the
+// composer's ordered image list. Navigation covers the other composer images.
+func (m *UI) openComposerImagePreview(imageIndex int) tea.Cmd {
 	if m.attachments == nil {
 		return nil
 	}
-	list := m.attachments.List()
-	if attachmentIndex < 0 || attachmentIndex >= len(list) {
+	ordered := m.composerImagePreviewAttachments(m.textarea.Value())
+	if imageIndex < 0 || imageIndex >= len(ordered) {
 		return nil
 	}
-	var (
-		images       []fimage.Preview
-		previewIndex int
-	)
-	for i, att := range list {
-		if !att.IsImage() || len(att.Content) == 0 {
-			continue
-		}
-		if i == attachmentIndex {
-			previewIndex = len(images)
-		}
+	images := make([]fimage.Preview, 0, len(ordered))
+	for _, att := range ordered {
 		images = append(images, fimage.Preview{
 			MIMEType: att.MimeType,
 			Data:     att.Content,
@@ -2215,7 +2193,7 @@ func (m *UI) openComposerImagePreview(attachmentIndex int) tea.Cmd {
 	}
 	m.clearChatHover()
 	m.dialog.CloseDialog(dialog.ImagePreviewID)
-	preview, cmd := dialog.NewImagePreview(m.com, images, previewIndex, dialog.ImagePreviewOptions{
+	preview, cmd := dialog.NewImagePreview(m.com, images, imageIndex, dialog.ImagePreviewOptions{
 		Support: &m.imageSupport,
 		Width:   m.caps.Columns,
 		Height:  m.caps.Rows,
@@ -3385,17 +3363,6 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			}
 
-			if m.changeAttachments(func() bool { return m.attachments.Update(msg) }) {
-				if idx := m.attachments.ConsumePreviewRequest(); idx >= 0 {
-					cmds = append(cmds, m.openComposerImagePreview(idx))
-				}
-				if cmd := m.syncComposerImageTokensAfterAttachmentChange(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-				m.invalidateFrames()
-				return tea.Batch(cmds...)
-			}
-
 			switch {
 			case key.Matches(msg, m.keyMap.ShiftTab):
 				if cmd := m.toggleInputMode(); cmd != nil {
@@ -3484,7 +3451,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					return tea.Batch(cmds...)
 				}
 
-				attachments := m.orderedComposerImageAttachments(value)
+				attachments := m.orderedComposerAttachments(value)
 				if len(value) == 0 && !message.ContainsTextAttachment(attachments) {
 					if cmd := m.resetComposerDraft(prevHeight, true); cmd != nil {
 						cmds = append(cmds, cmd)
@@ -3557,13 +3524,24 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			case key.Matches(msg, m.keyMap.Editor.CutSelection):
 				if m.textarea.HasSelection() {
-					cmds = append(cmds, common.CopyToClipboardWithCallback(
-						m.textarea.SelectedText(),
-						"Selection cut to clipboard",
-						nil,
-					))
-					m.textarea.DeleteSelection()
-					m.reconcileComposerImageTokensAfterTextEdit()
+					if cut, changed, cmd := m.cutComposerSelection(); changed {
+						cmds = append(cmds, common.CopyToClipboardWithCallback(
+							cut,
+							"Selection cut to clipboard",
+							nil,
+						))
+						if cmd != nil {
+							cmds = append(cmds, cmd)
+						}
+					} else {
+						cmds = append(cmds, common.CopyToClipboardWithCallback(
+							m.textarea.SelectedText(),
+							"Selection cut to clipboard",
+							nil,
+						))
+						m.textarea.DeleteSelection()
+						m.reconcileComposerTokensAfterTextEdit()
+					}
 				}
 			case key.Matches(msg, m.keyMap.Editor.HistoryPrev):
 				cmd := m.handleHistoryUp(msg)
@@ -3621,7 +3599,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.updateLayoutAndSize()
 				}
 
-				if handled, cmd := m.handleComposerImageTokenEditKey(msg); handled {
+				if handled, cmd := m.handleComposerTokenEditKey(msg); handled {
 					if cmd != nil {
 						cmds = append(cmds, cmd)
 					}
@@ -3632,9 +3610,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				prevHeight := m.textarea.Height()
 				prevLine, prevCol := m.textarea.Line(), m.textarea.Column()
 				cmds = append(cmds, m.updateTextareaWithPrevHeight(msg, prevHeight))
-				m.snapComposerCursorOutsideImageTokens(prevLine, prevCol)
+				m.snapComposerCursorOutsideTokens(prevLine, prevCol)
 				if m.textarea.Value() != curValue {
-					m.reconcileComposerImageTokensAfterTextEdit()
+					m.reconcileComposerTokensAfterTextEdit()
 				}
 
 				// Bang mode: enter when "!" is typed at the start of the
@@ -3912,9 +3890,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
 			}
 		} else {
-			editor := uv.NewStyledString(m.renderEditorView(scr.Bounds().Dx()))
+			editor := uv.NewStyledString(m.renderEditorView(m.editorContentWidth()))
 			editor.Draw(scr, layout.editor)
-			m.drawComposerAttachmentTooltip(scr)
 			m.inlineCursor = nil
 		}
 
@@ -3943,13 +3920,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
 			}
 		} else {
-			editorWidth := scr.Bounds().Dx()
-			if !m.isCompact {
-				editorWidth -= layout.sidebar.Dx()
-			}
-			editor := uv.NewStyledString(m.renderEditorView(editorWidth))
+			editor := uv.NewStyledString(m.renderEditorView(m.editorContentWidth()))
 			editor.Draw(scr, layout.editor)
-			m.drawComposerAttachmentTooltip(scr)
 			m.inlineCursor = nil
 		}
 
@@ -4028,8 +4000,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		if m.textarea.Focused() {
 			cur := m.textarea.Cursor()
 			cur.X++ // Adjust for app margins
-			// Offset for the attachments row and the bang risk strip.
-			cur.Y += m.layout.editor.Min.Y + m.bangWarningHeight() + 1
+			// Offset for the image strip, separator row, and bang risk strip.
+			cur.Y += m.layout.editor.Min.Y + m.editorAttachmentsHeight() + m.bangWarningHeight()
 			return cur
 		}
 	}
@@ -4096,8 +4068,8 @@ func (m *UI) viewMouseMode() tea.MouseMode {
 // order. Only the surfaces migrated to the router are registered; widgets
 // that still own their mouse handling (chat text selection, image regions,
 // question compositors) keep using the legacy paths. The composer textarea
-// and its attachment band are migrated, so their press capture cannot leak
-// into the chat.
+// and its compact image strip are migrated, so their press capture cannot
+// leak into the chat.
 func (m *UI) registerMouseRegions(screen image.Rectangle) {
 	r := m.router()
 	r.BeginFrame()
@@ -5256,7 +5228,6 @@ func (m *UI) FullHelp() [][]key.Binding {
 	k := &m.keyMap
 	help := k.Help
 	help.SetHelp("ctrl+g", "less")
-	hasAttachments := len(m.attachments.List()) > 0
 	hasSession := m.hasSession()
 	commands := k.Commands
 	if m.focus == uiFocusEditor && m.textarea.Value() == "" {
@@ -5322,22 +5293,6 @@ func (m *UI) FullHelp() [][]key.Binding {
 				editorBinds = append(editorBinds, k.Editor.AddImage, k.Editor.PasteImage)
 			}
 			binds = append(binds, editorBinds)
-			if hasAttachments {
-				if m.attachments != nil && m.attachments.Deleting() {
-					binds = append(binds, []key.Binding{
-						k.Editor.AttachmentPrev,
-						k.Editor.AttachmentPreview,
-						k.Editor.AttachmentRemove,
-						k.Editor.Escape,
-					})
-				} else {
-					binds = append(binds, []key.Binding{
-						k.Editor.AttachmentDeleteMode,
-						k.Editor.DeleteAllAttachments,
-						k.Editor.Escape,
-					})
-				}
-			}
 		case uiFocusSidebar:
 			binds = append(
 				binds,
@@ -5419,22 +5374,6 @@ func (m *UI) FullHelp() [][]key.Binding {
 				editorBinds = append(editorBinds, k.Editor.AddImage, k.Editor.PasteImage)
 			}
 			binds = append(binds, editorBinds)
-			if hasAttachments {
-				if m.attachments != nil && m.attachments.Deleting() {
-					binds = append(binds, []key.Binding{
-						k.Editor.AttachmentPrev,
-						k.Editor.AttachmentPreview,
-						k.Editor.AttachmentRemove,
-						k.Editor.Escape,
-					})
-				} else {
-					binds = append(binds, []key.Binding{
-						k.Editor.AttachmentDeleteMode,
-						k.Editor.DeleteAllAttachments,
-						k.Editor.Escape,
-					})
-				}
-			}
 		}
 	}
 
@@ -6330,67 +6269,6 @@ func (m *UI) closeCompletions() {
 	m.completions.Close()
 }
 
-// insertCompletionText replaces the @query in the textarea with the given text.
-// Returns false if the replacement cannot be performed.
-func (m *UI) insertCompletionText(text string) bool {
-	value := m.textarea.Value()
-	if m.completionsStartIndex > len(value) {
-		return false
-	}
-
-	word := m.textareaWord()
-	endIdx := min(m.completionsStartIndex+len(word), len(value))
-	newValue := value[:m.completionsStartIndex] + text + value[endIdx:]
-	m.textarea.SetValue(newValue)
-	m.textarea.MoveToEnd()
-	m.textarea.InsertRune(' ')
-	return true
-}
-
-// insertFileCompletion inserts the selected file path into the textarea,
-// replacing the @query, and adds the file as an attachment.
-func (m *UI) insertFileCompletion(path string) tea.Cmd {
-	prevHeight := m.textarea.Height()
-	if !m.insertCompletionText(path) {
-		return nil
-	}
-	heightCmd := m.handleTextareaHeightChange(prevHeight)
-
-	fileCmd := func() tea.Msg {
-		if !m.currentModelSupportsImages() && common.IsImagePath(path) {
-			return util.NewWarnMsg("The current model does not support image attachments")
-		}
-		if !m.currentModelSupportsAudio() && common.IsAudioPath(path) {
-			return util.NewWarnMsg("The current model does not support audio attachments")
-		}
-
-		absPath, _ := filepath.Abs(path)
-
-		// Skip attachment if it was already read in this session. The agent
-		// owns read tracking across turns, so this is a local-only guard.
-		if slices.Contains(m.sessionFileReads, absPath) {
-			return nil
-		}
-
-		m.sessionFileReads = append(m.sessionFileReads, absPath)
-
-		// Add file as attachment.
-		content, err := os.ReadFile(path)
-		if err != nil {
-			// If it fails, let the LLM handle it later.
-			return nil
-		}
-
-		return message.Attachment{
-			FilePath: path,
-			FileName: filepath.Base(path),
-			MimeType: mimeOf(content),
-			Content:  content,
-		}
-	}
-	return tea.Batch(heightCmd, fileCmd)
-}
-
 // completionsPosition returns the X and Y position for the completions popup.
 func (m *UI) completionsPosition() image.Point {
 	cur := m.textarea.Cursor()
@@ -6402,7 +6280,7 @@ func (m *UI) completionsPosition() image.Point {
 	}
 	return image.Point{
 		X: cur.X + m.layout.editor.Min.X,
-		Y: m.layout.editor.Min.Y + cur.Y,
+		Y: m.layout.editor.Min.Y + cur.Y + m.editorAttachmentsHeight() + m.bangWarningHeight(),
 	}
 }
 
@@ -6477,17 +6355,28 @@ func (m *UI) randomizePlaceholders() {
 	m.readyPlaceholder = readyPlaceholders[rand.Intn(len(readyPlaceholders))]
 }
 
-// renderEditorView renders the editor view with attachments if any.
+// renderEditorView renders the compact image preview strip (when visible)
+// above the textarea. Attachments of every other kind are represented only by
+// their inline tokens in the composer text.
 func (m *UI) renderEditorView(width int) string {
-	var attachmentsView string
-	if len(m.attachments.List()) > 0 {
-		attachmentsView = m.attachments.Render(width)
+	strip := ""
+	if m.attachments != nil {
+		images := m.composerImagePreviewAttachments(m.textarea.Value())
+		strip = m.attachments.RenderComposer(width, images)
 	}
-	lines := []string{attachmentsView}
+	lines := []string{strip}
+	if strip != "" {
+		// Explicit blank separator row between the strip and the textarea.
+		lines = append(lines, "")
+	}
 	if warning := m.bangWarningView(width); warning != "" {
 		lines = append(lines, warning)
 	}
-	lines = append(lines, m.textarea.View(), "")
+	textareaView := m.textarea.View()
+	if len(m.composerTokens) > 0 {
+		textareaView = m.styleComposerTokens(textareaView)
+	}
+	lines = append(lines, textareaView, "")
 	return strings.Join(lines, "\n")
 }
 
@@ -7335,15 +7224,16 @@ func (m *UI) handleQuestionNotification(notification question.Notification) {
 	m.updateLayoutAndSize()
 }
 
-// editorAttachmentsHeight returns the number of rows the composer's
-// attachment band occupies. The band reserves at least one row (the empty
-// separator above the textarea) and grows when image thumbnails are present.
+// editorAttachmentsHeight returns the rows above the textarea reserved by
+// the composer: always one blank separator row, plus the compact image strip
+// (3 rows) when it is visible.
 func (m *UI) editorAttachmentsHeight() int {
-	if m.attachments == nil || len(m.attachments.List()) == 0 {
+	if m.attachments == nil {
 		return 1
 	}
-	if h := m.attachments.Height(m.width); h > 0 {
-		return h
+	images := m.composerImagePreviewAttachments(m.textarea.Value())
+	if h := m.attachments.ComposerHeight(m.editorContentWidth(), images); h > 0 {
+		return h + 1
 	}
 	return 1
 }
@@ -7691,9 +7581,9 @@ func (m *UI) handlePasteMsg(msg tea.PasteMsg) tea.Cmd {
 		prevHeight := m.textarea.Height()
 		prevLine, prevCol := m.textarea.Line(), m.textarea.Column()
 		cmd := m.updateTextareaWithPrevHeight(msg, prevHeight)
-		m.snapComposerCursorOutsideImageTokens(prevLine, prevCol)
+		m.snapComposerCursorOutsideTokens(prevLine, prevCol)
 		m.checkBangModeAfterPaste()
-		m.reconcileComposerImageTokensAfterTextEdit()
+		m.reconcileComposerTokensAfterTextEdit()
 		return cmd
 	}
 	if !m.currentModelSupportsImages() && slices.ContainsFunc(paths, common.IsImagePath) {
