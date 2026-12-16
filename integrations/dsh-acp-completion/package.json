@@ -20,14 +20,15 @@
     "test/smoke.mjs",
     "test/p2.mjs",
     "test/aux.mjs",
-    "test/sessions-perf.mjs"
+    "test/sessions-perf.mjs",
+    "test/session-cut.mjs"
   ],
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.5 <0.3.0"
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node test/p2.mjs && node test/aux.mjs && node test/sessions-perf.mjs"
+    "test": "node test/smoke.mjs && node test/p2.mjs && node test/aux.mjs && node test/session-cut.mjs && node test/sessions-perf.mjs"
   },
   "dsh": {
     "bundle": {

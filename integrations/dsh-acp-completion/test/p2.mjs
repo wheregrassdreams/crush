@@ -2375,6 +2375,8 @@ async function runAbsentScenario(root) {
     assert.equal(initialized.features.recap.servicesAvailable, false)
     assert.equal(initialized.features.btw.state, 'ready')
     assert.equal(initialized.features.btw.servicesAvailable, false)
+    assert.equal(initialized.features['session-cut'].state, 'ready')
+    assert.equal(initialized.features['session-cut'].servicesAvailable, false)
 
     const subscribed = await peer.request('subscribe', {
       sessions: ['session-a'],
@@ -2441,6 +2443,11 @@ async function runAbsentScenario(root) {
     const btwCancelError = assertRpcError(btwCancel, -32003, 'btw.cancel unavailable')
     assert.equal(btwCancelError.data?.code, 'FEATURE_UNAVAILABLE')
     assert.deepEqual(btwCancelError.data?.services, ['llm', 'agents'])
+    const cut = await peer.request('sessions.cut', { sessionId: 'session-a', mode: 'fork-session' })
+    const cutError = assertRpcError(cut, -32003, 'sessions.cut unavailable')
+    assert.equal(cutError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.equal(cutError.data?.feature, 'session-cut')
+    assert.deepEqual(cutError.data?.services, ['sessions', 'agents', 'sessionPersistence'])
 
     await mock.dispose()
     for (const event of PLUGIN_EVENTS) {

@@ -31,11 +31,12 @@ const dshBin = process.env.DSH_BIN || 'dsh'
 const READY_FEATURES = [
   'streaming', 'session-events', 'resync', 'commands', 'user-questions',
   'permissions', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
-  'recap', 'btw',
+  'recap', 'btw', 'session-cut',
 ]
 const SERVICE_BACKED_READY = [
   'resync', 'commands', 'user-questions', 'permissions',
   'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs', 'recap', 'btw',
+  'session-cut',
 ]
 const PLANNED_FEATURES = []
 const CHANNELS = [
@@ -467,7 +468,11 @@ async function main() {
     assert.deepEqual(hello.features.recap.services, ['llm', 'agents'])
     assert.deepEqual(hello.features.btw.methods, ['btw.ask', 'btw.cancel'])
     assert.deepEqual(hello.features.btw.services, ['llm', 'agents'])
-    console.log('PASS sideband initialize + feature manifest (15 ready, 13 ready servicesAvailable=true)')
+    assert.deepEqual(hello.features['session-cut'].methods, ['sessions.cut'])
+    assert.deepEqual(hello.features['session-cut'].services, [
+      'sessions', 'agents', 'sessionPersistence',
+    ])
+    console.log('PASS sideband initialize + feature manifest (16 ready, 14 ready servicesAvailable=true)')
 
     const pong = await sbResult('ping', { echo: 'e2e-ping' })
     assert.equal(pong.pong, true)
@@ -480,7 +485,7 @@ async function main() {
     for (const name of READY_FEATURES) {
       assert.equal(live.features[name].state, 'ready', `live ${name} state`)
     }
-    for (const name of ['resync', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs']) {
+    for (const name of ['resync', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs', 'recap', 'btw', 'session-cut']) {
       assert.equal(live.features[name].servicesAvailable, true, `live ${name} servicesAvailable`)
     }
     for (const name of PLANNED_FEATURES) {

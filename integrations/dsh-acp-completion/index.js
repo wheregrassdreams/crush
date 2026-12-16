@@ -61,6 +61,24 @@ const BTW_RECENT_TURNS_DEFAULT = 4
 const BTW_CONTEXT_CHAR_BUDGET = 24000
 const BTW_ANSWER_CHAR_BUDGET = 8000
 
+/** Session-cut query modes. */
+const SESSION_CUT_MODES = new Set(['fork', 'rewind', 'fork-session'])
+/** User-message source kinds eligible as fork/rewind anchors. */
+const SESSION_CUT_USER_SOURCE_KINDS = new Set(['user', 'retry', 'visible'])
+/** Recovery codes and model-visible wording matching DSH session repair. */
+const SESSION_CUT_TOOL_NOT_STARTED = 'TOOL_NOT_STARTED'
+const SESSION_CUT_TOOL_OUTCOME_UNKNOWN = 'TOOL_OUTCOME_UNKNOWN'
+const SESSION_CUT_CLOSER_TEXT = {
+  interrupted: {
+    started: 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.',
+    notStarted: 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.',
+  },
+  forked: {
+    started: 'The history inherited by this branch records this tool call starting but does not include its result. The parent session may have completed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.',
+    notStarted: 'The history inherited by this branch has no record of this tool call starting. The parent session may have executed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.',
+  },
+}
+
 /**
  * Feature manifest advertised during initialize. `ready` features are
  * implemented; `planned` entries make the contract visible and report whether
@@ -195,6 +213,13 @@ const FEATURES = [
     methods: ['btw.ask', 'btw.cancel'],
     services: ['llm', 'agents'],
   },
+  {
+    name: 'session-cut',
+    version: 1,
+    state: 'ready',
+    methods: ['sessions.cut'],
+    services: ['sessions', 'agents', 'sessionPersistence'],
+  },
 ]
 
 /** Map DSH UserQuestionError codes to sideband errors. */
@@ -262,6 +287,7 @@ function buildFeatures(ctx) {
       entry.services = [...definition.services]
       entry.servicesAvailable = definition.services.every(serviceName => {
         const service = safeGet(ctx, serviceName)
+        if (definition.name === 'session-cut') return cutServiceUsable(serviceName, service)
         if (service === undefined) return false
         if (serviceName === 'llm') return typeof service.stream === 'function'
         if (serviceName === 'agents') return typeof service.get === 'function'
@@ -305,6 +331,21 @@ function nonNegativeInteger(value, fallback) {
 /** True for a plain (non-array, non-null) object. */
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** True when a session-cut required service exposes the methods it needs. */
+function cutServiceUsable(serviceName, service) {
+  if (service === undefined || service === null) return false
+  switch (serviceName) {
+    case 'sessions':
+      return typeof service.get === 'function' && typeof service.flush === 'function'
+    case 'agents':
+      return typeof service.get === 'function' && typeof service.create === 'function'
+    case 'sessionPersistence':
+      return ['create', 'open', 'stat', 'list', 'flush'].some(method => typeof service[method] === 'function')
+    default:
+      return true
+  }
 }
 
 /** Validate a required non-empty string parameter. */
@@ -2382,6 +2423,10 @@ class Connection {
         this.sendResult(id, await this.sideband.handleCompactionSummary(params))
         return
       }
+      case 'sessions.cut': {
+        this.sendResult(id, await this.sideband.handleSessionsCut(params))
+        return
+      }
       case 'sessions.list':
       case 'sessions/list':
       case 'session/list': {
@@ -2547,6 +2592,454 @@ class Connection {
   }
 }
 
+/** True for a non-negative safe integer. */
+function isSafeNonNegativeInteger(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+/** Read one event at an exact seq, tolerating sparse or out-of-order arrays. */
+function eventAtSeq(events, seq) {
+  if (!isSafeNonNegativeInteger(seq)) return undefined
+  const direct = events[seq]
+  if (direct?.seq === seq) return direct
+  return events.find(event => event?.seq === seq)
+}
+
+/** Copy a log prefix through an inclusive seq in log order. */
+function eventsThroughSeq(events, boundary) {
+  if (!isSafeNonNegativeInteger(boundary)) return []
+  return events.filter(event => (
+    isRecord(event)
+    && typeof event.seq === 'number'
+    && Number.isSafeInteger(event.seq)
+    && event.seq >= 0
+    && event.seq <= boundary
+  ))
+}
+
+/** Return the still-open compaction id, if any, from durable events. */
+function activeCompactionIdOf(events) {
+  const active = new Set()
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event)) continue
+    const id = isRecord(event.data) && typeof event.data.compactionId === 'string'
+      ? event.data.compactionId
+      : undefined
+    if (id === undefined || id === '') continue
+    if (event.type === 'compaction/start') active.add(id)
+    else if (event.type === 'compaction/end') active.delete(id)
+  }
+  return active.size > 0 ? [...active][0] : undefined
+}
+
+/** Find a human user-message event by data.id. */
+function findCutMessageEvent(events, messageId) {
+  let match
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.type !== 'user/message' || !isRecord(event.data)) continue
+    if (event.data.id !== messageId) continue
+    const source = event.data.source
+    if (isRecord(source)
+      && typeof source.kind === 'string'
+      && source.kind !== ''
+      && !SESSION_CUT_USER_SOURCE_KINDS.has(source.kind)) {
+      continue
+    }
+    match = event
+  }
+  return match
+}
+
+/** Rewind boundary: the seq just before the selected message's enclosing turn. */
+function rewindBoundaryForEvent(events, selected) {
+  for (let seq = selected.seq; seq >= 0; seq -= 1) {
+    const event = eventAtSeq(events, seq)
+    if (event === undefined) break
+    if (event.type === 'turn/start') return event.seq - 1
+    if (event.type === 'turn/end') break
+  }
+  return selected.seq - 1
+}
+
+/** First text block text, trimmed (DSH turnUserText semantics). */
+function firstTextOfContent(content) {
+  if (!Array.isArray(content)) return ''
+  const block = content.find(item => item?.type === 'text')
+  return typeof block?.text === 'string' ? block.text.trim() : ''
+}
+
+/** Restored prompt text from the dropped turn's first user-sourced message. */
+function droppedTurnUserText(events, boundary) {
+  const endSeq = lastEventSeq(events) ?? boundary
+  for (let seq = boundary + 1; seq <= endSeq; seq += 1) {
+    const event = eventAtSeq(events, seq)
+    if (event === undefined) continue
+    if (event.type === 'turn/end') break
+    if (event.type !== 'user/message' || !isRecord(event.data)) continue
+    const source = event.data.source
+    if (!isRecord(source) || source.kind !== 'user') continue
+    const text = firstTextOfContent(event.data.content)
+    if (text !== '') return text
+  }
+  return ''
+}
+
+/** Track open turn/step markers over events (v4 log). */
+function deriveOpenTurnState(events) {
+  let openTurn = null
+  let openStep = null
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event) || typeof event.type !== 'string') continue
+    switch (event.type) {
+      case 'turn/start':
+        openTurn = event.data?.turn
+        openStep = null
+        break
+      case 'turn/end':
+        openTurn = null
+        openStep = null
+        break
+      case 'step/start':
+        openStep = event.data?.step
+        break
+      case 'step/end':
+        openStep = null
+        break
+      default:
+        break
+    }
+  }
+  return { openTurn, openStep }
+}
+
+/**
+ * Minimal dependency-free replication of DSH `interruptedTurnClosers` /
+ * `ToolCallRecovery`: synthesize error tool results, `step/end`, and
+ * `turn/end` for an open tail turn.
+ */
+function openTurnClosers(events, cause) {
+  const causeKind = cause?.kind === 'forked' ? 'forked' : 'interrupted'
+  const text = SESSION_CUT_CLOSER_TEXT[causeKind]
+  const pendingCalls = new Map()
+  let openTurn = null
+  let openStep = null
+  let last
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event) || typeof event.type !== 'string') continue
+    last = { seq: event.seq, time: event.time }
+    switch (event.type) {
+      case 'turn/start':
+      case 'turn/end':
+      case 'step/end':
+        pendingCalls.clear()
+        break
+      case 'assistant/message': {
+        const content = event.data?.message?.content
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (block?.type === 'tool-call') {
+              pendingCalls.set(block.id, {
+                turn: event.data?.turn,
+                step: event.data?.step,
+              })
+            }
+          }
+        }
+        break
+      }
+      case 'tool/call': {
+        const entry = pendingCalls.get(event.data?.callId)
+        if (entry !== undefined) entry.callSeq = event.seq
+        break
+      }
+      case 'tool/result': {
+        const callId = event.data?.message?.source?.callId
+        const entry = pendingCalls.get(callId)
+        if (event.surfaceOp === 'append'
+          && entry !== undefined
+          && entry.turn === event.data?.turn
+          && entry.step === event.data?.step) {
+          pendingCalls.delete(callId)
+        }
+        break
+      }
+      default:
+        break
+    }
+    switch (event.type) {
+      case 'turn/start':
+        openTurn = event.data?.turn
+        openStep = null
+        break
+      case 'turn/end':
+        openTurn = null
+        openStep = null
+        break
+      case 'step/start':
+        openStep = event.data?.step
+        break
+      case 'step/end':
+        openStep = null
+        break
+      default:
+        break
+    }
+  }
+  if (openTurn === null || last === undefined) return []
+  let seq = isSafeNonNegativeInteger(last.seq) ? last.seq + 1 : 0
+  const time = last.time
+  const closers = []
+  for (const [callId, entry] of pendingCalls) {
+    const started = entry.callSeq !== undefined
+    const message = {
+      id: `${causeKind}-tool-result-${callId}-${seq}`,
+      role: 'tool',
+      toolCallId: callId,
+      isError: true,
+      source: { kind: 'tool', callId },
+      content: [{
+        type: 'text',
+        text: started ? text.started : text.notStarted,
+      }],
+    }
+    closers.push({
+      type: 'tool/result',
+      seq,
+      time,
+      data: {
+        turn: entry.turn,
+        step: entry.step,
+        message,
+        error: started
+          ? { name: 'ToolOutcomeUnknownError', code: SESSION_CUT_TOOL_OUTCOME_UNKNOWN }
+          : { name: 'ToolNotStartedError', code: SESSION_CUT_TOOL_NOT_STARTED },
+      },
+      surfaceOp: 'append',
+      ...(started ? { sourceEventSeqs: [entry.callSeq] } : {}),
+    })
+    seq += 1
+  }
+  if (openStep !== null) {
+    closers.push({
+      type: 'step/end',
+      seq,
+      time,
+      data: { turn: openTurn, step: openStep },
+    })
+    seq += 1
+  }
+  closers.push({
+    type: 'turn/end',
+    seq,
+    time,
+    data: { turn: openTurn, reason: { kind: causeKind } },
+  })
+  return closers
+}
+
+/** Decide whether a seed's open tail turn can be closed by child-owned closers. */
+function analyzeOpenTurnClosability(events) {
+  const state = deriveOpenTurnState(events)
+  if (state.openTurn === null) return { closable: true, open: false, turn: undefined }
+  if (!isSafeNonNegativeInteger(state.openTurn)) {
+    return { closable: false, open: true, reason: 'open turn has no valid turn number' }
+  }
+  if (state.openStep !== null && !isSafeNonNegativeInteger(state.openStep)) {
+    return { closable: false, open: true, reason: 'open step has no valid step number' }
+  }
+  try {
+    openTurnClosers(events, { kind: 'interrupted' })
+  } catch (error) {
+    return {
+      closable: false,
+      open: true,
+      reason: typeof error?.message === 'string' && error.message !== ''
+        ? error.message
+        : 'open turn cannot be closed',
+    }
+  }
+  return { closable: true, open: true, turn: state.openTurn }
+}
+
+/** Append DSH TUI `closeLiveForkTurn` semantics to a live child Session. */
+function appendForkClosers(session, turn) {
+  let events
+  if (typeof session?.snapshotEvents === 'function') {
+    events = session.snapshotEvents()
+    if (!Array.isArray(events)) throw new Error('live Session contract violation: snapshotEvents() did not return an array')
+  } else if (Array.isArray(session?.events)) {
+    events = session.events
+  } else {
+    throw new Error('live Session contract violation: neither snapshotEvents() nor events is available')
+  }
+  const closers = openTurnClosers(events, { kind: 'interrupted' })
+  for (const event of closers) {
+    switch (event.type) {
+      case 'tool/result':
+        session.append('tool/result', event.data, {
+          surfaceOp: event.surfaceOp,
+          ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+        })
+        break
+      case 'step/end':
+        session.append('step/end', event.data)
+        break
+      case 'turn/end':
+        if (event.data.turn !== turn) {
+          throw new Error('fork turn closure does not match its selected turn')
+        }
+        session.append('turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+        break
+      default:
+        throw new Error(`unsupported fork closure event: ${event.type}`)
+    }
+  }
+}
+
+/** Normalize a provider/model route object. */
+function normalizeModelRoute(route) {
+  if (!isRecord(route)) return undefined
+  if (typeof route.provider !== 'string' || route.provider === '') return undefined
+  if (typeof route.model !== 'string' || route.model === '') return undefined
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort !== ''
+      ? { reasoningEffort: route.reasoningEffort }
+      : {}),
+  }
+}
+
+/** Resolve the source Agent's current model route for child agentOptions. */
+function sourceAgentRoute(agent, events) {
+  try {
+    const model = agent?.model
+    if (model !== undefined && model !== null && typeof model.current === 'function') {
+      const route = normalizeModelRoute(model.current())
+      if (route !== undefined) return route
+    }
+  } catch {
+    // Fall through to recorded/options route.
+  }
+  const fromOptions = normalizeModelRoute(agent?.options)
+  if (fromOptions !== undefined) return fromOptions
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'request/header' && isRecord(event.data?.header?.config)) {
+      const route = normalizeModelRoute(event.data.header.config)
+      if (route !== undefined) return route
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'model/selection') {
+      const route = normalizeModelRoute(event.data)
+      if (route !== undefined) return route
+    }
+  }
+  return {}
+}
+
+/** Resolve the source durable agent preset (selected event wins over header). */
+function sourceAgentPreset(sourceSession, events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'agent-preset/selected' || !isRecord(event.data)) continue
+    if (typeof event.data.agentPreset === 'string' && event.data.agentPreset !== '') {
+      return event.data.agentPreset
+    }
+  }
+  const header = sessionHeaderOf(sourceSession)
+  return typeof header?.agentPreset === 'string' && header.agentPreset !== ''
+    ? header.agentPreset
+    : undefined
+}
+
+/** Clean a derived child title and apply a fallback. */
+function normalizeCutTitle(value, fallback) {
+  const cleaned = typeof value === 'string'
+    ? value
+      .replace(/\u001B\[[0-?]*[ -/]*[@-~]/gu, '')
+      .replace(/[\u0000-\u001F\u007F-\u009F]/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim()
+    : ''
+  return cleaned !== '' ? cleaned : fallback
+}
+
+/** Derive a distinguishing title for a cut child session. */
+function deriveCutTitle(mode, sourceTitle, sourceSessionId) {
+  const shortId = sourceSessionId.slice(0, 8)
+  const base = typeof sourceTitle === 'string' && sourceTitle.trim() !== ''
+    ? sourceTitle.trim()
+    : undefined
+  if (mode === 'fork') {
+    return normalizeCutTitle(base === undefined ? `Fork: ${shortId}` : `${base} (fork)`, `Fork: ${shortId}`)
+  }
+  if (mode === 'rewind') {
+    return normalizeCutTitle(base === undefined ? `Rewind: ${shortId}` : `${base} (rewind)`, `Rewind: ${shortId}`)
+  }
+  return normalizeCutTitle(base === undefined ? `Fork: ${shortId}` : `Fork: ${base}`, `Fork: ${shortId}`)
+}
+
+/** Map a child creation/flush/dispose failure to a typed internal error. */
+function mapCutInternalError(error, fallbackMessage = 'Session cut failed') {
+  if (error instanceof RpcError) return error
+  const code = typeof error?.code === 'string' && error.code !== '' ? error.code : 'SESSION_CUT_FAILED'
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : fallbackMessage
+  return new RpcError(ERRORS.INTERNAL, message, { code })
+}
+
+/** Best-effort durable workspace attachment for a cut child. */
+async function attachCutChildToWorkspace(ctx, cwd, sessionId) {
+  if (typeof cwd !== 'string' || cwd === '') return false
+  try {
+    const registry = safeGet(ctx, 'workspaceRegistry')
+    if (registry === undefined || registry === null) return false
+    let workspace
+    if (typeof registry.resolveByPath === 'function') workspace = await registry.resolveByPath(cwd)
+    if ((workspace === undefined || workspace === null) && typeof registry.create === 'function') {
+      workspace = await registry.create(cwd)
+    }
+    if (workspace === undefined || workspace === null || typeof workspace.attachSession !== 'function') {
+      return false
+    }
+    await workspace.attachSession(sessionId)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Append a durable session/title event to a child, preferring its live Session. */
+async function applyCutTitle(ctx, session, title) {
+  if (session === undefined || session === null || typeof title !== 'string' || title === '') return false
+  try {
+    if (typeof session.append === 'function') {
+      session.append('session/title', {
+        title,
+        messageSeqs: [],
+        source: { kind: 'user' },
+      })
+      return true
+    }
+  } catch {
+    // Fall through to the optional title service.
+  }
+  try {
+    const service = safeGet(ctx, 'sessionTitle')
+    if (service !== undefined && typeof service.rename === 'function') {
+      await service.rename(session, title)
+      return true
+    }
+  } catch {
+    // Title derivation is optional.
+  }
+  return false
+}
+
 /** Loopback sideband server plus its Cordis subscriptions and cleanup. */
 class Sideband {
   constructor(ctx, config) {
@@ -2587,6 +3080,8 @@ class Sideband {
     this.heavyColdReads = 0
     this.heavyColdReadWaiters = []
     this.activeBtw = new Set()
+    /** Child ids created internally by sessions.cut whose disposed broadcast is suppressed. */
+    this.cutChildren = new Set()
   }
 
   nextSubscriptionId() {
@@ -2976,6 +3471,19 @@ class Sideband {
       })
     }
     return session
+  }
+
+  /** Resolve the three session-cut services, checking usable methods. */
+  requireCutServices() {
+    const missing = []
+    const sessions = safeGet(this.ctx, 'sessions')
+    if (!cutServiceUsable('sessions', sessions)) missing.push('sessions')
+    const agents = safeGet(this.ctx, 'agents')
+    if (!cutServiceUsable('agents', agents)) missing.push('agents')
+    const persistence = safeGet(this.ctx, 'sessionPersistence')
+    if (!cutServiceUsable('sessionPersistence', persistence)) missing.push('sessionPersistence')
+    if (missing.length > 0) throw featureUnavailable('session-cut', missing)
+    return { sessions, agents, persistence }
   }
 
   /** Resolve optional aux-query services, reporting every missing one. */
@@ -4759,10 +5267,12 @@ class Sideband {
           // Refresh without a synthetic subagents/update; agent/disposed and end own status edges.
           this.refreshSubagentRecord(existing)
         }
-        this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
-          kind: 'disposed',
-          sessionId,
-        })
+        if (!this.cutChildren.has(sessionId)) {
+          this.broadcastAny('session-meta', this.sessionMetaTargets(sessionId, session), 'sessions/updated', {
+            kind: 'disposed',
+            sessionId,
+          })
+        }
         return
       }
       if (kind === 'created') {
@@ -5179,6 +5689,281 @@ class Sideband {
       live,
       events: filtered,
       hasMore,
+    }
+  }
+
+  /** Distinguish a persisted cold session from a completely unknown id. */
+  async coldSessionExists(sessionId) {
+    const persistence = safeGet(this.ctx, 'sessionPersistence')
+    if (persistence !== undefined && typeof persistence.stat === 'function') {
+      try {
+        const snapshot = await persistence.stat(sessionId)
+        if (snapshot !== undefined && snapshot !== null) return true
+        return false
+      } catch {
+        // Fall through to list/query stores.
+      }
+    }
+    if (persistence !== undefined && typeof persistence.list === 'function') {
+      try {
+        const snapshots = await persistence.list()
+        if (Array.isArray(snapshots)
+          && snapshots.some(snapshot => snapshot?.header?.id === sessionId)) {
+          return true
+        }
+      } catch {
+        // Fall through to query stores.
+      }
+    }
+    const query = safeGet(this.ctx, 'sessionQuery')
+    if (query !== undefined && typeof query.observeSession === 'function') {
+      let observation
+      try {
+        observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+        return observation !== undefined && observation !== null
+      } catch (error) {
+        if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return false
+      } finally {
+        try {
+          observation?.[Symbol.dispose]?.()
+        } catch {
+          // Lease disposal is best effort.
+        }
+      }
+    }
+    if (query !== undefined && typeof query.readSession === 'function') {
+      try {
+        const snapshot = await query.readSession(sessionId)
+        return snapshot !== undefined && snapshot !== null
+      } catch (error) {
+        if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return false
+      }
+    }
+    return false
+  }
+
+  /** Handle sessions.cut (fork from message, rewind to message, fork-session). */
+  async handleSessionsCut(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'sessions.cut params must be an object', {
+        code: 'INVALID_PARAMS',
+      })
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const mode = params.mode
+    if (typeof mode !== 'string' || !SESSION_CUT_MODES.has(mode)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'mode must be "fork", "rewind", or "fork-session"', {
+        code: 'INVALID_PARAMS',
+        field: 'mode',
+      })
+    }
+    let messageId
+    if (mode === 'fork-session') {
+      if (params.messageId !== undefined) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'messageId is not allowed for fork-session', {
+          code: 'INVALID_PARAMS',
+          field: 'messageId',
+        })
+      }
+    } else {
+      messageId = requiredString(params, 'messageId')
+    }
+
+    const services = this.requireCutServices()
+    const sourceAgent = getAgent(this.ctx, sessionId)
+    const sourceSession = getSession(this.ctx, sessionId)
+    if (sourceSession === undefined) {
+      const cold = await this.coldSessionExists(sessionId)
+      throw new RpcError(
+        ERRORS.NOT_FOUND,
+        cold ? `Session is not live: ${sessionId}` : `Session not found: ${sessionId}`,
+        {
+          code: cold ? 'SESSION_NOT_LIVE' : 'SESSION_NOT_FOUND',
+          sessionId,
+        },
+      )
+    }
+    if (sourceAgent !== undefined && sourceAgent.status === 'running') {
+      throw new RpcError(ERRORS.CONFLICT, `Session is busy: ${sessionId}`, {
+        code: 'SESSION_BUSY',
+        sessionId,
+      })
+    }
+    const sourceSessionId = typeof sourceSession.id === 'string' && sourceSession.id !== ''
+      ? sourceSession.id
+      : sessionId
+    const sourceEvents = sessionEvents(sourceSession)
+    const activeCompaction = activeCompactionIdOf(sourceEvents)
+    if (activeCompaction !== undefined) {
+      throw new RpcError(ERRORS.CONFLICT, `Session compaction is in progress: ${sessionId}`, {
+        code: 'SESSION_BUSY',
+        sessionId,
+        reason: 'compaction',
+        compactionId: activeCompaction,
+      })
+    }
+
+    let boundary
+    let restoredPrompt
+    if (mode === 'fork-session') {
+      if (sourceEvents.length > 0) {
+        const last = sourceEvents[sourceEvents.length - 1]
+        if (!isRecord(last) || !isSafeNonNegativeInteger(last.seq)) {
+          throw new RpcError(ERRORS.INTERNAL, 'Session log has an invalid tail event', {
+            code: 'SESSION_CUT_FAILED',
+          })
+        }
+        boundary = last.seq
+      }
+    } else {
+      const selected = findCutMessageEvent(sourceEvents, messageId)
+      if (selected === undefined) {
+        throw new RpcError(ERRORS.NOT_FOUND, `Message not found in session: ${messageId}`, {
+          code: 'MESSAGE_NOT_FOUND',
+          sessionId,
+          messageId,
+        })
+      }
+      if (!isSafeNonNegativeInteger(selected.seq)) {
+        throw new RpcError(ERRORS.INTERNAL, 'Selected message has an invalid seq', {
+          code: 'SESSION_CUT_FAILED',
+        })
+      }
+      if (mode === 'fork') {
+        boundary = selected.seq
+      } else {
+        boundary = rewindBoundaryForEvent(sourceEvents, selected)
+        if (boundary < 0) {
+          throw new RpcError(ERRORS.CONFLICT, 'Cannot rewind to the first turn of a session', {
+            code: 'REWIND_FIRST_TURN',
+            sessionId,
+            messageId,
+          })
+        }
+        restoredPrompt = droppedTurnUserText(sourceEvents, boundary)
+      }
+    }
+
+    const seed = boundary === undefined ? [] : eventsThroughSeq(sourceEvents, boundary)
+    const closure = analyzeOpenTurnClosability(seed)
+    if (!closure.closable) {
+      throw new RpcError(ERRORS.CONFLICT, `Session has an open turn that cannot be closed: ${closure.reason}`, {
+        code: 'OPEN_TURN',
+        sessionId,
+      })
+    }
+
+    let childId
+    do {
+      childId = randomUUID()
+    } while (
+      childId === sourceSessionId
+      || childId === sessionId
+      || getSession(this.ctx, childId) !== undefined
+    )
+
+    const sourceHeader = sessionHeaderOf(sourceSession)
+    const sourceCwd = typeof sourceHeader?.cwd === 'string' && sourceHeader.cwd !== ''
+      ? sourceHeader.cwd
+      : undefined
+    const sourceTitle = titleSnapshotFor(
+      this.ctx,
+      sourceSession,
+      sourceEvents,
+      projectionValuesOf(this.ctx, sourceSession),
+    )?.title
+    const title = deriveCutTitle(mode, sourceTitle, sourceSessionId)
+    const route = sourceAgentRoute(sourceAgent, sourceEvents)
+    const preset = sourceAgentPreset(sourceSession, sourceEvents)
+    const meta = {
+      ...(sourceCwd === undefined ? {} : { cwd: sourceCwd }),
+      parentSession: sourceSessionId,
+      isSeeded: true,
+      ...(preset === undefined ? {} : { agentPreset: preset }),
+    }
+
+    let titleApplied = false
+    const setup = async (_agentCtx, agent) => {
+      if (route.provider !== undefined
+        && route.model !== undefined
+        && agent?.model !== undefined
+        && typeof agent.model.select === 'function') {
+        agent.model.select(route)
+      }
+      if (closure.open && closure.turn !== undefined) {
+        appendForkClosers(agent.session, closure.turn)
+      }
+      if (mode === 'rewind'
+        && agent?.inbox !== undefined
+        && typeof agent.inbox.clear === 'function') {
+        agent.inbox.clear()
+      }
+      if (await applyCutTitle(this.ctx, agent?.session, title)) titleApplied = true
+    }
+
+    const options = {
+      sessionId: childId,
+      seed,
+      inheritedEventCount: seed.length,
+      meta,
+      agentOptions: route,
+      setup,
+    }
+
+    this.cutChildren.add(childId)
+    let handle
+    let primaryError
+    try {
+      try {
+        handle = await services.agents.create(options)
+      } catch (error) {
+        primaryError = error
+      }
+      if (primaryError === undefined) {
+        try {
+          const childSession = handle?.agent?.session
+          if (childSession === undefined || childSession === null) {
+            throw new Error('Session cut child has no live session')
+          }
+          const actualId = typeof childSession.id === 'string' ? childSession.id : ''
+          if (actualId === '' || actualId === sourceSessionId || actualId !== childId) {
+            throw new Error(`Session cut returned an invalid child session id: ${actualId}`)
+          }
+          await attachCutChildToWorkspace(this.ctx, sourceCwd, childId)
+          await services.sessions.flush(childSession)
+        } catch (error) {
+          primaryError = error
+        }
+      }
+    } finally {
+      if (handle !== undefined) {
+        try {
+          if (typeof handle.dispose !== 'function') {
+            throw new Error('Session cut child handle has no dispose()')
+          }
+          await handle.dispose()
+        } catch (error) {
+          if (primaryError === undefined) primaryError = error
+        }
+      }
+      this.cutChildren.delete(childId)
+    }
+    if (primaryError !== undefined) {
+      throw mapCutInternalError(primaryError, 'Session cut failed')
+    }
+    if (childId === sourceSessionId) {
+      throw new RpcError(ERRORS.INTERNAL, 'Session cut returned the source session', {
+        code: 'SESSION_CUT_SOURCE_CHILD',
+      })
+    }
+    return {
+      sessionId: childId,
+      parentSessionId: sourceSessionId,
+      ...(titleApplied ? { title } : {}),
+      ...(sourceCwd === undefined ? {} : { cwd: sourceCwd }),
+      ...(mode === 'rewind' && typeof restoredPrompt === 'string' && restoredPrompt !== ''
+        ? { prompt: restoredPrompt }
+        : {}),
     }
   }
 

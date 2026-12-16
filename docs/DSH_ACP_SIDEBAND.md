@@ -1,14 +1,16 @@
 # DSH ACP-completion sideband
 
 Status: **protocol contract + plugin P0/P1/P2 batches incl. plan mode +
-auxiliary queries (recap/btw) + Crush client**. This branch delivers the
+auxiliary queries (recap/btw) + session cut (fork/rewind/fork-session) +
+Crush client**. This branch delivers the
 DSH-side plugin with P0 (commands, user questions, permission presets +
 approval metadata, jobs read/control foundation), P1 (subagents, compaction,
 session metadata/title/rename/list/transcript, basic snapshot resync), plan
 mode (native `ctx.planMode` get/set/projection/notifications), P2 (goals
 state/control/notifications and queue/steer list/submit/update/clear/
 notifications), auxiliary queries (`recap.generate`, `btw.ask`/`btw.cancel`
-over tool-less `ctx.llm.stream` side calls), the protocol contract, the Crush
+over tool-less `ctx.llm.stream` side calls), session cut
+(`sessions.cut` fork/rewind/fork-session), the protocol contract, the Crush
 (Go) sideband client (`internal/sideband`) and its ACP workspace integration. ACP remains authoritative for sessions, tools, permissions,
 config and committed assistant content.
 
@@ -30,7 +32,8 @@ What is verified vs pending:
 | Jobs read/control foundation (`jobs.list`, `jobs.get`, `jobs.output`, `jobs.kill`, `jobs/event`) | Implemented ready when `ctx.jobs` is mounted; typed `FEATURE_UNAVAILABLE` when absent. |
 | Subagents (`subagents/update`, `subagents.list`, `subagents.transcript`, `subagents.prompt`, `subagents.interrupt`) | Implemented ready; smoke-tested with mock `ctx.subagents`/`sessionQuery`/child Sessions. Start/end events, catalog/descriptor events, agent status/created/disposed/error and child projections are folded. Slash RPC aliases accepted. |
 | Compaction (`compaction/update`, `compaction/summaryChunk`, `compaction.summary`) | Implemented ready; durable compaction events are always folded from `session/event` (silent when no compaction exists). Live `compaction/summaryChunk` requires `llm/stream` purpose `compaction` with an active transaction. `compaction.summary` is cold-safe through `sessions`/`sessionQuery`; `ctx.compaction` itself is optional for observation. |
-| Sessions metadata/title/rename/list/transcript (`sessions.list`, `sessions.metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated`, plus `session/*` aliases) | Implemented ready for metadata/title/rename/list/transcript replay; `session/fork`, `session/cancel` and rewind remain **planned**. |
+| Sessions metadata/title/rename/list/transcript (`sessions.list`, `sessions.metadata`, `sessions.rename`, `sessions.transcript`, `sessions.updated`, plus `session/*` aliases) | Implemented ready for metadata/title/rename/list/transcript replay; `session/fork`, `session/cancel` and ACP-level rewind remain **planned** (sideband session cutting is delivered separately by `sessions.cut`, §7.12). |
+| Session cut (`sessions.cut`: `fork`, `rewind`, `fork-session`) | Implemented **ready** over live source raw logs + `ctx.agents.create` children: inclusive fork boundary through the selected `user/message`, drop-the-turn rewind returning the dropped turn's user prompt, whole-log `fork-session`, child-owned v4 open-turn closers, route/preset/title preservation, optional workspace attach, `flush` then `dispose` lifecycle, and suppressed `kind: "disposed"` notifications for internally-created children. Source sessions stay untouched; busy/active-compaction sources reject with `SESSION_BUSY`. Mock-tested in `test/session-cut.mjs`; real-DSH e2e verifies only the manifest entry (no cut/model prompt). |
 | Resync (`resync`, `session/resync`) | Implemented **basic snapshot** resync (current session metadata, subagent state, compaction snapshots, cursors). Full journal resume and active assistant-stream baseline are **not** included; result `limits` states this. |
 | Loading via the Cordis loader / `inject: [acpAppStartup]` / real DSH events | Isolated real-DSH e2e (`docs/DSH_ACP_SIDEBAND_E2E.md`) verifies loader/inject activation for both bundle rows, `--dump-config` showing `acp-completion-tool-ask-user`, `--help` gating (no sideband, no `ask_user_question`), `ask_user_question` in the live agent tool catalog, live session/event, permission, and title notifications, session metadata/list/transcript/rename, empty subagents/compaction/resync snapshots, read-only `goals.get`/`queue.list` plus typed missing queue item error, and clean shutdown on DSH 0.2.2-rc.5. Model-driven paths (assistant stream, subagent lifecycle, compaction transitions, interactive questions/approvals, jobs, queue submit/update, goal mutations) remain unexercised. |
 | Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
@@ -38,7 +41,7 @@ What is verified vs pending:
 | Plan mode (`plan.get`, `plan.set`, `plan/update`) | Implemented **ready** wrapping `ctx.planMode` (`get`/`set`) with the `plan` projection fallback, durable `plan/mode` folding, projection change-feed notifications, a `plan` resync snapshot channel, and coalescing of pending plan-mode narration notices in the live inbox. Smoke-tested with a mock `planMode`/projection (get/set committed+queued+pending/noop, errors, events, projection changes, resync, absent service, cleanup, notice coalescing). Live-Agent only; pending selections are process-local. |
 | Auxiliary queries: recap and btw (`recap.generate`, `btw.ask`, `btw.cancel`) | Implemented **ready** over tool-less `ctx.llm.stream` side calls with live Agent/Session context. `recap.generate` gathers the last 6 exchanges (6000-char newest-first budget), wraps the DSH TUI recap prompt, and parses JSON with raw-text fallback. `btw.ask` replays derived history with unresolved tool calls split out, wraps the side-question prompt plus bounded side-thread Q/A history, optionally runs inside a seeded side branch via `agents.withInitiator`, and accumulates answer text. Both avoid tools, session/history writes, and main-turn interruption; `$/cancel_request` and `btw.cancel` abort. Mock-tested with a fake `ctx.llm.stream` (`test/aux.mjs`: prompt/activity/budget, parse/fallback, split/pending, history budgets, errors, cancellation, absent services, stdout silence). No model call is exercised against real DSH. |
 
-| Goals, queue/steer, plan, recap/btw, session fork/cancel/rewind | Plan mode, goals, queue/steer, and auxiliary queries (recap/btw) are **implemented ready** (§7.10, §7.7, §7.9, §7.11). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
+| Goals, queue/steer, plan, recap/btw, session cut | Plan mode, goals, queue/steer, auxiliary queries (recap/btw), and session cut (`sessions.cut` fork/rewind/fork-session, §7.12) are **implemented ready** (§7.10, §7.7, §7.9, §7.11, §7.12). ACP `session/fork`, `session/cancel`, and ACP-level rewind remain **planned**. |
 
 ---
 
@@ -320,10 +323,11 @@ Each manifest entry has `version`, `state` (`"ready"` or `"planned"`),
 live `servicesAvailable` boolean computed with `ctx.get(...)` (never used to
 fail startup; it tells a client whether the deployment currently mounts the
 needed optional services, checking callable `llm.stream`/`agents.get` for
-auxiliary-query features). Ready features remain callable even when
-`servicesAvailable` is false; their handlers return `-32003`
-(`FEATURE_UNAVAILABLE`) with the missing service names. Re-sending
-`initialize` returns `-32600`.
+auxiliary-query features and `sessions.get`+`sessions.flush`,
+`agents.get`+`agents.create`, plus a persistence method for `session-cut`).
+Ready features remain callable even when `servicesAvailable` is false; their
+handlers return `-32003` (`FEATURE_UNAVAILABLE`) with the missing service
+names. Re-sending `initialize` returns `-32600`.
 
 ### 3.4 JSON-RPC framing and error model
 
@@ -368,7 +372,9 @@ include `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
 `INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`), and auxiliary
 query codes (`RECAP_NO_ACTIVITY`, `EMPTY_RESPONSE`, `MODEL_ROUTE_UNAVAILABLE`,
 `AUX_LLM_FAILED`, preserving an LLM failure code such as `RATE_LIMIT`/`AUTH`
-when present).
+when present), and session-cut codes (`SESSION_BUSY`, `MESSAGE_NOT_FOUND`,
+`SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`, `REWIND_FIRST_TURN`, `OPEN_TURN`,
+`SESSION_CUT_FAILED`).
 Error `message` values are safe DSH messages; stack traces and tokens are never
 included.
 
@@ -816,7 +822,9 @@ user questions, §7.3 permissions/approval metadata), the jobs foundation
 (§7.8), the implemented P1 groups (§7.4 subagents, §7.5 compaction, §7.6
 session metadata/title/rename/list/transcript, §5.4 basic resync), and the P2
 groups (§7.7 queue/steer, §7.9 goals, §7.11 auxiliary queries recap/btw) are
-**ready** and implemented. Session fork/cancel/rewind remain **planned**. All requests that require a DSH service
+**ready** and implemented (§7.1–§7.12). Sideband session cut (`sessions.cut`,
+§7.12) is implemented with `fork`/`rewind`/`fork-session`; ACP `session/fork`,
+`session/cancel`, and ACP-level rewind remain **planned**. All requests that require a DSH service
 return `-32003` with
 `data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }` when that
 service is not mounted.
@@ -1742,8 +1750,9 @@ projections), `ctx.workspaceRegistry.archivedSessionIds` (optional), durable
 `sessions/updated`. Slash/singular aliases `sessions/list`, `session/list`,
 `sessions/metadata`, `session/metadata`, `sessions/rename`,
 `session/rename`, `sessions/transcript`, `session/transcript` are accepted.
-`session/fork`, `session/cancel`, and rewind are **not implemented** in this
-batch and are no longer advertised in the ready `sessions` manifest.
+`session/fork`, `session/cancel`, and ACP-level rewind are **not implemented**
+in this batch; sideband fork/rewind/fork-session is implemented separately as
+`sessions.cut` with the `session-cut` feature (§7.12).
 
 **SessionSummary** (used by list, metadata, resync, and notifications):
 
@@ -2813,6 +2822,174 @@ are independent: starting a new side question does not cancel prior ones, and
 cancel matching by `requestId` leaves other active requests for the same
 session running.
 
+### 7.12 Session cut: fork, rewind, fork-session (`session-cut`, ready)
+
+DSH pieces: live `ctx.sessions` (`get`, `list`, `flush`), `ctx.agents`
+(`get`, `create`), `ctx.sessionPersistence` (`stat`/`list` liveness
+distinction and durable child storage), optional `ctx.workspaceRegistry`
+(`resolveByPath`/`create` + `workspace.attachSession`), optional
+`ctx.sessionTitle` (`rename` fallback), `AgentHandle.dispose()`, raw Session
+event snapshots (`snapshotEvents()`), and the v4 event types `turn/start`,
+`step/start`, `assistant/message`, `tool/call`, `tool/result`, `step/end`,
+`turn/end`, `user/message`, `session/title`. Manifest:
+
+```json
+{
+  "name": "session-cut",
+  "version": 1,
+  "state": "ready",
+  "methods": ["sessions.cut"],
+  "services": ["sessions", "agents", "sessionPersistence"],
+  "servicesAvailable": true
+}
+```
+
+`servicesAvailable` checks usable faces: `sessions.get` + `sessions.flush`,
+`agents.get` + `agents.create`, and at least one persistence method
+(`create`/`open`/`stat`/`list`/`flush`). Ready handlers still return `-32003`
+`FEATURE_UNAVAILABLE` with `data: { "code": "FEATURE_UNAVAILABLE", "feature":
+"session-cut", "services": [...missing] }` when a required service is absent
+or unusable.
+
+**`sessions.cut`** request:
+
+```json
+{ "sessionId": "session-a", "messageId": "msg-3", "mode": "fork" }
+```
+
+- `sessionId` is required (non-empty string).
+- `mode` is required and one of `fork`, `rewind`, `fork-session`.
+- `messageId` is required for `fork` and `rewind` and forbidden for
+  `fork-session` (`INVALID_PARAMS`, `data.field = "messageId"` when supplied).
+  Invalid missing/empty fields return `-32602` `INVALID_PARAMS` with
+  `data.field`.
+
+Modes and boundaries (source raw event log, contiguous seq from zero; the
+source is never appended to, cancelled, or cleared):
+
+- **`fork`** — find the `user/message` event whose `data.id === messageId`
+  with a human source kind (`user`, `retry`, or `visible`; legacy source-less
+  messages are accepted; injected kinds such as `plan-mode` are skipped). The
+  seed is the source prefix through that event's seq **inclusive**, so the
+  selected prompt and everything before it are kept. If the prefix ends
+  inside an open turn, the child is closed with child-owned closer events
+  (below). `prompt` is not returned.
+- **`rewind`** — the same anchor lookup. The boundary is the seq just before
+  the selected message's enclosing `turn/start` (`turn/start.seq - 1`); the
+  selected turn and everything after it are dropped. A boundary `< 0` is
+  rejected with `-32007` `CONFLICT` / `data.code = "REWIND_FIRST_TURN"` (the
+  log's first turn). The restored prompt is the first text block of the first
+  `user/message` in the dropped turn whose `data.source.kind === "user"`,
+  trimmed (DSH TUI `turnUserText` semantics; returned as a non-empty `prompt`
+  when available). The child's setup calls `agent.inbox.clear()` so inherited
+  pending queue input is dropped. Closed rewind seeds (ending at the prior
+  `turn/end`) need no closers.
+- **`fork-session`** — whole-session fork: no message anchor and no prompt.
+  The boundary is the source log's last event seq (an empty log forks an empty
+  seeded child with `inheritedEventCount: 0`). A closed tail needs no closers;
+  an idle source whose tail turn is open is closed safely with the same
+  child-owned closers, while an open turn/step without a valid numeric marker
+  is rejected with `-32007` `CONFLICT` / `data.code = "OPEN_TURN"`.
+
+An idle source session is required. A live Agent with `status === "running"`
+returns `-32007` `CONFLICT` with `data.code = "SESSION_BUSY"` and is never
+cancelled. A source with an active durable compaction (`compaction/start`
+without a matching `compaction/end`) also returns `-32007` `CONFLICT`
+`SESSION_BUSY` with `data.reason = "compaction"` and `data.compactionId`.
+Unknown live session ids distinguish a persisted cold session (`-32005`
+`NOT_FOUND`, `SESSION_NOT_LIVE`, probed through `sessionPersistence.stat`/
+`list`/`sessionQuery`) from an unknown id (`-32005`, `SESSION_NOT_FOUND`).
+
+Child creation and lifecycle:
+
+1. Mint a fresh random UUID child id distinct from the source and any live
+   session; never reuse the source id.
+2. Call `ctx.agents.create({ sessionId: childId, seed, inheritedEventCount:
+   seed.length, meta: { cwd: sourceCwd?, parentSession: sourceSessionId,
+   isSeeded: true, agentPreset? }, agentOptions: route, setup })`.
+   `route` is the source Agent's current model route (`agent.model.current()`,
+   falling back to `agent.options` / last `request/header` / `model/selection`,
+   preserving `provider`/`model`/`reasoningEffort`). `agentPreset` preserves
+   the source's last durable `agent-preset/selected` event or header value
+   when observable; the ACP profile has no preset roster, so the plugin does
+   not compose roster tool/prompt layers (the header value is preserved only).
+3. `setup` calls `agent.model.select(route)` when available, appends closers
+   for an open seed tail as child-owned events (seq after the inherited seed
+   prefix), calls `agent.inbox.clear()` for `rewind`, and appends a durable
+   `session/title` event (`{ title, messageSeqs: [], source: { kind: "user" }
+   }`) when a title can be derived (falling back to
+   `ctx.sessionTitle.rename` when the live Session cannot append directly;
+   title derivation is optional). Derived titles distinguish children:
+   `<source title> (fork)` / `<source title> (rewind)` for anchored cuts and
+   `Fork: <source title>` for `fork-session`, with `Fork: <id prefix>` /
+   `Rewind: <id prefix>` fallbacks when the source has no title.
+4. Optional workspace attach (best effort, failures ignored): when
+   `ctx.workspaceRegistry` is mounted, resolve or create the workspace for
+   `sourceCwd` and call `workspace.attachSession(childId)`.
+5. `await ctx.sessions.flush(childSession)` **then** `await
+   handle.dispose()`, always disposing in a `finally` even when creation,
+   validation, or flush fails. Child errors map to `-32603` with a typed
+   `data.code` (preserving an underlying code or `SESSION_CUT_FAILED`). The
+   flush barrier materializes the durable log and the subsequent dispose
+   releases the child's live Agent/Session so a frontend can ACP
+   `session/resume` the child after the result; the source remains live and
+   untouched.
+6. Sideband `sessions/updated kind: "disposed"` broadcasts for the
+   internally-created child are suppressed until dispose completes, so a
+   wildcard frontend subscriber does not delete a freshly returned branch row.
+   Other child lifecycle/title notifications may be observed; clients should
+   reconcile the cut result and ACP resume. Ordinary non-cut session disposal
+   still broadcasts normally.
+
+Closers (child-owned setup events; v4 format): the plugin replicates DSH TUI
+`closeLiveForkTurn` / `interruptedTurnClosers` semantics without
+`@deepseek-ai/*` imports. For an open tail turn it emits conservative error
+`tool/result` events for unanswered assistant `tool-call` blocks in assistant
+order (`TOOL_OUTCOME_UNKNOWN` with `sourceEventSeqs: [callSeq]` when the
+`tool/call` start was recorded, otherwise `TOOL_NOT_STARTED` without source
+refs; `surfaceOp: "append"`; `message.id =
+interrupted-tool-result-<callId>-<seq>`), then an open `step/end` (if any),
+then `turn/end` with `{ turn, reason: { kind: "aborted", reason: { kind:
+"user" } } }`. Closer seqs continue the child's live log (after DSH's
+inherited `session/end-seed` marker) and timestamps reuse the last event time.
+This logic is version-specific to DSH `0.2.2-rc.5` v4 fork-repair semantics
+and must be re-verified on upgrades.
+
+Result:
+
+```json
+{
+  "sessionId": "<new uuid>",
+  "parentSessionId": "session-a",
+  "title": "Source title (fork)",
+  "cwd": "/work",
+  "prompt": "Second prompt"
+}
+```
+
+`title` is present when a title was durably applied, `cwd` when the source
+header had one, and `prompt` only for `rewind` when non-empty (the source's
+canonical restored prompt text). The source session's events, seq, header,
+inbox, and model selection are unchanged; the plugin never calls
+`source.append`, `source.cancel`, `source.inbox.clear`, or `source.model.select`.
+
+**Errors:** `-32602` `INVALID_PARAMS` (`data.field`), `-32003`
+`FEATURE_UNAVAILABLE` (`feature: "session-cut"`, missing `services`), `-32005`
+`SESSION_NOT_FOUND` / `SESSION_NOT_LIVE` / `MESSAGE_NOT_FOUND`, `-32007`
+`SESSION_BUSY` / `REWIND_FIRST_TURN` / `OPEN_TURN`, and `-32603` typed internal
+failures (`data.code`, e.g. `SESSION_CUT_FAILED`). No sideband channel or
+notification is added for this feature.
+
+**Limits:** source sessions must be live (cold persisted sessions are not
+resumed or forked in this slice; `session/fork` and `session/cancel` remain
+unimplemented); fork/rewind anchors must be human `user/message` ids in the
+live raw log; source preset composition is not mounted when no roster exists;
+workspace attach and title application are best-effort optional enrichment;
+closers target the v4 `0.2.2-rc.5` repair layout. ACP child resume requires
+the caller to wait for the `sessions.cut` result (flush + dispose already
+completed) before resuming the child id and replaying its transcript over the
+sideband.
+
 ---
 
 ## 8. Lifecycle
@@ -2962,7 +3139,8 @@ idempotently:
 | Resync (`resync`, `session/resync`) | Basic snapshot ready: current session metadata, subagent entries, compaction snapshots, plan state, cursors; `limits` flag snapshot-only. Full journal replay + active assistant-stream accumulator **planned**. | Reconnect path: discard live drafts, snapshot current session/subagent/compaction/plan state, dedupe racing events by seq, and re-read transcripts/surfaces when needed; reconcile goals/queue separately with `goals.get`/`queue.list`; gap detection/full stream baseline pending. |
 | Subagents | Ready: `ctx.subagents` (`listDescendants`, `prompt`, `interruptByUser`/`interrupt`), `subagent/start|end`, durable `subagent/catalog|descriptor`, projections `subagentCatalog|subagentTiming|subagent`, child agent status events. | Sidebar/agent tree: `subagents/update` for lifecycle/state/capabilities, `subagents.list` for tree/catalog (including `origin: subagent` children excluded from ACP), `subagents.transcript` for child conversation view, `subagents.prompt`/`interrupt` for continuable children. |
 | Compaction | Ready: durable `compaction/start|summary|end|prune`, `llm/stream` summary chunk observer, `compaction.summary` log fold. | Status/spinner and summary card: `compaction/update` (start/summary/end/prune + ACP-style status), `compaction/summaryChunk` live deltas, `compaction.summary` for latest/exact transaction; correlate with replacement `user/message` surface event. |
-| Sessions metadata/title/list/rename/transcript | Ready for `sessions.list`, `sessions.metadata`, `session/metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated` (session/title/agent/session lifecycle); `session/fork`, `session/cancel`, rewind **planned**. | Session picker/list (including archived/agentAvailable/blank/origin/parent), title editing (`sessions.rename` + `sessions/updated` `kind: "title"`), transcript viewer/history paging (`sessions.transcript` log/surface), and sideband browsing of subagent-origin sessions; keep ACP session lifecycle intact. |
+| Sessions metadata/title/list/rename/transcript | Ready for `sessions.list`, `sessions.metadata`, `session/metadata`, `sessions.rename`, `sessions.transcript`, `sessions/updated` (session/title/agent/session lifecycle); `session/fork`, `session/cancel`, ACP-level rewind **planned**. | Session picker/list (including archived/agentAvailable/blank/origin/parent), title editing (`sessions.rename` + `sessions/updated` `kind: "title"`), transcript viewer/history paging (`sessions.transcript` log/surface), and sideband browsing of subagent-origin sessions; keep ACP session lifecycle intact. |
+| Session cut (`sessions.cut`) | Ready: live source raw logs + `ctx.agents.create` child with seed/inherited count/parent link, child-owned v4 closers, title/route/preset preservation, optional workspace attach, flush+dispose, suppressed child disposed notification (§7.12). | Fork-here / rewind-here / whole-session fork actions: resolve the selected Crush user message id to fork (selected + before) or rewind (drop turn, restore prompt), persist the returned child id/cwd/title, then ACP `session/resume` the child after the call returns and replay its sideband transcript. Keep the source session active and untouched; map `SESSION_BUSY`/`MESSAGE_NOT_FOUND`/`REWIND_FIRST_TURN`/`OPEN_TURN` errors to safe warnings. |
 | Goals | Ready (P2): `ctx.goals` plus `goal/changed`, `goal/activation-changed`, durable `goal/change`, optional `goal` projection (§7.9). | Goal panel: `goals.get`, `goals.control` (`create`/`edit`/`pause`/`resume`/`complete`/`block`/`clear`/`disarm`) with compare-and-set `GoalRef`, `goals/update` full GoalView and `goals/activation`; display stale-revision (`-32004`) and other typed `GOAL_*` conflicts and re-fetch. |
 | Plan mode | Ready: `ctx.planMode` (`get`/`set`), `plan` projection, durable `plan/mode`, `/plan` command, `exit_plan_mode` over `userQuestions` (§7.10). | Native single plan entry: `plan.get`/`plan.set`, `plan/update` notifications, `plan` resync snapshot; TUI Shift+Tab/palette triggers DSH plan mode when the feature is available, hides the `/plan` palette row while keeping typed `/plan`, and keeps local plan fallback otherwise. |
 
@@ -2980,8 +3158,9 @@ resync channel), and the auxiliary query batch (`recap.generate`, `btw.ask`,
 `jobs/event` are implemented and advertised `ready`; background work owned by
 sessions is read/controlled through `ctx.jobs`. Absence of an optional service
 yields `FEATURE_UNAVAILABLE`. Never use `jobs.read` (model cursor), only
-`readAt`. Goals/queue are live-Agent only; session fork/cancel/rewind and full
-journal replay remain pending.
+`readAt`. Goals/queue are live-Agent only; ACP `session/fork`/`session/cancel`
+and full journal replay remain pending (sideband session cut is delivered as
+`sessions.cut`, §7.12).
 
 ### Extending the protocol
 
@@ -3190,8 +3369,11 @@ bundle without a model request.
   P0/P1/P2 mutations (including goals and queue) derive from installed
   0.2.2-rc.5 source APIs and mock tests. Service names/methods/events could
   change across DSH versions. `engines.dsh` is pinned to
-  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. Session fork/cancel/rewind
-  remain planned; full journal/assistant-stream resync is not implemented.
+  `>=0.2.2-rc.5 <0.3.0`; re-verify on upgrade. ACP
+  `session/fork`/`session/cancel` remain planned and full
+  journal/assistant-stream resync is not implemented; sideband session cut is
+  ready and mock-tested (§7.12), with only its manifest entry checked in real
+  DSH e2e.
 - **Plan live-only and pending semantics:** `plan.get`/`plan.set` require a
   live Agent resolved through `ctx.agents.get` and call the exact live Agent
   through `ctx.planMode`; cold Sessions are not resumed (resync falls back to
@@ -3345,9 +3527,29 @@ bundle without a model request.
   rejected. Questions answers use a local `UserQuestionError` shape. This
   follows DSH 0.2.2-rc.5 runtime shapes without `@deepseek-ai/*` imports;
   re-verify message/source/error shapes on DSH upgrades.
+- **Session-cut child creation and closers are version-specific:** `sessions.cut`
+  relies on DSH `0.2.2-rc.5` v4 semantics (live raw event snapshots,
+  `agents.create` with `seed`/`inheritedEventCount`/`meta.isSeeded`/
+  `parentSession`, `AgentHandle.dispose()`, `sessions.flush`, and
+  `closeLiveForkTurn`/`interruptedTurnClosers` repair shapes). The plugin
+  replicates closer generation without `@deepseek-ai/*` imports, including
+  synthetic `TOOL_OUTCOME_UNKNOWN`/`TOOL_NOT_STARTED` tool results, `step/end`,
+  and an aborted-user `turn/end`; an upgrade that changes v4 seed markers,
+  repair wording/metadata, or agent-preset composition needs re-verification.
+  Only live source sessions are cut (busy/active-compaction sources reject with
+  `SESSION_BUSY` and are never cancelled); cold persisted sources are not
+  resumed, and source preset composition is preserved only as header metadata
+  when a roster is absent. The child is flushed and disposed before the RPC
+  returns so ACP resume can load it; `sessions/updated kind: "disposed"` is
+  suppressed for internally created cut children, and clients should tolerate
+  other child lifecycle/title notifications plus optional workspace-attach or
+  title-application failures. Real-DSH e2e checks only the `session-cut`
+  manifest entry (no cut/model prompt is driven there); all cut modes, errors,
+  and lifecycle behavior are mock-tested in `test/session-cut.mjs`.
 - **Feature manifest servicesAvailable:** reflects optional `ctx.get()`
   presence at handshake/query time (plus callable `llm.stream`/`agents.get`
-  for the `recap`/`btw` entries), not full method readiness of every
+  for the `recap`/`btw` entries and usable `sessions`/`agents`/persistence
+  methods for `session-cut`), not full method readiness of every
   partially implemented service face; ready handlers still return `-32003`
   when another required method is absent.
 - **Context files and `systemPrompt`:** `dsh-acp` does not advertise

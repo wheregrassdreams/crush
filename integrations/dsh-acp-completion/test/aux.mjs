@@ -431,7 +431,7 @@ async function runMainScenario(root) {
     assert.equal(initialized.features.btw.servicesAvailable, true)
     assert.deepEqual(initialized.features.btw.methods, ['btw.ask', 'btw.cancel'])
     assert.deepEqual(initialized.features.btw.services, ['llm', 'agents'])
-    assert.deepEqual(initialized.negotiatedFeatures.slice(-2), ['recap', 'btw'])
+    assert.deepEqual(initialized.negotiatedFeatures.slice(-3), ['recap', 'btw', 'session-cut'])
 
     // ── recap.generate: activity selection, request shape, JSON parse ───────
     state.events = makeConversationEvents()

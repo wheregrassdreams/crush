@@ -380,6 +380,8 @@ async function runUnixScenario(root) {
     assert.equal(initialized.features.recap.servicesAvailable, false)
     assert.equal(initialized.features.btw.state, 'ready')
     assert.equal(initialized.features.btw.servicesAvailable, false)
+    assert.equal(initialized.features['session-cut'].state, 'ready')
+    assert.equal(initialized.features['session-cut'].servicesAvailable, false)
     assert.equal(initialized.limits.maxMessageBytes, 16 * 1024 * 1024)
 
     const ping = await peer.request('ping', { echo: 'smoke' })
@@ -830,9 +832,16 @@ async function runFeatureScenario(root) {
     assert.equal(initialized.features.recap.servicesAvailable, false)
     assert.equal(initialized.features.btw.state, 'ready')
     assert.equal(initialized.features.btw.servicesAvailable, false)
+    assert.equal(initialized.features['session-cut'].state, 'ready')
+    assert.equal(initialized.features['session-cut'].servicesAvailable, false)
+    assert.deepEqual(initialized.features['session-cut'].methods, ['sessions.cut'])
+    assert.deepEqual(initialized.features['session-cut'].services, [
+      'sessions', 'agents', 'sessionPersistence',
+    ])
     assert.deepEqual(initialized.negotiatedFeatures, [
       'streaming', 'session-events', 'resync', 'commands', 'user-questions', 'permissions',
       'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs', 'recap', 'btw',
+      'session-cut',
     ])
 
     const subscribed = await peer.request('subscribe', {
@@ -1339,7 +1348,7 @@ async function runNoServicesScenario(root) {
     for (const feature of [
       'commands', 'user-questions', 'permissions', 'jobs',
       'subagents', 'compaction', 'sessions', 'resync', 'goals', 'plan', 'queue',
-      'recap', 'btw',
+      'recap', 'btw', 'session-cut',
     ]) {
       assert.equal(initialized.features[feature].state, 'ready')
       assert.equal(initialized.features[feature].servicesAvailable, false, `${feature} servicesAvailable`)
@@ -1390,6 +1399,7 @@ async function runNoServicesScenario(root) {
       ['recap.generate', { sessionId: 'session-a' }, ['llm', 'agents']],
       ['btw.ask', { sessionId: 'session-a', question: 'What changed?' }, ['llm', 'agents']],
       ['btw.cancel', { sessionId: 'session-a' }, ['llm', 'agents']],
+      ['sessions.cut', { sessionId: 'session-a', mode: 'fork-session' }, ['sessions', 'agents', 'sessionPersistence']],
     ]
     for (const [method, params, services] of absentCases) {
       const response = await peer.request(method, params)
