@@ -218,6 +218,7 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 				sidebandPlanFeature,
 				sidebandRecapFeature,
 				sidebandBtwFeature,
+				sidebandSessionCutFeature,
 			},
 			RequiredFeatures:           []string{"streaming", "session-events"},
 			Sessions:                   []string{"*"},
@@ -429,13 +430,25 @@ func (w *ACPWorkspace) handleSidebandSessionEvent(n sideband.SessionEventNotific
 	w.appendSidebandLiveUserMessage(sessionID, msg)
 }
 
+// pendingLocalUserPrompt ties the prompt text this client echoed locally to
+// the local transcript message ID it allocated. When the durable user/message
+// event arrives, the match both dedupes the echo and records the DSH event ID
+// mapping used to translate session-cut anchors.
+type pendingLocalUserPrompt struct {
+	text      string
+	messageID string
+}
+
 // appendSidebandLiveUserMessage stores one durable user message and emits
 // CreatedEvent unless it duplicates an existing message, a replayed
-// transcript entry, or a locally echoed prompt.
+// transcript entry, or a locally echoed prompt. A duplicate of a locally
+// echoed prompt records the local-to-DSH message ID mapping instead of
+// discarding it.
 func (w *ACPWorkspace) appendSidebandLiveUserMessage(sessionID string, msg message.Message) bool {
 	if sessionID == "" || msg.ID == "" {
 		return false
 	}
+	text := msg.Content().Text
 	w.mu.Lock()
 	if w.isHiddenLocked(sessionID) || w.replay[sessionID] {
 		w.mu.Unlock()
@@ -443,12 +456,12 @@ func (w *ACPWorkspace) appendSidebandLiveUserMessage(sessionID string, msg messa
 	}
 	for _, existing := range w.messages[sessionID] {
 		if existing.ID == msg.ID {
-			w.consumePendingLocalUserPromptLocked(sessionID, msg.Content().Text)
+			w.consumePendingLocalUserPromptLocked(sessionID, text, msg.ID)
 			w.mu.Unlock()
 			return false
 		}
 	}
-	if w.consumePendingLocalUserPromptLocked(sessionID, msg.Content().Text) {
+	if w.consumePendingLocalUserPromptLocked(sessionID, text, msg.ID) {
 		w.mu.Unlock()
 		return false
 	}
@@ -463,40 +476,82 @@ func (w *ACPWorkspace) appendSidebandLiveUserMessage(sessionID string, msg messa
 	return true
 }
 
-// recordPendingLocalUserPromptLocked remembers a prompt this client echoed
-// locally through ACP so its later durable user/message event does not emit
-// a duplicate transcript message. Callers hold w.mu.
-func (w *ACPWorkspace) recordPendingLocalUserPromptLocked(sessionID, prompt string) {
+// recordPendingLocalUserPromptLocked remembers a prompt and its local message
+// ID echoed locally through ACP so its later durable user/message event does
+// not emit a duplicate transcript message and can record the DSH ID mapping.
+// Callers hold w.mu.
+func (w *ACPWorkspace) recordPendingLocalUserPromptLocked(sessionID, prompt, localMessageID string) {
 	prompt = strings.TrimSpace(prompt)
 	if sessionID == "" || prompt == "" {
 		return
 	}
 	if w.localUserPrompts == nil {
-		w.localUserPrompts = make(map[string][]string)
+		w.localUserPrompts = make(map[string][]pendingLocalUserPrompt)
 	}
-	w.localUserPrompts[sessionID] = append(w.localUserPrompts[sessionID], prompt)
+	w.localUserPrompts[sessionID] = append(w.localUserPrompts[sessionID], pendingLocalUserPrompt{
+		text:      prompt,
+		messageID: localMessageID,
+	})
 }
 
 // consumePendingLocalUserPromptLocked reports whether text matches one
-// locally echoed prompt and retires that pending match. Callers hold w.mu.
-func (w *ACPWorkspace) consumePendingLocalUserPromptLocked(sessionID, text string) bool {
+// locally echoed prompt and retires that pending match. It records the
+// mapping from the matched local message ID to nativeID. Callers hold w.mu.
+func (w *ACPWorkspace) consumePendingLocalUserPromptLocked(sessionID, text, nativeID string) bool {
 	prompts := w.localUserPrompts[sessionID]
 	if len(prompts) == 0 {
 		return false
 	}
 	text = strings.TrimSpace(text)
-	for i, prompt := range prompts {
-		if prompt == text || strings.HasPrefix(text, prompt+"\n") {
+	for i, pending := range prompts {
+		if pending.text == text || strings.HasPrefix(text, pending.text+"\n") {
 			prompts = append(prompts[:i], prompts[i+1:]...)
 			if len(prompts) == 0 {
 				delete(w.localUserPrompts, sessionID)
 			} else {
 				w.localUserPrompts[sessionID] = prompts
 			}
+			w.recordUserMessageIDMappingLocked(sessionID, pending.messageID, nativeID)
 			return true
 		}
 	}
 	return false
+}
+
+// recordUserMessageIDMappingLocked records that localMessageID in sessionID
+// is the local echo for DSH user/message event ID nativeMessageID. Callers
+// hold w.mu.
+func (w *ACPWorkspace) recordUserMessageIDMappingLocked(sessionID, localMessageID, nativeMessageID string) {
+	if sessionID == "" || localMessageID == "" || nativeMessageID == "" || localMessageID == nativeMessageID {
+		return
+	}
+	if w.userMessageIDMap == nil {
+		w.userMessageIDMap = make(map[string]map[string]string)
+	}
+	mapping := w.userMessageIDMap[sessionID]
+	if mapping == nil {
+		mapping = make(map[string]string)
+		w.userMessageIDMap[sessionID] = mapping
+	}
+	mapping[localMessageID] = nativeMessageID
+}
+
+// translateCutMessageID maps a stored local user message ID to its DSH
+// user/message event ID when a mapping was recorded. Unknown IDs pass through
+// unchanged, so native replay IDs and live sideband IDs are used as-is.
+func (w *ACPWorkspace) translateCutMessageID(sessionID, messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if sessionID == "" || messageID == "" {
+		return messageID
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if mapping := w.userMessageIDMap[sessionID]; mapping != nil {
+		if nativeID := strings.TrimSpace(mapping[messageID]); nativeID != "" {
+			return nativeID
+		}
+	}
+	return messageID
 }
 
 func (w *ACPWorkspace) handleSidebandStream(n sideband.StreamNotification) {

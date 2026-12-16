@@ -457,9 +457,9 @@ func TestACPWorkspacePersistsRecordedTurnBoundaries(t *testing.T) {
 	dataDir := t.TempDir()
 	cache := sessioncache.New(dataDir)
 	w := newHistoryTestWorkspaceWithCache(t, Capabilities{ResumeSession: true}, &fakeSessionIO{}, cache)
-	w.appendReplayUser("sess", "first prompt", false)
+	w.appendReplayUser("sess", "first prompt", "", false)
 	w.appendLocalShell("sess", "pwd", "/tmp", 0)
-	w.appendReplayUser("sess", "second prompt", false)
+	w.appendReplayUser("sess", "second prompt", "", false)
 	require.Empty(t, drainCacheWarnings(w), "a single writer never emits a cache warning")
 
 	w.flushDirtyTranscripts()
@@ -529,7 +529,7 @@ func TestACPWorkspaceLegacyCacheMigrationKeepsTurns(t *testing.T) {
 	require.Equal(t, "answer", msgs[1].Content().Text)
 
 	// The next turn records its boundary and the flush migrates the file.
-	w.appendReplayUser("sess", "next prompt", false)
+	w.appendReplayUser("sess", "next prompt", "", false)
 	w.flushDirtyTranscripts()
 	reloaded, meta, err := cache.LoadWithMeta("sess")
 	require.NoError(t, err)

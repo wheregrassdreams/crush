@@ -29,11 +29,34 @@ type SessionForkHost interface {
 	ForkSession(ctx context.Context, sessionID string) (session.Session, error)
 }
 
-// CanForkSession implements [SessionForkHost] by resolving the fork action
-// through the strategy table.
+// CanForkSession implements [SessionForkHost]. The sideband session-cut
+// feature (mode fork-session) can fork a whole session even when the agent
+// does not advertise ACP's unstable session/fork; otherwise the strategy
+// table decides.
 func (w *ACPWorkspace) CanForkSession() bool {
+	if w.SidebandSessionCutAvailable() {
+		return true
+	}
 	strategy, err := w.Resolve(ActionFork)
 	return err == nil && strategy.Kind == StrategySessionFork
+}
+
+// forkSessionViaSideband forks the whole session through sideband
+// sessions.cut mode fork-session. The returned child is only a registered
+// stub: its transcript is loaded later through ACP resume and sideband replay,
+// never copied from the parent.
+func (w *ACPWorkspace) forkSessionViaSideband(ctx context.Context, sessionID string) (session.Session, error) {
+	w.mu.Lock()
+	_, ok := w.sessions[sessionID]
+	w.mu.Unlock()
+	if !ok {
+		return session.Session{}, fmt.Errorf("fork session %s: session not found", sessionID)
+	}
+	result, err := w.cutSession(ctx, sessionID, "", sidebandSessionCutModeForkSession)
+	if err != nil {
+		return session.Session{}, fmt.Errorf("fork session: %w", err)
+	}
+	return w.registerCutChild(sessionID, result, sidebandSessionCutModeForkSession), nil
 }
 
 // ForkSession asks the agent to create a new session from an existing one.
@@ -50,6 +73,9 @@ func (w *ACPWorkspace) CanForkSession() bool {
 // remains the source of truth for future turns. The copy is marked dirty so
 // the transcript cache persists it like any other rendered transcript.
 func (w *ACPWorkspace) ForkSession(ctx context.Context, sessionID string) (session.Session, error) {
+	if w.SidebandSessionCutAvailable() {
+		return w.forkSessionViaSideband(ctx, sessionID)
+	}
 	strategy, err := w.Resolve(ActionFork)
 	if err != nil {
 		return session.Session{}, fmt.Errorf("fork session: %w: %w", ErrACPUnsupported, err)

@@ -194,7 +194,13 @@ func (w *ACPWorkspace) saveTranscript(sessionID string, msgs []message.Message, 
 	if w.cacheSave != nil {
 		return w.cacheSave(sessionID, msgs)
 	}
-	return w.cache.SaveWithTurnsAndItems(sessionID, msgs, turnStarts, items)
+	version := 0
+	w.mu.Lock()
+	if w.userMessageIDsNativeLocked(sessionID) {
+		version = sessioncache.CurrentMessageIDVersion
+	}
+	w.mu.Unlock()
+	return w.cache.SaveWithTurnsItemsAndMessageIDVersion(sessionID, msgs, turnStarts, items, version)
 }
 
 // clearTranscriptDirty drops a session's dirty marker only when no newer
@@ -384,9 +390,9 @@ func (w *ACPWorkspace) copyTurnStartsLocked(from, to string) {
 // items derived from its messages. A missing or corrupt cache yields nil: the
 // caller keeps today's empty-session behavior rather than failing to open the
 // session.
-func (w *ACPWorkspace) cachedSnapshot(sessionID string) ([]message.Message, []int, []Item) {
+func (w *ACPWorkspace) cachedSnapshot(sessionID string) ([]message.Message, []int, []Item, sessioncache.Meta) {
 	if w.cache == nil {
-		return nil, nil, nil
+		return nil, nil, nil, sessioncache.Meta{}
 	}
 	msgs, items, meta, err := w.cache.LoadWithItems(sessionID)
 	if err != nil {
@@ -395,9 +401,9 @@ func (w *ACPWorkspace) cachedSnapshot(sessionID string) ([]message.Message, []in
 			SessionID: sessionID,
 			Message:   "Could not read this session's cached transcript; it may open without earlier messages.",
 		})
-		return nil, nil, nil
+		return nil, nil, nil, sessioncache.Meta{}
 	}
-	return msgs, meta.TurnStarts, items
+	return msgs, meta.TurnStarts, items, meta
 }
 
 // deleteCachedTranscript removes a deleted session's snapshot and any pending

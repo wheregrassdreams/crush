@@ -458,10 +458,24 @@ type ACPWorkspace struct {
 	// sidebandTodoSessions marks sessions whose current todos came from DSH
 	// todo/write sideband events. Guarded by mu.
 	sidebandTodoSessions map[string]bool
-	// localUserPrompts records prompt text echoed locally through ACP so
-	// live sideband user/message events for the same prompts do not emit a
-	// duplicate transcript message. Guarded by mu.
-	localUserPrompts map[string][]string
+	// localUserPrompts records prompt text and the local message ID echoed
+	// locally through ACP so live sideband user/message events for the same
+	// prompts do not emit a duplicate transcript message and can record the
+	// DSH message ID mapping. Guarded by mu.
+	localUserPrompts map[string][]pendingLocalUserPrompt
+	// userMessageIDMap maps session ID -> local message ID -> DSH
+	// user/message event ID. Used to translate selected UI messages into
+	// session-cut anchors when the stored ID was generated locally. Guarded
+	// by mu.
+	userMessageIDMap map[string]map[string]string
+	// nativeUserMessageIDs tracks whether every stored user message in a
+	// session carries the agent-native DSH ID, so the transcript cache can
+	// declare whether its message IDs are safe cut anchors. Guarded by mu.
+	nativeUserMessageIDs map[string]bool
+	// cutChildren holds freshly returned sideband cut children whose
+	// disposed notification is ignored until the child has loaded once.
+	// Guarded by mu.
+	cutChildren map[string]bool
 
 	closeOnce sync.Once
 }
@@ -933,6 +947,7 @@ func (w *ACPWorkspace) GetSession(ctx context.Context, sessionID string) (sessio
 	if err := w.ensureLoaded(ctx, sessionID); err != nil {
 		return session.Session{}, err
 	}
+	w.confirmCutChild(sessionID)
 	// The replay may carry session_info_update, so read the session again
 	// instead of returning the pre-load snapshot.
 	w.mu.Lock()
@@ -1208,6 +1223,10 @@ func (w *ACPWorkspace) DeleteSession(ctx context.Context, sessionID string) erro
 	delete(w.activeTurns, sessionID)
 	delete(w.loadLocks, sessionID)
 	delete(w.sidebandSessions, sessionID)
+	delete(w.cutChildren, sessionID)
+	delete(w.userMessageIDMap, sessionID)
+	delete(w.localUserPrompts, sessionID)
+	delete(w.nativeUserMessageIDs, sessionID)
 	resetCompactionSourcesLocked(w, sessionID)
 	w.removeSessionOrderLocked(sessionID)
 	titles := w.sessionTitlesLocked()
@@ -1274,6 +1293,7 @@ func (w *ACPWorkspace) ListMessages(ctx context.Context, sessionID string) ([]me
 	if err := w.ensureLoaded(ctx, sessionID); err != nil {
 		return nil, err
 	}
+	w.confirmCutChild(sessionID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]message.Message(nil), w.messages[sessionID]...), nil
@@ -1636,7 +1656,8 @@ func (w *ACPWorkspace) beginTurn(sessionID, prompt string, attachments []message
 	delete(w.replayTurnIDs, sessionID)
 	w.messages[sessionID] = append(w.messages[sessionID], user, assistant)
 	w.recordTurnStartLocked(sessionID, user.ID)
-	w.recordPendingLocalUserPromptLocked(sessionID, prompt)
+	w.recordPendingLocalUserPromptLocked(sessionID, prompt, user.ID)
+	w.setNativeUserMessageIDsLocked(sessionID, false)
 	if w.busy == nil {
 		w.busy = make(map[string]bool)
 	}
@@ -3135,7 +3156,7 @@ func (w *ACPWorkspace) applyUpdate(sessionID string, u acpsdk.SessionUpdate, emi
 		// are projection-only during replay, not turn items, so a live
 		// prompt and its replayed echo produce the same item set.
 		if w.isReplaying(sessionID) {
-			w.applyReplayUserChunk(sessionID, u.UserMessageChunk.Content, emit)
+			w.applyReplayUserChunk(sessionID, u.UserMessageChunk.Content, messageIDKey(u.UserMessageChunk.MessageId), emit)
 		}
 	case u.ToolCall != nil:
 		w.upsertTurnItem(sessionID, ItemToolCall, string(u.ToolCall.ToolCallId), rawUpdatePayload(u))
@@ -3336,10 +3357,13 @@ func (w *ACPWorkspace) applyAgentChunk(sessionID string, block acpsdk.ContentBlo
 	}
 }
 
-// applyReplayUserChunk rebuilds one replayed user content block.
-func (w *ACPWorkspace) applyReplayUserChunk(sessionID string, block acpsdk.ContentBlock, emit bool) {
+// applyReplayUserChunk rebuilds one replayed user content block. messageID is
+// the optional agent-native message ID carried by user_message_chunk; when
+// present it becomes the stored internal message ID so sideband cut anchors
+// match DSH user/message events.
+func (w *ACPWorkspace) applyReplayUserChunk(sessionID string, block acpsdk.ContentBlock, messageID string, emit bool) {
 	if text := contentText(block); text != "" {
-		w.appendReplayUser(sessionID, text, emit)
+		w.appendReplayUser(sessionID, text, messageID, emit)
 	}
 	if image, ok := w.contentImage(sessionID, block, emit); ok {
 		w.appendReplayImage(sessionID, image, emit)
@@ -4023,9 +4047,15 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 		// Read before swapping the slice in: a periodic cache flush of the
 		// in-memory transcript can then never delete the only copy first.
 		w.ensureCacheWritable(sessionID)
-		cached, cachedTurns, cachedItems := w.cachedSnapshot(sessionID)
+		cached, cachedTurns, cachedItems, cachedMeta := w.cachedSnapshot(sessionID)
+		cacheNative := cachedMeta.MessageIDVersion >= sessioncache.CurrentMessageIDVersion
 		sidebandLoaded := false
-		if len(cached) == 0 {
+		// A cache snapshot written before agent-native message IDs were
+		// tracked may contain local msg-* user IDs, which cannot anchor a
+		// session cut. When the sideband is available, refresh those old
+		// snapshots from the authoritative transcript so reloaded sessions
+		// get DSH user/message IDs; otherwise the cache remains the fallback.
+		if len(cached) == 0 || !cacheNative {
 			if client := w.sidebandSessionClient(); client != nil {
 				w.refreshSidebandSessionMetadataBestEffort(loadCtx, client, sessionID)
 				fetchCtx, fetchCancel := context.WithTimeout(loadCtx, sidebandTranscriptRefreshTimeout)
@@ -4049,6 +4079,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 			w.messages[sessionID] = cached
 			w.setTurnStartsLocked(sessionID, cached, cachedTurns)
 			w.setItemsLocked(sessionID, cachedItems, cached)
+			w.setNativeUserMessageIDsLocked(sessionID, len(cached) > 0 && cacheNative)
 			delete(w.files, sessionID)
 			w.loaded[sessionID] = true
 			w.mu.Unlock()
@@ -4093,6 +4124,7 @@ func (w *ACPWorkspace) ensureLoaded(ctx context.Context, sessionID string) error
 	// merge the local cache into it: a stale cached turn would show up
 	// twice next to the replay.
 	w.messages[sessionID] = nil
+	w.setNativeUserMessageIDsLocked(sessionID, true)
 	delete(w.turnStartIDs, sessionID)
 	w.resetItemStateLocked(sessionID)
 	// The replay is the source of truth for compaction too: a stale card
@@ -4322,25 +4354,34 @@ func parseSessionTimestamp(raw *string) (int64, bool) {
 }
 
 // appendReplayUser rebuilds one user message and the assistant message that
-// answers it while replaying session history.
-func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
+// answers it while replaying session history. preferredID is the optional
+// agent-native message ID; it is preserved as the stored message ID unless it
+// collides with an existing local message or tool ID, in which case a local
+// ID is allocated. A missing or rejected preferred ID marks the session's
+// cached user IDs as non-native so the next sideband load refetches them.
+func (w *ACPWorkspace) appendReplayUser(sessionID, text, preferredID string, emit bool) {
 	if text == "" {
 		return
 	}
+	now := time.Now().Unix()
+	w.mu.Lock()
+	userID, native := w.replayMessageIDLocked(sessionID, preferredID)
+	if !native {
+		w.setNativeUserMessageIDsLocked(sessionID, false)
+	}
 	user := message.Message{
-		ID:        w.nextID("msg"),
+		ID:        userID,
 		Role:      message.User,
 		SessionID: sessionID,
 		Parts:     []message.ContentPart{message.TextContent{Text: text}},
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: now,
 	}
 	assistant := message.Message{
-		ID:        w.nextID("msg"),
+		ID:        w.nextUniqueMessageIDLocked(sessionID),
 		Role:      message.Assistant,
 		SessionID: sessionID,
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: now,
 	}
-	w.mu.Lock()
 	if w.replayTurnIDs == nil {
 		w.replayTurnIDs = make(map[string]string)
 	}
@@ -4353,6 +4394,72 @@ func (w *ACPWorkspace) appendReplayUser(sessionID, text string, emit bool) {
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: user})
 		w.emit(pubsub.Event[message.Message]{Type: pubsub.CreatedEvent, Payload: assistant})
 	}
+}
+
+// replayMessageIDLocked returns preferredID when it is non-empty and unused in
+// the session's messages and tool IDs, otherwise allocates a fresh local ID.
+// The bool reports whether preferredID was preserved. Callers hold w.mu.
+func (w *ACPWorkspace) replayMessageIDLocked(sessionID, preferredID string) (string, bool) {
+	preferredID = strings.TrimSpace(preferredID)
+	if preferredID != "" && !w.messageIDInUseLocked(sessionID, preferredID) {
+		return preferredID, true
+	}
+	return w.nextUniqueMessageIDLocked(sessionID), false
+}
+
+// nextUniqueMessageIDLocked allocates a local message ID that does not collide
+// with an existing message or tool ID in sessionID. Callers hold w.mu.
+func (w *ACPWorkspace) nextUniqueMessageIDLocked(sessionID string) string {
+	for {
+		id := w.nextID("msg")
+		if !w.messageIDInUseLocked(sessionID, id) {
+			return id
+		}
+	}
+}
+
+// messageIDInUseLocked reports whether id is already used by a message or by
+// a tool call/result in sessionID. Callers hold w.mu.
+func (w *ACPWorkspace) messageIDInUseLocked(sessionID, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, existing := range w.messages[sessionID] {
+		if existing.ID == id {
+			return true
+		}
+		for _, part := range existing.Parts {
+			switch p := part.(type) {
+			case message.ToolCall:
+				if p.ID == id {
+					return true
+				}
+			case message.ToolResult:
+				if p.ToolCallID == id {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// setNativeUserMessageIDsLocked records whether the session's stored user
+// message IDs are all agent-native. Callers hold w.mu.
+func (w *ACPWorkspace) setNativeUserMessageIDsLocked(sessionID string, native bool) {
+	if sessionID == "" {
+		return
+	}
+	if w.nativeUserMessageIDs == nil {
+		w.nativeUserMessageIDs = make(map[string]bool)
+	}
+	w.nativeUserMessageIDs[sessionID] = native
+}
+
+// userMessageIDsNativeLocked reports whether the session's stored user
+// message IDs are all agent-native. Callers hold w.mu.
+func (w *ACPWorkspace) userMessageIDsNativeLocked(sessionID string) bool {
+	return w.nativeUserMessageIDs != nil && w.nativeUserMessageIDs[sessionID]
 }
 
 // appendReplayImage rebuilds an image part on the replayed user prompt. The

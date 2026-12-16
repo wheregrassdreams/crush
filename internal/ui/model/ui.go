@@ -7593,21 +7593,17 @@ func (m *UI) forkSession() tea.Cmd {
 	if !m.hasSession() {
 		return util.ReportWarn("No active session to fork.")
 	}
-	if host, ok := m.com.Workspace.(workspace.StrategyHost); ok {
-		strategy, err := host.Resolve(workspace.ActionFork)
-		if err != nil {
-			return util.ReportWarn("The connected agent does not support forking sessions: " + err.Error())
-		}
-		if strategy.Kind != workspace.StrategySessionFork {
-			return util.ReportWarn("The connected agent does not support forking sessions (session/fork is not advertised).")
-		}
-	}
+	// SessionForkHost owns the capability decision: the ACP workspace says
+	// yes when either the sideband session-cut feature (mode fork-session)
+	// or ACP's unstable session/fork is available. The UI must not gate on
+	// the ACP strategy table first, or it would hide sideband whole-session
+	// forks from agents that do not advertise session/fork.
 	host, ok := m.com.Workspace.(workspace.SessionForkHost)
 	if !ok {
 		return util.ReportWarn("This workspace does not support forking sessions.")
 	}
 	if !host.CanForkSession() {
-		return util.ReportWarn("The connected agent does not support forking sessions (session/fork is not advertised).")
+		return util.ReportWarn("The connected agent does not support forking sessions (neither sideband session-cut nor session/fork is available).")
 	}
 	sessionID := m.session.ID
 	return func() tea.Msg {

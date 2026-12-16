@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"charm.land/bubbles/v2/textarea"
@@ -35,6 +36,21 @@ type forkUIWorkspace struct {
 }
 
 func (w *forkUIWorkspace) CanForkSession() bool { return w.canFork }
+
+// sidebandForkUIWorkspace models an ACP workspace whose sideband session-cut
+// feature can fork whole sessions while the ACP strategy table still reports
+// session/fork unavailable.
+type sidebandForkUIWorkspace struct {
+	*forkUIWorkspace
+}
+
+func (*sidebandForkUIWorkspace) Resolve(workspace.Action) (workspace.Strategy, error) {
+	return workspace.Strategy{}, errors.New("session/fork is not advertised")
+}
+
+func (*sidebandForkUIWorkspace) ResolveForSession(workspace.Action, string) (workspace.Strategy, error) {
+	return workspace.Strategy{}, errors.New("session/fork is not advertised")
+}
 
 func (w *forkUIWorkspace) ForkSession(context.Context, string) (session.Session, error) {
 	w.calls++
@@ -170,6 +186,70 @@ func TestForkErrorReportsWithoutSwitching(t *testing.T) {
 
 	require.Equal(t, "parent", u.session.ID, "a failed fork must not switch sessions")
 	require.Zero(t, ws.current)
+}
+
+// TestForkSessionPaletteUsesSidebandForkDespiteACPStrategyUnavailable pins
+// that the UI honors SessionForkHost.CanForkSession instead of gating on the
+// ACP strategy table first, so sideband whole-session forks remain reachable
+// from the command palette.
+func TestForkSessionPaletteUsesSidebandForkDespiteACPStrategyUnavailable(t *testing.T) {
+	t.Parallel()
+
+	ws := &sidebandForkUIWorkspace{forkUIWorkspace: &forkUIWorkspace{
+		canFork: true,
+		forked:  session.Session{ID: "child", Title: "Parent work (fork)"},
+	}}
+	u := newAgentRefreshUI(ws)
+	u.session = &session.Session{ID: "parent"}
+
+	cmd := dispatchDialogAction(u, dialog.ActionForkSession{})
+	require.NotNil(t, cmd, "Fork Session palette action must schedule a fork")
+	driveForkCmd(u, cmd)
+
+	require.Equal(t, 1, ws.calls, "the sideband-capable fork host must be called")
+	require.Equal(t, "child", ws.current, "the fork must become the current session")
+	require.NotNil(t, u.session)
+	require.Equal(t, "child", u.session.ID)
+	require.Equal(t, "Parent work (fork)", u.session.Title)
+}
+
+// TestForkSessionPaletteWarnsWhenNeitherSidebandNorACPForkIsAvailable pins
+// the honest warning when both paths are unavailable.
+func TestForkSessionPaletteWarnsWhenNeitherSidebandNorACPForkIsAvailable(t *testing.T) {
+	t.Parallel()
+
+	ws := &sidebandForkUIWorkspace{forkUIWorkspace: &forkUIWorkspace{canFork: false}}
+	u := newAgentRefreshUI(ws)
+	u.session = &session.Session{ID: "parent"}
+
+	cmd := dispatchDialogAction(u, dialog.ActionForkSession{})
+	require.NotNil(t, cmd)
+	infos := collectInfoCmds(cmd)
+	require.NotEmpty(t, infos, "unavailable fork must report a warning")
+	require.Equal(t, util.InfoTypeWarn, infos[0].Type)
+	require.Contains(t, infos[0].Msg, "does not support forking")
+	require.Zero(t, ws.calls)
+	require.Equal(t, "parent", u.session.ID)
+}
+
+// driveForkCmd executes the command tree produced by the Fork Session palette
+// action, feeding forkSessionMsg and the resulting load back through Update.
+func driveForkCmd(u *UI, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		for _, c := range msg {
+			driveForkCmd(u, c)
+		}
+	case forkSessionMsg:
+		_, next := u.Update(msg)
+		runForkCmds(u, next)
+	case loadSessionMsg:
+		_, next := u.Update(msg)
+		runCmds(u, next)
+	}
 }
 
 // TestCompactActionTogglesLayoutOnly pins that the Compact palette entry is

@@ -112,7 +112,7 @@ func TestWorkspaceSidebandLiveUserMessageDedupesLocalAndReplay(t *testing.T) {
 			SessionID: "sess",
 			Parts:     []message.ContentPart{message.TextContent{Text: "own prompt"}},
 		})
-		w.recordPendingLocalUserPromptLocked("sess", "own prompt")
+		w.recordPendingLocalUserPromptLocked("sess", "own prompt", "local-1")
 		w.mu.Unlock()
 
 		w.handleSidebandSessionEvent(sideband.SessionEventNotification{

@@ -38,21 +38,32 @@ type SessionCutHost interface {
 	RewindSessionTo(ctx context.Context, sessionID, messageID string) (session.Session, string, error)
 }
 
-// CanCutSession implements [SessionCutHost]. Standard ACP has no
-// fork-at-seq or rewind operation, so this always reports false.
-func (*ACPWorkspace) CanCutSession() bool {
-	return false
+// CanCutSession implements [SessionCutHost]. It reports true when the active
+// sideband connection negotiated the ready session-cut feature with usable
+// services. Standard ACP has no fork-at-seq or rewind operation, so without
+// that sideband feature this honestly reports false.
+func (w *ACPWorkspace) CanCutSession() bool {
+	return w.SidebandSessionCutAvailable()
 }
 
-// ForkSessionFrom implements [SessionCutHost] honestly: standard ACP cannot
-// fork at a message boundary, so no local approximation is invented.
-func (*ACPWorkspace) ForkSessionFrom(context.Context, string, string) (session.Session, error) {
-	return session.Session{}, fmt.Errorf("fork session from message: %w", ErrACPUnsupported)
+// ForkSessionFrom implements [SessionCutHost] through sideband sessions.cut
+// in fork mode. Standard ACP has no fork-at-message operation, so when the
+// sideband feature is unavailable no local approximation is invented.
+func (w *ACPWorkspace) ForkSessionFrom(ctx context.Context, sessionID, messageID string) (session.Session, error) {
+	result, err := w.cutSession(ctx, sessionID, messageID, sidebandSessionCutModeFork)
+	if err != nil {
+		return session.Session{}, fmt.Errorf("fork session from message: %w", err)
+	}
+	return w.registerCutChild(sessionID, result, sidebandSessionCutModeFork), nil
 }
 
-// RewindSessionTo implements [SessionCutHost] honestly: standard ACP cannot
-// rewind or truncate a session on the agent, so no local approximation is
-// invented.
-func (*ACPWorkspace) RewindSessionTo(context.Context, string, string) (session.Session, string, error) {
-	return session.Session{}, "", fmt.Errorf("rewind session to message: %w", ErrACPUnsupported)
+// RewindSessionTo implements [SessionCutHost] through sideband sessions.cut
+// in rewind mode. Standard ACP has no rewind operation, so when the sideband
+// feature is unavailable no local approximation is invented.
+func (w *ACPWorkspace) RewindSessionTo(ctx context.Context, sessionID, messageID string) (session.Session, string, error) {
+	result, err := w.cutSession(ctx, sessionID, messageID, sidebandSessionCutModeRewind)
+	if err != nil {
+		return session.Session{}, "", fmt.Errorf("rewind session to message: %w", err)
+	}
+	return w.registerCutChild(sessionID, result, sidebandSessionCutModeRewind), result.Prompt, nil
 }

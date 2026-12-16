@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/sideband"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -465,6 +467,39 @@ func TestForkHereHostErrorWarnsAndKeepsOriginal(t *testing.T) {
 	require.Equal(t, "source", u.session.ID, "a failed fork must keep the original session")
 	require.Empty(t, ws.current)
 	require.Equal(t, "draft", u.textarea.Value())
+}
+
+func TestForkHereMessageNotFoundWarnsAndKeepsOriginal(t *testing.T) {
+	t.Parallel()
+
+	ws := newCutUIWorkspace(true)
+	ws.forkErr = &sideband.RPCError{
+		Code:    sideband.CodeNotFound,
+		Message: "message not found",
+		Data:    json.RawMessage(`{"code":"MESSAGE_NOT_FOUND"}`),
+	}
+	u := newCutTestUI(t, ws)
+	u.textarea.SetValue("keep this draft")
+
+	cmd := u.handleMessageAction(dialog.ActionMessageAction{
+		ItemID: "local-msg-id",
+		Kind:   dialog.MessageActionForkHere,
+		Text:   "second prompt",
+	})
+	require.NotNil(t, cmd)
+	cut, ok := cmd().(sessionCutMsg)
+	require.True(t, ok)
+	require.Error(t, cut.err)
+
+	_, next := u.Update(cut)
+	infos := collectInfoCmds(next)
+	require.NotEmpty(t, infos)
+	require.Equal(t, util.InfoTypeWarn, infos[0].Type)
+	require.Contains(t, infos[0].Msg, "Could not fork")
+	require.Contains(t, infos[0].Msg, "MESSAGE_NOT_FOUND")
+	require.Equal(t, "source", u.session.ID, "a missing DSH message must keep the source session active")
+	require.Empty(t, ws.current)
+	require.Equal(t, "keep this draft", u.textarea.Value())
 }
 
 func TestRewindHereHostErrorWarnsAndKeepsOriginal(t *testing.T) {

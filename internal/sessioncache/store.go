@@ -76,6 +76,11 @@ const (
 	// cacheVersion is the on-disk schema version. A different version is
 	// treated as corrupt instead of guessed at.
 	cacheVersion = 1
+	// CurrentMessageIDVersion marks snapshots whose cached user message IDs
+	// are agent-native (for example sideband transcript data.id values) and
+	// safe to use as session-cut anchors. Snapshots written before this field
+	// existed decode as zero and may contain frontend-local msg-* IDs.
+	CurrentMessageIDVersion = 1
 	// dirName is the cache directory under the frontend data directory.
 	dirName = "session_history"
 	// maxMessages bounds one session's rendered transcript. A long session
@@ -268,6 +273,11 @@ type Meta struct {
 	// with 0. Older snapshots omit the field; [LoadWithMeta] normalizes them
 	// by deriving boundaries from the messages.
 	TurnStarts []int `json:"turn_starts,omitempty"`
+	// MessageIDVersion identifies how cached user message IDs were produced.
+	// Zero means the snapshot predates this field or contains frontend-local
+	// IDs; CurrentMessageIDVersion means they are agent-native. Additive:
+	// older readers ignore it and snapshots without it still load.
+	MessageIDVersion int `json:"message_id_version,omitempty"`
 }
 
 // readSnapshotLocked opens, bounds-checks, and decodes one snapshot. A missing
@@ -428,6 +438,14 @@ func (s *Store) SaveWithItems(sessionID string, msgs []message.Message, items []
 // Items belonging to turns that are trimmed out of the message snapshot are
 // trimmed too, and both fields are encoded atomically in one snapshot.
 func (s *Store) SaveWithTurnsAndItems(sessionID string, msgs []message.Message, turnStarts []int, items []turnitems.Item) error {
+	return s.SaveWithTurnsItemsAndMessageIDVersion(sessionID, msgs, turnStarts, items, CurrentMessageIDVersion)
+}
+
+// SaveWithTurnsItemsAndMessageIDVersion is SaveWithTurnsAndItems with the
+// schema version describing cached user message IDs. Pass zero when the
+// snapshot still contains frontend-local user message IDs so a later load can
+// refetch agent-native IDs over the sideband when available.
+func (s *Store) SaveWithTurnsItemsAndMessageIDVersion(sessionID string, msgs []message.Message, turnStarts []int, items []turnitems.Item, messageIDVersion int) error {
 	if s == nil || s.dir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
@@ -435,7 +453,7 @@ func (s *Store) SaveWithTurnsAndItems(sessionID string, msgs []message.Message, 
 		return nil
 	}
 
-	data, err := encodeSnapshot(sessionID, msgs, turnStarts, items)
+	data, err := encodeSnapshot(sessionID, msgs, turnStarts, items, messageIDVersion)
 	if err != nil {
 		return err
 	}
@@ -524,7 +542,7 @@ func (s *Store) pruneSessionsLocked() {
 // stay together, and a leading orphan fragment is trimmed forward to the next
 // turn start. Explicit turn starts are used when given; otherwise they are
 // derived from the message roles.
-func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []int, items []turnitems.Item) ([]byte, error) {
+func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []int, items []turnitems.Item, messageIDVersion int) ([]byte, error) {
 	total := len(msgs)
 	if total == 0 {
 		return nil, nil
@@ -600,6 +618,7 @@ func encodeSnapshot(sessionID string, msgs []message.Message, explicitStarts []i
 			FirstKeptMessageID: msgs[start].ID,
 			Truncated:          start > 0,
 			TurnStarts:         starts,
+			MessageIDVersion:   messageIDVersion,
 		}
 		keptItems := turnitems.KeepItemsAfterTurns(items, bi)
 		itemsLen := 0

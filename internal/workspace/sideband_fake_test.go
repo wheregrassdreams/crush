@@ -103,10 +103,12 @@ type wsFakeSideband struct {
 	sessionsMetadataFn         func(sessionIDs []string) ([]map[string]any, *wsFakeSidebandRPCError)
 	sessionsRenameFn           func(sessionID, title string) (map[string]any, *wsFakeSidebandRPCError)
 	sessionsTranscriptFn       func(params map[string]any) (map[string]any, *wsFakeSidebandRPCError)
+	sessionsCutFn              func(params map[string]any) (map[string]any, *wsFakeSidebandRPCError)
 	sessionsListRequests       []map[string]any
 	sessionsMetadataRequests   []map[string]any
 	sessionsRenameRequests     []map[string]any
 	sessionsTranscriptRequests []map[string]any
+	sessionsCutRequests        []map[string]any
 }
 
 type wsFakeCommandExecute struct {
@@ -882,6 +884,18 @@ func (s *wsFakeSideband) setSessionsTranscript(fn func(params map[string]any) (m
 	s.sessionsMu.Unlock()
 }
 
+func (s *wsFakeSideband) setSessionsCut(fn func(params map[string]any) (map[string]any, *wsFakeSidebandRPCError)) {
+	s.sessionsMu.Lock()
+	s.sessionsCutFn = fn
+	s.sessionsMu.Unlock()
+}
+
+func (s *wsFakeSideband) sessionsCutRequestsSnapshot() []map[string]any {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return cloneFakeMaps(s.sessionsCutRequests)
+}
+
 func (s *wsFakeSideband) sessionsListRequestsSnapshot() []map[string]any {
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
@@ -1024,6 +1038,26 @@ func (s *wsFakeSideband) handleSessionsRequest(c *wsFakeSidebandConn, id json.Ra
 				"events":    []any{},
 				"hasMore":   false,
 			}
+		}
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  result,
+		})
+		return true
+	case "sessions.cut", "sessions/cut":
+		s.sessionsMu.Lock()
+		s.sessionsCutRequests = append(s.sessionsCutRequests, cloneFakeMap(requestParams))
+		fn := s.sessionsCutFn
+		s.sessionsMu.Unlock()
+		if fn == nil {
+			sendRPCError(&wsFakeSidebandRPCError{Code: -32601, Message: "Method not found: " + method})
+			return true
+		}
+		result, rpcErr := fn(cloneFakeMap(requestParams))
+		if rpcErr != nil {
+			sendRPCError(rpcErr)
+			return true
 		}
 		_ = c.send(map[string]any{
 			"jsonrpc": "2.0",

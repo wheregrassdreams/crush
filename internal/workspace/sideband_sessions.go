@@ -624,24 +624,6 @@ func (w *ACPWorkspace) emitSidebandSessionEvent(sessionID string, created bool) 
 	w.emit(pubsub.Event[session.Session]{Type: eventType, Payload: sess})
 }
 
-func (w *ACPWorkspace) handleSidebandSessionDisposed(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	w.mu.Lock()
-	_, known := w.sessions[sessionID]
-	if known {
-		delete(w.sessions, sessionID)
-		delete(w.acpSessionFields, sessionID)
-	}
-	w.removeSessionOrderLocked(sessionID)
-	w.mu.Unlock()
-	w.forgetSidebandSession(sessionID)
-	if known {
-		w.emit(pubsub.Event[session.Session]{Type: pubsub.DeletedEvent, Payload: session.Session{ID: sessionID}})
-	}
-}
-
 // forgetSidebandSession drops per-session sideband transcript bookkeeping.
 func (w *ACPWorkspace) forgetSidebandSession(sessionID string) {
 	if sessionID == "" {
@@ -1123,7 +1105,9 @@ func (w *ACPWorkspace) loadSidebandTranscript(sessionID string, events []sideban
 	oldLoaded := w.loaded[sessionID]
 	oldTurnStarts := w.turnStartIDs[sessionID]
 	oldReplayTurnID := w.replayTurnIDs[sessionID]
+	oldNativeIDs := w.userMessageIDsNativeLocked(sessionID)
 	w.messages[sessionID] = nil
+	w.setNativeUserMessageIDsLocked(sessionID, true)
 	delete(w.turnStartIDs, sessionID)
 	w.resetItemStateLocked(sessionID)
 	delete(w.files, sessionID)
@@ -1165,6 +1149,7 @@ func (w *ACPWorkspace) loadSidebandTranscript(sessionID string, events []sideban
 		}
 		w.replay[sessionID] = oldReplay
 		w.loaded[sessionID] = oldLoaded
+		w.setNativeUserMessageIDsLocked(sessionID, oldNativeIDs)
 		w.mu.Unlock()
 		return 0, false
 	}
