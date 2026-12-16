@@ -72,7 +72,9 @@ type Capabilities struct {
 	DeleteSession bool
 	// SystemPrompt reports whether the agent accepts a client-provided
 	// system prompt on session/new. Sending one without this is a protocol
-	// violation, so context files are dropped when it is false.
+	// violation, so context files are dropped when it is false; agents that
+	// load their own instructions (see agentManagesContextFiles) do not get
+	// a dropped-context warning.
 	SystemPrompt bool
 	// PromptImages reports whether the agent accepts image content blocks
 	// in session/prompt (agentCapabilities.promptCapabilities.image).
@@ -2195,9 +2197,42 @@ func (w *ACPWorkspace) buildSystemPrompt(sessionID string) (*acpsdk.SystemPrompt
 	return nil, false
 }
 
+// agentManagesContextFiles reports whether the connected agent loads
+// workspace and user instruction files itself, so Crush must not warn that
+// context files were dropped. DSH's dsh-acp deliberately omits
+// sessionCapabilities.systemPrompt, but DSH's own
+// @deepseek-ai/dsh-agent-instructions plugin reads $DSH_HOME/AGENTS.md, the
+// agents-home AGENTS.md, and project AGENTS.md/CLAUDE.md (plus .local
+// variants) as durable model context. Its loader is authoritative, so
+// double-sending the block or claiming it was not sent would be wrong.
+//
+// The DSH flavor comes from the initialize identity and is available before
+// the first session is created. A live DSH sideband is an independent
+// handshake-level signal for an agent whose initialize name did not match a
+// known flavor. Absence of both falls back to warning.
+func (w *ACPWorkspace) agentManagesContextFiles() bool {
+	flavorID := agents.GenericID
+	if w.agentFlavor != nil {
+		flavorID = w.agentFlavor.ID
+	} else if name := cmp.Or(w.agentInfo.Name, w.agentName); name != "" {
+		// Directly constructed workspaces in tests may carry only identity.
+		flavorID = agents.Detect(&acpsdk.Implementation{Name: name}, nil).ID
+	}
+	if flavorID == agents.DSHID {
+		return true
+	}
+	return w.SidebandActive()
+}
+
 // warnSystemPromptUnsupported reports, once, that context files are being
-// dropped because the agent did not advertise systemPrompt support.
+// dropped because the agent did not advertise systemPrompt support. Agents
+// that manage context files themselves are never warned; returning before
+// promptWarnOnce is consumed lets a later session still warn if the agent
+// turns out not to self-manage.
 func (w *ACPWorkspace) warnSystemPromptUnsupported(sessionID string) {
+	if w.agentManagesContextFiles() {
+		return
+	}
 	w.promptWarnOnce.Do(func() {
 		slog.Warn("ACP agent does not accept systemPrompt; context files are not sent",
 			"agent", w.agentName)

@@ -3097,6 +3097,13 @@ bundle without a model request.
   presence at handshake/query time, not full method readiness of a partially
   implemented service face; ready handlers still return `-32003` when a
   required method is absent.
+- **Context files and `systemPrompt`:** `dsh-acp` does not advertise
+  `sessionCapabilities.systemPrompt`, but DSH's
+  `@deepseek-ai/dsh-agent-instructions` loads workspace/user `AGENTS.md` and
+  `CLAUDE.md` itself as durable model context. Crush suppresses its
+  "Context files were not sent" warning for DSH (initialize flavor `dsh` or
+  an active sideband) and does not double-send the block; generic ACP agents
+  without `systemPrompt` still warn once.
 - **Crush client integration:** the Go sideband client and ACP workspace now
   implement the `plan` host and TUI plan-mode integration; ACP remains the
   baseline session/prompt protocol and the TUI keeps local plan mode as the
