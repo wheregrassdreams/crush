@@ -110,6 +110,11 @@ P1-5 landed on `acp-frontend` (`4814ff154`): sidebar Agents child rows are
 hoverable and openable. The in-progress compaction spinner also animates
 (`4da1ff2bd`).
 
+Interaction-surface audit: [ACP_UI_INTERACTION_AUDIT.md](ACP_UI_INTERACTION_AUDIT.md)
+inventories the current dialog/overlay surfaces and records Keep/Move/Hybrid
+target forms plus proposed slices (plan only; not implemented). It is input for
+future interaction work and does not change the slice IDs above.
+
 ### P2 — product depth
 
 | ID | Item | Effort | Depends on | Acceptance |
