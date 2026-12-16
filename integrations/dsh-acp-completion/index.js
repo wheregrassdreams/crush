@@ -51,6 +51,16 @@ const KNOWN_CHANNELS = new Set([
 ])
 const RESYNC_CHANNELS = new Set(['subagents', 'compaction', 'session-meta', 'plan'])
 
+/** Recap activity excerpt budget and exchange window (DSH TUI semantics). */
+const RECAP_RECENT_CHARS = 6000
+const RECAP_RECENT_TURNS = 6
+/** Per-call pending tool argument budget in the side-question prompt. */
+const SIDE_PENDING_ARGS_LIMIT = 400
+/** Side-thread follow-up context defaults (DSH TUI btw thread semantics). */
+const BTW_RECENT_TURNS_DEFAULT = 4
+const BTW_CONTEXT_CHAR_BUDGET = 24000
+const BTW_ANSWER_CHAR_BUDGET = 8000
+
 /**
  * Feature manifest advertised during initialize. `ready` features are
  * implemented; `planned` entries make the contract visible and report whether
@@ -171,6 +181,20 @@ const FEATURES = [
     methods: ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'],
     services: ['jobs'],
   },
+  {
+    name: 'recap',
+    version: 1,
+    state: 'ready',
+    methods: ['recap.generate'],
+    services: ['llm', 'agents'],
+  },
+  {
+    name: 'btw',
+    version: 1,
+    state: 'ready',
+    methods: ['btw.ask', 'btw.cancel'],
+    services: ['llm', 'agents'],
+  },
 ]
 
 /** Map DSH UserQuestionError codes to sideband errors. */
@@ -236,7 +260,13 @@ function buildFeatures(ctx) {
     }
     if (definition.services !== undefined) {
       entry.services = [...definition.services]
-      entry.servicesAvailable = definition.services.every(serviceName => safeGet(ctx, serviceName) !== undefined)
+      entry.servicesAvailable = definition.services.every(serviceName => {
+        const service = safeGet(ctx, serviceName)
+        if (service === undefined) return false
+        if (serviceName === 'llm') return typeof service.stream === 'function'
+        if (serviceName === 'agents') return typeof service.get === 'function'
+        return true
+      })
     }
     manifest[definition.name] = entry
   }
@@ -623,6 +653,568 @@ function freezeDeep(value) {
     return node
   }
   return visit(cloned)
+}
+
+/** First trimmed text block of a message content payload (DSH TUI recap semantics). */
+function auxTextOfContent(content) {
+  if (typeof content === 'string') return content.trim() || undefined
+  if (!Array.isArray(content)) return undefined
+  for (const block of content) {
+    if (!isRecord(block) || block.type !== 'text') continue
+    if (typeof block.text === 'string' && block.text.trim().length > 0) return block.text.trim()
+  }
+  return undefined
+}
+
+/** Collect recent user/assistant exchanges as `role: text` lines (DSH TUI semantics). */
+function collectRecentActivity(events, limitChars = RECAP_RECENT_CHARS) {
+  const entries = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event)) continue
+    if (event.type === 'user/message') {
+      const text = auxTextOfContent(event.data?.content)
+      if (text !== undefined) entries.push({ role: 'user', text })
+      continue
+    }
+    if (event.type === 'assistant/message') {
+      const text = auxTextOfContent(event.data?.message?.content)
+      if (text !== undefined) entries.push({ role: 'assistant', text })
+    }
+  }
+  const tail = entries.slice(-RECAP_RECENT_TURNS * 2)
+  let budget = limitChars
+  const picked = []
+  // Admit newest first so the most recent exchanges survive a long older entry.
+  for (const entry of [...tail].reverse()) {
+    if (budget <= 0) break
+    const text = entry.text.length > budget ? entry.text.slice(0, budget) : entry.text
+    picked.push({ role: entry.role, text })
+    budget -= text.length + entry.role.length + 2
+  }
+  picked.reverse()
+  return picked.map(entry => `${entry.role}: ${entry.text}`).join('\n')
+}
+
+/** Recap answer contract shared with the DSH TUI side prompts. */
+const RECAP_CONTRACT = `Use the user's language and describe the work and its current outcome accurately.
+Return one JSON object with two string fields:
+- "title": a descriptive title of about 2-6 words.
+- "summary": one line of about 10-20 words covering the most recent progress.
+Do not include Markdown fences or any text outside the JSON object.`
+
+/** Wrap a recent-activity excerpt with the JSON-only recap contract. */
+function wrapRecapPrompt(activity) {
+  return `Create a compact session recap from the activity excerpt below.
+${RECAP_CONTRACT}
+
+Activity excerpt:
+${activity}`
+}
+
+/** Parse the model's recap response, falling back to raw text as the summary. */
+function parseRecapResponse(raw) {
+  const text = typeof raw === 'string' ? raw : String(raw ?? '')
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1))
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const summary = typeof parsed.summary === 'string' && parsed.summary.trim() !== ''
+          ? parsed.summary.trim()
+          : undefined
+        const title = typeof parsed.title === 'string' && parsed.title.trim() !== ''
+          ? parsed.title.trim()
+          : undefined
+        if (summary !== undefined) {
+          return title === undefined ? { summary } : { summary, title }
+        }
+      }
+    } catch {
+      // Fall through to the raw-text fallback below.
+    }
+  }
+  return { summary: text.trim() }
+}
+
+/** Wrapper contract for one tool-less, single-answer side question. */
+function sideQuestionPrompt(question, running = []) {
+  const pending = running.length === 0 ? '' : `
+The main task is still executing these tool calls; their results are not available yet:
+${running.map(line => `- ${line}`).join('\n')}`
+  return `<side-question-context>
+Give one concise answer to the question below using the conversation already provided.
+This auxiliary call runs alongside the main session. The main task continues independently;
+do not describe it as interrupted, resumed, or as work performed by this call.
+No tools are available here: do not claim to inspect files, execute commands, browse,
+or carry out future actions. There will be no follow-up turn for this call.
+When the available context is insufficient, state what is unknown without promising research.${pending}
+</side-question-context>
+
+${question}`
+}
+
+/** Cut at a code-unit budget without stranding a high surrogate. */
+function clipAuxText(text, limit) {
+  if (text.length <= limit) return text
+  const code = text.charCodeAt(limit - 1)
+  const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit
+  return `${text.slice(0, end)}…`
+}
+
+/** Collapse whitespace so pending tool arguments stay on one bullet line. */
+function oneLineAuxText(text) {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/** Wrap a side question with pending tool-call context. */
+function wrapSideQuestionPrompt(question, pending = []) {
+  const lines = pending.map(call => {
+    const args = typeof call?.arguments === 'string' ? call.arguments : String(call?.arguments ?? '')
+    return `${typeof call?.name === 'string' ? call.name : ''} ${clipAuxText(oneLineAuxText(args), SIDE_PENDING_ARGS_LIMIT)}`
+  })
+  return sideQuestionPrompt(question, lines)
+}
+
+/** Carry recent side-thread Q/A pairs inside the single-turn question payload. */
+function sideThreadQuestion(question, prior = [], omittedOlder = 0) {
+  if (prior.length === 0 && omittedOlder === 0) return question
+  const omitted = omittedOlder > 0
+    ? `
+${omittedOlder} earlier pair(s) of this thread are omitted here to stay within the context budget.`
+    : ''
+  const pairs = prior
+    .map((turn, index) => `<side-thread-pair n="${index + 1}">
+Q: ${turn.question}
+A: ${turn.answer}
+</side-thread-pair>`)
+    .join('\n')
+  return `<side-thread-context>
+The quoted pairs below are the recent history of this side thread: quick
+questions the user asked alongside the main session, with the answers given
+at the time. Treat them as shared context for the new question at the end.
+They are not turns of the main conversation and carry no tool results.${omitted}
+</side-thread-context>
+
+${pairs}
+
+${question}`
+}
+
+/** Select recent completed side-thread pairs within the DSH TUI budgets. */
+function selectSideThreadHistory(history) {
+  if (!Array.isArray(history) || history.length === 0) return { prior: [], omittedOlder: 0 }
+  const perAnswer = Math.min(BTW_ANSWER_CHAR_BUDGET, Math.floor(BTW_CONTEXT_CHAR_BUDGET / 2))
+  const recent = history.slice(-BTW_RECENT_TURNS_DEFAULT)
+  const accepted = []
+  let used = 0
+  for (let index = recent.length - 1; index >= 0; index -= 1) {
+    const turn = recent[index]
+    const clippedAnswer = clipAuxText(turn.answer, perAnswer)
+    const size = turn.question.length + clippedAnswer.length
+    if (accepted.length > 0 && used + size > BTW_CONTEXT_CHAR_BUDGET) break
+    accepted.unshift({ question: turn.question, answer: clippedAnswer })
+    used += size
+  }
+  return { prior: accepted, omittedOlder: history.length - accepted.length }
+}
+
+/** Tool-call ids one message answers (current tool-role or legacy result blocks). */
+function answeredToolCallIds(message) {
+  const ids = []
+  if (!isRecord(message)) return ids
+  if (message.role === 'tool' && typeof message.toolCallId === 'string') ids.push(message.toolCallId)
+  if (Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (isRecord(block) && block.type === 'tool-result' && typeof block.toolCallId === 'string') {
+        ids.push(block.toolCallId)
+      }
+    }
+  }
+  return ids
+}
+
+/** Remove unresolved tool calls from replayed history and report running ones. */
+function splitUnresolvedToolCalls(messages, running) {
+  const answered = new Set()
+  const calls = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!isRecord(message)) continue
+    for (const id of answeredToolCallIds(message)) answered.add(id)
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (isRecord(block) && block.type === 'tool-call') calls.push(block)
+    }
+  }
+  const unresolved = new Set(calls.filter(call => !answered.has(call.id)).map(call => call.id))
+  if (unresolved.size === 0) return { messages, pending: [] }
+  const pending = calls.filter(call => unresolved.has(call.id) && running.has(call.id))
+  const kept = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!isRecord(message)) continue
+    if (message.role !== 'assistant') {
+      kept.push(message)
+      continue
+    }
+    const content = Array.isArray(message.content) ? message.content : []
+    const filtered = content.filter(block => !isRecord(block) || block.type !== 'tool-call' || !unresolved.has(block.id))
+    if (filtered.length === 0) continue
+    kept.push(filtered.length === content.length ? message : { ...message, content: filtered })
+  }
+  return { messages: kept, pending }
+}
+
+/** Tool-call ids of the open step still waiting for their result. */
+function openStepToolCallIds(events) {
+  const open = new Set()
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event)) continue
+    if (event.type === 'turn/start' || event.type === 'turn/end' || event.type === 'step/end') {
+      open.clear()
+    }
+    if (event.type === 'assistant/message') {
+      const content = event.data?.message?.content
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (isRecord(block) && block.type === 'tool-call' && block.id !== undefined) open.add(block.id)
+        }
+      }
+    }
+    if (event.type === 'tool/result') {
+      const callId = event.data?.message?.source?.callId
+      if (callId !== undefined) open.delete(callId)
+    }
+  }
+  return open
+}
+
+/** View of an object with selected properties overridden, bound to the target. */
+function readThroughAux(target, overrides) {
+  return new Proxy(target, {
+    get(object, key) {
+      if (Object.hasOwn(overrides, key)) return overrides[key]
+      const value = Reflect.get(object, key, object)
+      return typeof value === 'function' ? value.bind(object) : value
+    },
+  })
+}
+
+/** Build a seeded side-branch view of an Agent (DSH TUI semantics). */
+function sideBranchOfAgent(agent) {
+  const session = agent.session
+  const surface = session.surface
+  const last = surface?.nodes?.at(-1)
+  const generation = surface?.replaceGeneration
+  const id = last === undefined || generation === undefined
+    ? `${session.id}-btw-${randomUUID()}`
+    : `${session.id}-btw-${generation}-${last}`
+  const header = { ...session.header, parentSession: session.id, isSeeded: true }
+  return readThroughAux(agent, { session: readThroughAux(session, { id, header }) })
+}
+
+/** Run a side call inside agents.withInitiator when supported. */
+function runAsAuxSideBranch(agents, agent, operation) {
+  if (typeof agents?.withInitiator !== 'function') return operation()
+  try {
+    return agents.withInitiator(sideBranchOfAgent(agent), operation)
+  } catch {
+    return operation()
+  }
+}
+
+/** Effective system prompt text from the derived message surface. */
+function currentSystemTextOf(session) {
+  try {
+    if (typeof session?.deriveMessages !== 'function') return undefined
+    const messages = session.deriveMessages()
+    if (!Array.isArray(messages)) return undefined
+    const system = messages.findLast(message => isRecord(message) && message.role === 'system')
+    const content = Array.isArray(system?.content) ? system.content : []
+    const text = content.map(block => (isRecord(block) && block.type === 'text' && typeof block.text === 'string') ? block.text : '').join('')
+    return text === '' ? undefined : text
+  } catch {
+    return undefined
+  }
+}
+
+/** Derive history through the Session, falling back to durable message events. */
+function sessionDerivedMessages(session, events) {
+  try {
+    if (typeof session?.deriveMessages === 'function') {
+      const messages = session.deriveMessages()
+      if (Array.isArray(messages)) return messages
+    }
+  } catch {
+    // Fall back to durable message events below.
+  }
+  const messages = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isRecord(event)) continue
+    if (
+      event.type === 'system/message'
+      || event.type === 'developer/message'
+      || event.type === 'assistant/message'
+      || event.type === 'tool/result'
+    ) {
+      if (isRecord(event.data?.message)) messages.push(event.data.message)
+    } else if (event.type === 'user/message' && isRecord(event.data)) {
+      messages.push(event.data)
+    }
+  }
+  return messages
+}
+
+/** Build an identified frozen DSH-shaped user message for a transient side call. */
+function createAuxUserMessage(text, sourceKind) {
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: sourceKind },
+  })
+}
+
+/** Build a tool-less auxiliary LLM request matching DSH TUI llmRequest semantics. */
+function buildAuxLlmRequest(agent, session, messages, includesHistory, signal) {
+  let header
+  try {
+    header = typeof session?.requestHeader === 'function' ? session.requestHeader() : undefined
+  } catch {
+    header = undefined
+  }
+  const config = isRecord(header?.config) ? header.config : undefined
+  const legacySystem = typeof header?.system === 'string' ? header.system : undefined
+  let system
+  if (messages.some(message => isRecord(message) && message.role === 'system')) system = undefined
+  else if (legacySystem !== undefined) system = legacySystem
+  else if (includesHistory) system = undefined
+  else system = currentSystemTextOf(session)
+  let selection
+  try {
+    selection = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+  } catch {
+    selection = undefined
+  }
+  const agentOptions = isRecord(agent?.options) ? agent.options : undefined
+  const provider = typeof config?.provider === 'string' && config.provider !== ''
+    ? config.provider
+    : typeof selection?.provider === 'string' && selection.provider !== ''
+      ? selection.provider
+      : typeof agentOptions?.provider === 'string' && agentOptions.provider !== ''
+        ? agentOptions.provider
+        : undefined
+  const model = typeof config?.model === 'string' && config.model !== ''
+    ? config.model
+    : typeof selection?.model === 'string' && selection.model !== ''
+      ? selection.model
+      : typeof agentOptions?.model === 'string' && agentOptions.model !== ''
+        ? agentOptions.model
+        : undefined
+  if (provider === undefined || model === undefined) {
+    throw new RpcError(ERRORS.CONFLICT, 'Session has no model route configured', {
+      code: 'MODEL_ROUTE_UNAVAILABLE',
+    })
+  }
+  const sessionId = typeof session?.id === 'string' && session.id !== ''
+    ? session.id
+    : sessionIdOf(agent)
+  return {
+    provider,
+    model,
+    messages,
+    ...(system !== undefined ? { system } : {}),
+    ...(config?.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+    ...(config?.temperature !== undefined ? { temperature: config.temperature } : {}),
+    ...(config?.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
+    ...(Array.isArray(config?.stop) ? { stop: [...config.stop] } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+  }
+}
+
+/** Minimal BlockAssembler-compatible text accumulator for side calls. */
+class AuxBlockAssembler {
+  constructor() {
+    this.partials = new Map()
+    this.order = []
+    this.finish = undefined
+  }
+
+  ensure(index, blockType) {
+    let partial = this.partials.get(index)
+    if (partial === undefined) {
+      partial = { blockType, text: '', block: undefined }
+      this.partials.set(index, partial)
+      this.order.push(index)
+    }
+    return partial
+  }
+
+  push(chunk) {
+    if (!isRecord(chunk)) return
+    switch (chunk.type) {
+      case 'block-start': {
+        if (!this.partials.has(chunk.index)) {
+          this.order.push(chunk.index)
+          this.partials.set(chunk.index, { blockType: chunk.blockType, text: '', block: undefined })
+        }
+        return
+      }
+      case 'text-delta':
+      case 'reasoning-delta': {
+        const partial = this.ensure(chunk.index, chunk.type === 'text-delta' ? 'text' : 'reasoning')
+        if (partial.block !== undefined) return
+        if (typeof chunk.text === 'string') partial.text += chunk.text
+        return
+      }
+      case 'block-end': {
+        const blockType = isRecord(chunk.block) && typeof chunk.block.type === 'string' ? chunk.block.type : 'text'
+        const partial = this.ensure(chunk.index, blockType)
+        if (partial.block === undefined && isRecord(chunk.block)) partial.block = chunk.block
+        return
+      }
+      case 'finish': {
+        this.finish = chunk.reason
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  blocks() {
+    const blocks = []
+    for (const index of this.order) {
+      const partial = this.partials.get(index)
+      if (partial === undefined) continue
+      if (partial.block !== undefined) {
+        blocks.push(partial.block)
+        continue
+      }
+      if (partial.blockType === 'text') blocks.push({ type: 'text', text: partial.text })
+      else if (partial.blockType === 'reasoning') blocks.push({ type: 'reasoning', text: partial.text })
+    }
+    return blocks
+  }
+}
+
+/** Map an auxiliary LLM failure to a typed sideband error. */
+function mapAuxLlmError(error, feature, signal) {
+  if (error instanceof RpcError) return error
+  if (isAbortError(error, signal)) return cancelledError()
+  const failure = isRecord(error?.failure) ? error.failure : undefined
+  const code = typeof error?.code === 'string' && error.code !== ''
+    ? error.code
+    : typeof failure?.code === 'string' && failure.code !== ''
+      ? failure.code
+      : 'AUX_LLM_FAILED'
+  const message = typeof error?.message === 'string' && error.message !== ''
+    ? error.message
+    : typeof failure?.message === 'string' && failure.message !== ''
+      ? failure.message
+      : 'Auxiliary LLM request failed'
+  return new RpcError(ERRORS.INTERNAL, message, { code, feature })
+}
+
+/** Best-effort close of an abandoned side-call stream iterator. */
+function closeAuxIterator(iterator) {
+  try {
+    Promise.resolve(iterator.return?.()).catch(() => {})
+  } catch {
+    // Iterator already closed or unable to return.
+  }
+}
+
+/** Await one iterator step while honoring client abort promptly. */
+function nextAuxStreamItem(iterator, signal) {
+  if (signal?.aborted === true) {
+    closeAuxIterator(iterator)
+    return Promise.reject(cancelledError())
+  }
+  const next = iterator.next()
+  if (signal === undefined) return Promise.resolve(next)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      closeAuxIterator(iterator)
+      reject(cancelledError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(next).then(
+      value => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+/** Run one no-tools auxiliary LLM stream and return its assembled text answer. */
+async function runAuxSideCall(llm, options, signal, feature) {
+  if (signal?.aborted === true) throw cancelledError()
+  let iterable
+  try {
+    iterable = llm.stream(options)
+  } catch (error) {
+    throw mapAuxLlmError(error, feature, signal)
+  }
+  if (
+    iterable === null
+    || iterable === undefined
+    || (typeof iterable !== 'object' && typeof iterable !== 'function')
+    || typeof iterable[Symbol.asyncIterator] !== 'function'
+  ) {
+    throw new RpcError(ERRORS.INTERNAL, 'llm.stream did not return an async iterable', {
+      code: 'AUX_LLM_FAILED',
+      feature,
+    })
+  }
+  const iterator = iterable[Symbol.asyncIterator]()
+  const assembler = new AuxBlockAssembler()
+  try {
+    for (;;) {
+      if (signal?.aborted === true) throw cancelledError()
+      const next = await nextAuxStreamItem(iterator, signal)
+      if (next?.done === true) break
+      if (signal?.aborted === true) throw cancelledError()
+      assembler.push(next?.value)
+    }
+  } catch (error) {
+    if (error instanceof RpcError) throw error
+    throw mapAuxLlmError(error, feature, signal)
+  }
+  if (signal?.aborted === true) throw cancelledError()
+  const finish = assembler.finish ?? { kind: 'stop' }
+  const finishKind = typeof finish === 'string' ? finish : finish?.kind
+  if (finishKind === 'aborted') throw cancelledError()
+  if (finishKind === 'error') {
+    const failure = isRecord(finish?.failure) ? finish.failure : {}
+    throw mapAuxLlmError({
+      message: typeof failure.message === 'string' && failure.message !== '' ? failure.message : 'LLM stream failed',
+      code: typeof failure.code === 'string' && failure.code !== '' ? failure.code : 'AUX_LLM_FAILED',
+    }, feature, signal)
+  }
+  const answer = assembler.blocks()
+    .filter(block => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('')
+    .trim()
+  if (answer === '') {
+    throw new RpcError(ERRORS.INTERNAL, 'No response received', { code: 'EMPTY_RESPONSE', feature })
+  }
+  return answer
 }
 
 /** DSH PromptContentPart validation for queue submission. */
@@ -1759,6 +2351,32 @@ class Connection {
         this.sendResult(id, this.sideband.handleQueueClear(params))
         return
       }
+      case 'recap.generate': {
+        const controller = new AbortController()
+        if (id !== undefined && id !== null) this.inflight.set(id, controller)
+        try {
+          const result = await this.sideband.handleRecapGenerate(params, controller.signal)
+          this.sendResult(id, result)
+        } finally {
+          if (id !== undefined && id !== null) this.inflight.delete(id)
+        }
+        return
+      }
+      case 'btw.ask': {
+        const controller = new AbortController()
+        if (id !== undefined && id !== null) this.inflight.set(id, controller)
+        try {
+          const result = await this.sideband.handleBtwAsk(params, controller)
+          this.sendResult(id, result)
+        } finally {
+          if (id !== undefined && id !== null) this.inflight.delete(id)
+        }
+        return
+      }
+      case 'btw.cancel': {
+        this.sendResult(id, this.sideband.handleBtwCancel(params))
+        return
+      }
       case 'compaction.summary':
       case 'compaction/summary': {
         this.sendResult(id, await this.sideband.handleCompactionSummary(params))
@@ -1968,6 +2586,7 @@ class Sideband {
     this.coldCachePersistenceIdentity = undefined
     this.heavyColdReads = 0
     this.heavyColdReadWaiters = []
+    this.activeBtw = new Set()
   }
 
   nextSubscriptionId() {
@@ -2357,6 +2976,153 @@ class Sideband {
       })
     }
     return session
+  }
+
+  /** Resolve optional aux-query services, reporting every missing one. */
+  requireAuxServices(feature) {
+    const missing = []
+    const llm = safeGet(this.ctx, 'llm')
+    if (llm === undefined || typeof llm.stream !== 'function') missing.push('llm')
+    const agents = safeGet(this.ctx, 'agents')
+    if (agents === undefined || typeof agents.get !== 'function') missing.push('agents')
+    if (missing.length > 0) throw featureUnavailable(feature, missing)
+    return { llm, agents }
+  }
+
+  /** Resolve an exact live Agent with its live Session for aux queries. */
+  requireAuxAgent(agents, sessionId) {
+    let agent
+    try {
+      agent = agents.get(sessionId)
+    } catch {
+      agent = undefined
+    }
+    if (agent === undefined || agent === null || agent.session === undefined || agent.session === null) {
+      throw new RpcError(ERRORS.NOT_FOUND, `Session is not live: ${sessionId}`, {
+        code: 'SESSION_NOT_LIVE',
+        sessionId,
+      })
+    }
+    return agent
+  }
+
+  /** Handle recap.generate with an abortable no-tools LLM call. */
+  async handleRecapGenerate(params, signal) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'recap.generate params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    if (params.force !== undefined && typeof params.force !== 'boolean') {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'force must be a boolean', {
+        code: 'INVALID_PARAMS',
+        field: 'force',
+      })
+    }
+    const { llm, agents } = this.requireAuxServices('recap')
+    const agent = this.requireAuxAgent(agents, sessionId)
+    if (signal?.aborted === true) throw cancelledError('Recap cancelled')
+    const session = agent.session
+    const activity = collectRecentActivity(sessionEvents(session), RECAP_RECENT_CHARS)
+    if (activity === '') {
+      throw new RpcError(ERRORS.CONFLICT, 'No recent activity to recap.', {
+        code: 'RECAP_NO_ACTIVITY',
+      })
+    }
+    let request
+    try {
+      const message = createAuxUserMessage(wrapRecapPrompt(activity), 'dsh-tui-recap')
+      request = buildAuxLlmRequest(agent, session, [message], false, signal)
+    } catch (error) {
+      if (error instanceof RpcError) throw error
+      throw mapAuxLlmError(error, 'recap', signal)
+    }
+    const answer = await runAuxSideCall(llm, request, signal, 'recap')
+    const parsed = parseRecapResponse(answer)
+    return parsed.title === undefined
+      ? { summary: parsed.summary }
+      : { summary: parsed.summary, title: parsed.title }
+  }
+
+  /** Handle btw.ask as an independent side branch without session writes. */
+  async handleBtwAsk(params, controller) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'btw.ask params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const question = requiredString(params, 'question').trim()
+    const requestId = optionalString(params, 'requestId')
+    const history = []
+    if (params.history !== undefined) {
+      if (!Array.isArray(params.history)) {
+        throw new RpcError(ERRORS.INVALID_PARAMS, 'history must be an array', {
+          code: 'INVALID_PARAMS',
+          field: 'history',
+        })
+      }
+      for (const entry of params.history) {
+        if (!isRecord(entry) || typeof entry.question !== 'string' || typeof entry.answer !== 'string') {
+          throw new RpcError(ERRORS.INVALID_PARAMS, 'history entries must have string question and answer', {
+            code: 'INVALID_PARAMS',
+            field: 'history',
+          })
+        }
+        history.push({ question: entry.question, answer: entry.answer })
+      }
+    }
+    const { llm, agents } = this.requireAuxServices('btw')
+    const agent = this.requireAuxAgent(agents, sessionId)
+    const signal = controller?.signal
+    if (signal?.aborted === true) throw cancelledError('Side question cancelled')
+    const session = agent.session
+    const events = sessionEvents(session)
+    const running = openStepToolCallIds(events)
+    const derived = sessionDerivedMessages(session, events)
+    const historySplit = splitUnresolvedToolCalls(derived, running)
+    const { prior, omittedOlder } = selectSideThreadHistory(history)
+    const prompt = wrapSideQuestionPrompt(
+      sideThreadQuestion(question, prior, omittedOlder),
+      historySplit.pending,
+    )
+    let request
+    try {
+      const message = createAuxUserMessage(prompt, 'dsh-tui-btw')
+      request = buildAuxLlmRequest(agent, session, [...historySplit.messages, message], true, signal)
+    } catch (error) {
+      if (error instanceof RpcError) throw error
+      throw mapAuxLlmError(error, 'btw', signal)
+    }
+    const entry = { sessionId, requestId, controller }
+    this.activeBtw.add(entry)
+    try {
+      if (signal?.aborted === true) throw cancelledError('Side question cancelled')
+      const answer = await runAsAuxSideBranch(agents, agent, () => runAuxSideCall(llm, request, signal, 'btw'))
+      return { answer }
+    } finally {
+      this.activeBtw.delete(entry)
+    }
+  }
+
+  /** Handle btw.cancel by aborting matching active side questions. */
+  handleBtwCancel(params) {
+    if (!isRecord(params)) {
+      throw new RpcError(ERRORS.INVALID_PARAMS, 'btw.cancel params must be an object')
+    }
+    const sessionId = requiredString(params, 'sessionId')
+    const requestId = optionalString(params, 'requestId')
+    const { agents } = this.requireAuxServices('btw')
+    this.requireAuxAgent(agents, sessionId)
+    let count = 0
+    for (const entry of [...this.activeBtw]) {
+      if (entry.sessionId !== sessionId) continue
+      if (requestId !== undefined && entry.requestId !== requestId) continue
+      try {
+        entry.controller.abort()
+      } catch {
+        // Already aborted.
+      }
+      count += 1
+    }
+    return { cancelled: count > 0, count }
   }
 
   /** Handle commands.list / commands/list. */
@@ -6613,6 +7379,13 @@ class Sideband {
         await this.starting.catch(() => {})
       }
       this.cancelAllPendingQuestions('closed', 'ASK_CANCELLED', 'The sideband is shutting down')
+      for (const entry of [...this.activeBtw]) {
+        try {
+          entry.controller.abort()
+        } catch {
+          // Already aborted.
+        }
+      }
       for (const connection of [...this.connections]) {
         connection.destroy()
       }

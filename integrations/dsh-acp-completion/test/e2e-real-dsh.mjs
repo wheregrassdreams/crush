@@ -31,10 +31,11 @@ const dshBin = process.env.DSH_BIN || 'dsh'
 const READY_FEATURES = [
   'streaming', 'session-events', 'resync', 'commands', 'user-questions',
   'permissions', 'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
+  'recap', 'btw',
 ]
 const SERVICE_BACKED_READY = [
   'resync', 'commands', 'user-questions', 'permissions',
-  'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs',
+  'subagents', 'compaction', 'goals', 'plan', 'sessions', 'queue', 'jobs', 'recap', 'btw',
 ]
 const PLANNED_FEATURES = []
 const CHANNELS = [
@@ -462,7 +463,11 @@ async function main() {
     ])
     assert.deepEqual(hello.features.queue.services, ['agents', 'attachments'])
     assert.deepEqual(hello.features.jobs.methods, ['jobs.list', 'jobs.get', 'jobs.output', 'jobs.kill', 'jobs/event'])
-    console.log('PASS sideband initialize + feature manifest (13 ready, 11 ready servicesAvailable=true)')
+    assert.deepEqual(hello.features.recap.methods, ['recap.generate'])
+    assert.deepEqual(hello.features.recap.services, ['llm', 'agents'])
+    assert.deepEqual(hello.features.btw.methods, ['btw.ask', 'btw.cancel'])
+    assert.deepEqual(hello.features.btw.services, ['llm', 'agents'])
+    console.log('PASS sideband initialize + feature manifest (15 ready, 13 ready servicesAvailable=true)')
 
     const pong = await sbResult('ping', { echo: 'e2e-ping' })
     assert.equal(pong.pong, true)
@@ -810,7 +815,7 @@ async function main() {
       console.log('PASS dsh stderr empty')
     }
 
-    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/plan/queue/jobs/subagents/compaction/sessions/resync/stdout-purity/cleanup)')
+    console.log('dsh-acp-completion real-DSH e2e: PASS (isolated DSH 0.2.2-rc.5; dump-config/help-gate/ask_user_question-catalog/handshake/features/ping/subscribe/events/commands/permissions/goals/plan/queue/jobs/subagents/compaction/sessions/resync/recap-btw-manifest/stdout-purity/cleanup)')
   } catch (error) {
     if (acpPeer?.messages) {
       console.error(`ACP frames observed: ${acpPeer.messages.length}`)

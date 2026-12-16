@@ -2371,6 +2371,10 @@ async function runAbsentScenario(root) {
     assert.equal(initialized.features.queue.servicesAvailable, false)
     assert.equal(initialized.features.plan.state, 'ready')
     assert.equal(initialized.features.plan.servicesAvailable, false)
+    assert.equal(initialized.features.recap.state, 'ready')
+    assert.equal(initialized.features.recap.servicesAvailable, false)
+    assert.equal(initialized.features.btw.state, 'ready')
+    assert.equal(initialized.features.btw.servicesAvailable, false)
 
     const subscribed = await peer.request('subscribe', {
       sessions: ['session-a'],
@@ -2423,6 +2427,20 @@ async function runAbsentScenario(root) {
     const planSetError = assertRpcError(planSet, -32003, 'plan.set unavailable')
     assert.equal(planSetError.data?.code, 'FEATURE_UNAVAILABLE')
     assert.deepEqual(planSetError.data?.services, ['planMode'])
+    const recap = await peer.request('recap.generate', { sessionId: 'session-a' })
+    const recapError = assertRpcError(recap, -32003, 'recap.generate unavailable')
+    assert.equal(recapError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.equal(recapError.data?.feature, 'recap')
+    assert.deepEqual(recapError.data?.services, ['llm', 'agents'])
+    const btwAsk = await peer.request('btw.ask', { sessionId: 'session-a', question: 'Why?' })
+    const btwAskError = assertRpcError(btwAsk, -32003, 'btw.ask unavailable')
+    assert.equal(btwAskError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.equal(btwAskError.data?.feature, 'btw')
+    assert.deepEqual(btwAskError.data?.services, ['llm', 'agents'])
+    const btwCancel = await peer.request('btw.cancel', { sessionId: 'session-a' })
+    const btwCancelError = assertRpcError(btwCancel, -32003, 'btw.cancel unavailable')
+    assert.equal(btwCancelError.data?.code, 'FEATURE_UNAVAILABLE')
+    assert.deepEqual(btwCancelError.data?.services, ['llm', 'agents'])
 
     await mock.dispose()
     for (const event of PLUGIN_EVENTS) {
@@ -2453,7 +2471,7 @@ try {
   await runQueueAttachmentsAbsentScenario(root)
   await runPlanQueueInternalScenario(root)
   await runAbsentScenario(root)
-  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, internal queue metadata/clear/coalescing, cleanup, stdout silent)')
+  console.log('dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, internal queue metadata/clear/coalescing, recap/btw absent, cleanup, stdout silent)')
 } finally {
   await rm(root, { recursive: true, force: true })
 }

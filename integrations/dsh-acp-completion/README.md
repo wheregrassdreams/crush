@@ -12,8 +12,11 @@ approval metadata, jobs read/control foundation, subagents, compaction, session
 metadata/title/rename/list/transcript, basic snapshot resync, native plan
 mode (`plan.get`/`plan.set`/`plan/update` over `ctx.planMode`, including
 coalescing pending plan-mode narration notices), goals
-(state/control/notifications), and queue/steer (list/submit/update/clear +
-notifications, with source/internal metadata and user-only clear). Its bundle patch also mounts the shipped
+(state/control/notifications), queue/steer (list/submit/update/clear +
+notifications, with source/internal metadata and user-only clear), and
+auxiliary queries (`recap.generate`, `btw.ask`/`btw.cancel` over tool-less
+`ctx.llm.stream` side calls with no session/history writes). Its bundle patch
+also mounts the shipped
 `@deepseek-ai/dsh-tool-ask-user` row (`acp-completion-tool-ask-user`, gated on
 `inject: [acpAppStartup]`), so the ACP profile's agent catalog includes the
 model-facing `ask_user_question` tool over `ctx.userQuestions`; the sideband's
@@ -85,6 +88,30 @@ dependencies, no `@deepseek-ai/*` imports).
     agents/attachments `FEATURE_UNAVAILABLE`;
   - listener/socket/discovery cleanup and zero stdout bytes across all P2
     scenarios.
+
+  and auxiliary query features (`test/aux.mjs`):
+  - `recap.generate`: last-6-exchange activity collection (tool/chrome
+    skipped), 6000-character newest-first budget, DSH TUI recap prompt with a
+    frozen tool-less single-user-message request (provider/model/effort/
+    sampling/stop/system/sessionId, agent selection fallback), JSON parse with
+    stray prose, raw-text/missing-summary fallback, empty-title omission,
+    `force` validation/ignore, `RECAP_NO_ACTIVITY`, `EMPTY_RESPONSE`, finish/
+    stream error mapping, invalid params, absent session, and
+    `$/cancel_request` abort;
+  - `btw.ask`: derived history via `session.deriveMessages()` (durable-event
+    fallback), unresolved tool-call split and open-step pending bullets
+    (one-line, 400-char clip), seeded side-branch `agents.withInitiator`
+    attribution without mutating the live session, multi-block text answer
+    accumulation excluding reasoning, no tools/session writes/main-turn
+    interruption, side-thread history window (last 4 pairs), omitted counts,
+    24,000-char total and 8,000-char per-answer budgets with surrogate-safe
+    clipping, and follow-up prompt wrapping;
+  - `btw.cancel`: requestId-specific and session-wide abort, independent
+    concurrent asks, unknown-cancel no-op, `$/cancel_request` by JSON-RPC id,
+    `CANCELLED` settlement, and active-map cleanup;
+  - typed `FEATURE_UNAVAILABLE` for missing `llm` (`["llm"]`), missing `agents`
+    (`["agents"]`), both (`["llm", "agents"]`), and a present `llm` without
+    `stream`, plus listener/socket/discovery cleanup and zero stdout bytes.
 - **Verified against a real DSH process (isolated e2e, no model request):**
   `test/e2e-real-dsh.mjs` runs against DSH `0.2.2-rc.5` with temp
   `HOME`/`DSH_HOME`/XDG dirs and verifies Cordis loader mounting plus
@@ -93,19 +120,22 @@ dependencies, no `@deepseek-ai/*` imports).
   nor `ask_user_question`; the live agent tool catalog includes
   `ask_user_question` (and `exit_plan_mode`), observed with a test-only probe
   bundle in the isolated profile without sending a model prompt;
-  discovery/socket permissions and bearer auth; the thirteen-feature ready
+  discovery/socket permissions and bearer auth; the fifteen-feature ready
   manifest (`streaming`, `session-events`,
   `resync`, `commands`, `user-questions`, `permissions`, `subagents`,
-  `compaction`, `goals`, `plan`, `sessions`, `queue`, `jobs`) with all eleven
-  service-backed features reporting `servicesAvailable: true`; subscription to
-  all twelve implemented channels; ACP `session/new`/`session/close`; live
+  `compaction`, `goals`, `plan`, `sessions`, `queue`, `jobs`, `recap`, `btw`)
+  with all thirteen service-backed features reporting
+  `servicesAvailable: true`; subscription to all twelve implemented channels;
+  ACP `session/new`/`session/close`; live
   `session/event`, `permissions/changed`, and `sessions/updated`
   notifications; commands, permissions, jobs, read-only `goals.get` /
   `queue.list`, `plan.get`/`plan.set` with `plan/mode` events and
   `plan/update`, and a typed missing queue item error; P1
   `sessions.list`/`metadata`/detail/transcript (log + surface)/rename and
   title notifications; no-compaction `compaction.summary`; empty
-  `subagents.list`; and `resync`/`session/resync` snapshots with limits. See
+  `subagents.list`; `resync`/`session/resync` snapshots with limits; and the
+  `recap`/`btw` manifest entries (`services: ["llm", "agents"]`) with live
+  `servicesAvailable: true`. See
   [`docs/DSH_ACP_SIDEBAND_E2E.md`](../../docs/DSH_ACP_SIDEBAND_E2E.md) for
   the full run report.
 - **Still not exercised in real DSH (model/turn-driven paths):** live
@@ -118,15 +148,19 @@ dependencies, no `@deepseek-ai/*` imports).
   `jobs` lifecycle,
   successful `permissions.set`, matched/abortable `commands.execute`, goal
   mutations/arming (`goals.control`/`/goal`), queue submit/update/clear and
-  image admission (`queue.*`), cold/persisted `sessionQuery` reads, and TCP
-  fallback on a real DSH process (TCP and all P2 mutations are covered by the
-  mock tests). Those payload shapes come from the installed DSH `0.2.2-rc.5`
+  image admission (`queue.*`), actual model-provider calls for
+  `recap.generate`/`btw.ask` (request construction, parsing, cancellation, and
+  no-write behavior are covered by the fake `ctx.llm.stream` tests in
+  `test/aux.mjs`), cold/persisted `sessionQuery` reads, and TCP fallback on a
+  real DSH process (TCP and all P2 mutations are covered by the mock tests).
+  Those payload shapes come from the installed DSH `0.2.2-rc.5`
   sources and the mock tests. Goal mutations are intentionally not e2e-mutated
   without a model/provider because arming a goal can wake the goal-round
   driver.
 - **Planned (advertised as `planned` in the handshake):** none currently; plan
-  mode, goals and queue/steer are `ready`, while session fork/cancel/rewind remain
-  unimplemented and are not advertised. Full journal replay and active
+  mode, goals, queue/steer, and recap/btw are `ready`, while session
+  fork/cancel/rewind remain unimplemented and are not advertised. Full journal
+  replay and active
   assistant-stream resync baseline are not included (basic snapshot only);
   `session/list` pagination and message-aligned transcript paging are not yet
   implemented. Queue is live-Agent only (no cold resume, empty continuation
@@ -141,6 +175,7 @@ dependencies, no `@deepseek-ai/*` imports).
 | `index.js` | Cordis plugin (`name`, `inject = []`, `apply(ctx, config)`), sideband server, event mapping, cleanup. |
 | `test/smoke.mjs` | Dependency-free Node 22 smoke test with a mock ctx (P0/P1). |
 | `test/p2.mjs` | Dependency-free Node 22 P2 test for goals, plan mode (get/set/events/projection/resync), and queue/steer with a mock ctx. |
+| `test/aux.mjs` | Dependency-free Node 22 test for `recap.generate` and `btw.ask`/`btw.cancel` with a fake `ctx.llm.stream`/live Agent/Session (activity/budgets, prompt/parse, history split/history budgets, errors, cancellation, absent services). |
 | `test/sessions-perf.mjs` | Dependency-free Node 22 test for `sessions.list` cold-read latency, bounded concurrency, single-flight, caching, and invalidation. |
 | `test/e2e-real-dsh.mjs` | Isolated real-DSH e2e test (temp `HOME`/`DSH_HOME`/XDG/runtime; no `~/.dsh` access), including `--dump-config`, `--help` gating, and a temp probe bundle that snapshots the live agent tool catalog. |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description. |
@@ -250,6 +285,7 @@ never reads or writes `~/.dsh`, and does not start DSH):
 ```sh
 node integrations/dsh-acp-completion/test/smoke.mjs
 node integrations/dsh-acp-completion/test/p2.mjs
+node integrations/dsh-acp-completion/test/aux.mjs
 node integrations/dsh-acp-completion/test/sessions-perf.mjs
 # or: cd integrations/dsh-acp-completion && npm test
 ```
@@ -261,13 +297,13 @@ durable `session/event` forwarding, TCP fallback, socket/discovery permissions,
 stdout silence, socket/listener cleanup, and the P0/P1/P2 feature matrices
 (commands, user questions, permissions/approval metadata, jobs, subagents,
 compaction, sessions metadata/title/rename/transcript, resync, plan mode,
-goals, queue/steer, and typed unavailable errors when services are absent).
-Successful
-runs print:
+goals, queue/steer, recap/btw auxiliary queries, and typed unavailable errors
+when services are absent). Successful runs print:
 
 ```text
 dsh-acp-completion smoke: PASS (unix+tcp, auth/handshake/subscribe/stream/events/cleanup, P0 commands/questions/permissions/approvals/jobs, P1 subagents/compaction/sessions/resync, stdout silent)
-dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, cleanup, stdout silent)
+dsh-acp-completion p2: PASS (goals state/control/events/errors/absent, plan get/set/pending/events/projection/resync/errors/absent, queue list/submit/update/clear/events/errors/absent, internal queue metadata/clear/coalescing, recap/btw absent, cleanup, stdout silent)
+dsh-acp-completion aux: PASS (recap activity/prompt/parse/errors/cancel, btw history/split/tools/cancel, services, cleanup, stdout silent)
 dsh-acp-completion sessions-perf: PASS (bounded concurrency, single-flight, cache/invalidation, order/errors, stdout silent)
 ```
 

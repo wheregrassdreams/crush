@@ -1,14 +1,15 @@
 # DSH ACP-completion sideband
 
 Status: **protocol contract + plugin P0/P1/P2 batches incl. plan mode +
-Crush client**. This branch delivers the DSH-side plugin with P0 (commands,
-user questions, permission presets + approval metadata, jobs read/control
-foundation), P1 (subagents, compaction, session metadata/title/rename/list/
-transcript, basic snapshot resync), plan mode (native `ctx.planMode`
-get/set/projection/notifications), P2 (goals state/control/notifications and
-queue/steer list/submit/update/clear/notifications), the protocol contract,
-the Crush (Go) sideband client (`internal/sideband`) and its ACP workspace
-integration. ACP remains authoritative for sessions, tools, permissions,
+auxiliary queries (recap/btw) + Crush client**. This branch delivers the
+DSH-side plugin with P0 (commands, user questions, permission presets +
+approval metadata, jobs read/control foundation), P1 (subagents, compaction,
+session metadata/title/rename/list/transcript, basic snapshot resync), plan
+mode (native `ctx.planMode` get/set/projection/notifications), P2 (goals
+state/control/notifications and queue/steer list/submit/update/clear/
+notifications), auxiliary queries (`recap.generate`, `btw.ask`/`btw.cancel`
+over tool-less `ctx.llm.stream` side calls), the protocol contract, the Crush
+(Go) sideband client (`internal/sideband`) and its ACP workspace integration. ACP remains authoritative for sessions, tools, permissions,
 config and committed assistant content.
 
 Installed DSH basis: **0.2.2-rc.5** (`@deepseek-ai/dsh`), profile `acp`
@@ -35,8 +36,9 @@ What is verified vs pending:
 | Goals (`goals.get`, `goals.control`, `goals/update`, `goals/activation`) | Implemented **ready** wrapping `ctx.goals`; durable `goal/change` events and optional `goal` projection are folded too. Smoke-tested with a mock `ctx.goals` (all actions, CAS refs, error mapping, events, projection fallback, `/goal` command flow, absent service, cleanup). Mutations were not run against real DSH to avoid triggering model turns. |
 | Queue/steer (`queue.list`, `queue.submit`, `queue.update`, `queue.clear`; `queue.cancel` alias) | Implemented **ready** over the live Agent inbox (`agent.followup`/`steer`/`inbox.*`), with text/image attachment admission, request-id idempotency, `$/cancel_request` abort, source/internal item metadata, user-only clear that preserves internal notices, internal-item mutation refusal, and `queue/updated` from session/inbox events. Smoke-tested with a mock agent (queue+steer, edit/remove/steer, clear/cancel, internal notices, images, time zones, errors, cancellation, events, absent services, cleanup). Live-only; no cold-Session resume, empty continuation prompts, or file-receipt parts. |
 | Plan mode (`plan.get`, `plan.set`, `plan/update`) | Implemented **ready** wrapping `ctx.planMode` (`get`/`set`) with the `plan` projection fallback, durable `plan/mode` folding, projection change-feed notifications, a `plan` resync snapshot channel, and coalescing of pending plan-mode narration notices in the live inbox. Smoke-tested with a mock `planMode`/projection (get/set committed+queued+pending/noop, errors, events, projection changes, resync, absent service, cleanup, notice coalescing). Live-Agent only; pending selections are process-local. |
+| Auxiliary queries: recap and btw (`recap.generate`, `btw.ask`, `btw.cancel`) | Implemented **ready** over tool-less `ctx.llm.stream` side calls with live Agent/Session context. `recap.generate` gathers the last 6 exchanges (6000-char newest-first budget), wraps the DSH TUI recap prompt, and parses JSON with raw-text fallback. `btw.ask` replays derived history with unresolved tool calls split out, wraps the side-question prompt plus bounded side-thread Q/A history, optionally runs inside a seeded side branch via `agents.withInitiator`, and accumulates answer text. Both avoid tools, session/history writes, and main-turn interruption; `$/cancel_request` and `btw.cancel` abort. Mock-tested with a fake `ctx.llm.stream` (`test/aux.mjs`: prompt/activity/budget, parse/fallback, split/pending, history budgets, errors, cancellation, absent services, stdout silence). No model call is exercised against real DSH. |
 
-| Goals, queue/steer, plan, session fork/cancel/rewind | Plan mode, goals, and queue/steer are **implemented ready** (§7.10, §7.7, §7.9). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
+| Goals, queue/steer, plan, recap/btw, session fork/cancel/rewind | Plan mode, goals, queue/steer, and auxiliary queries (recap/btw) are **implemented ready** (§7.10, §7.7, §7.9, §7.11). `session/fork`, `session/cancel`, and rewind remain **planned** and are not advertised under the ready `sessions` feature. |
 
 ---
 
@@ -317,7 +319,8 @@ Each manifest entry has `version`, `state` (`"ready"` or `"planned"`),
 `methods`, and for features with optional DSH dependencies `services` plus a
 live `servicesAvailable` boolean computed with `ctx.get(...)` (never used to
 fail startup; it tells a client whether the deployment currently mounts the
-needed optional services). Ready features remain callable even when
+needed optional services, checking callable `llm.stream`/`agents.get` for
+auxiliary-query features). Ready features remain callable even when
 `servicesAvailable` is false; their handlers return `-32003`
 (`FEATURE_UNAVAILABLE`) with the missing service names. Re-sending
 `initialize` returns `-32600`.
@@ -358,11 +361,14 @@ include `FEATURE_UNAVAILABLE`, `SESSION_NOT_LIVE`, `SESSION_NOT_FOUND`,
 (`GOAL_AGENT_NOT_LIVE`, `GOAL_NOT_FOUND`, `GOAL_ALREADY_EXISTS`,
 `GOAL_STALE_REVISION`, `GOAL_INVALID_OBJECTIVE`, `GOAL_INVALID_MAX_ROUNDS`,
 `GOAL_INVALID_BLOCK_REASON`, `GOAL_INVALID_EDIT`,
-`GOAL_INVALID_TRANSITION`), and queue codes (`QUEUE_ITEM_NOT_FOUND`,
+`GOAL_INVALID_TRANSITION`), queue codes (`QUEUE_ITEM_NOT_FOUND`,
 `QUEUE_ITEM_INTERNAL`, `STEER_UNAVAILABLE`, `QUEUE_EDIT_NON_TEXT`,
 `CONTINUATION_UNSUPPORTED`, `UNSUPPORTED_CONTENT_PART`, `SUBAGENT_OWNED`,
 `SESSION_INVALID_TIME_ZONE`, `ATTACHMENT_INVALID`,
-`INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`).
+`INVALID_IMAGE_BASE64`, `MODEL_DOES_NOT_SUPPORT_IMAGES`), and auxiliary
+query codes (`RECAP_NO_ACTIVITY`, `EMPTY_RESPONSE`, `MODEL_ROUTE_UNAVAILABLE`,
+`AUX_LLM_FAILED`, preserving an LLM failure code such as `RATE_LIMIT`/`AUTH`
+when present).
 Error `message` values are safe DSH messages; stack traces and tokens are never
 included.
 
@@ -373,11 +379,12 @@ included.
 ```
 
 cancels the in-flight client request whose `id` is `17` for AbortSignal-backed
-operations. Currently `commands.execute`, `subagents.prompt`, and
-`queue.submit` are abortable: the DSH `signal` aborts (or, for queue image
-admission, the pending admission is abandoned) and the request settles with
-`-32006` (`data.code = "CANCELLED"`). The connection also aborts its in-flight
-abortable requests when it closes.
+operations. Currently `commands.execute`, `subagents.prompt`, `queue.submit`,
+`recap.generate`, and `btw.ask` are abortable: the DSH `signal` aborts (or, for
+queue image admission, the pending admission is abandoned) and the request
+settles with `-32006` (`data.code = "CANCELLED"`). The connection also aborts
+its in-flight abortable requests when it closes. Active `btw.ask` calls can
+also be aborted by session/requestId through `btw.cancel` (§7.11).
 
 ### 3.5 Core RPC methods (implemented)
 
@@ -808,8 +815,8 @@ concrete JSON-RPC methods/notifications. The P0 groups (§7.1 commands, §7.2
 user questions, §7.3 permissions/approval metadata), the jobs foundation
 (§7.8), the implemented P1 groups (§7.4 subagents, §7.5 compaction, §7.6
 session metadata/title/rename/list/transcript, §5.4 basic resync), and the P2
-groups (§7.7 queue/steer, §7.9 goals) are **ready** and implemented. Session
-fork/cancel/rewind remain **planned**. All requests that require a DSH service
+groups (§7.7 queue/steer, §7.9 goals, §7.11 auxiliary queries recap/btw) are
+**ready** and implemented. Session fork/cancel/rewind remain **planned**. All requests that require a DSH service
 return `-32003` with
 `data: { "code": "FEATURE_UNAVAILABLE", "services": [...] }` when that
 service is not mounted.
@@ -2603,6 +2610,211 @@ Plan mode is guidance, not an execution sandbox.
 
 ---
 
+### 7.11 Auxiliary queries: recap and btw (`recap`, `btw`, ready)
+
+DSH pieces used (0.2.2-rc.5): `ctx.llm.stream(GenerateOptions)` from
+`@deepseek-ai/dsh-llm` (tool-less, single-answer auxiliary call); live
+Agent/Session via `ctx.agents.get`; live Session events
+(`snapshotEvents()`/`events`), `deriveMessages()`, `requestHeader()`,
+`currentSystemText` derivation, and optional `ctx.agents.withInitiator` for
+seeded side-branch attribution. The prompt/parse/activity helpers mirror the
+DSH TUI's `/recap` and `/btw` contracts
+(`@deepseek-harness-tui/dsh-tui`: `dsh-adapter/recap.js`,
+`channel/side-prompts.js`, `dsh-adapter/channel/session-metadata.js`,
+`dsh-adapter/sideQuestion.js`, and `components/sidePanel/btw/threads.js`).
+
+Manifest entries:
+
+```json
+{
+  "recap": {
+    "version": 1, "state": "ready", "methods": ["recap.generate"],
+    "services": ["llm", "agents"]
+  },
+  "btw": {
+    "version": 1, "state": "ready", "methods": ["btw.ask", "btw.cancel"],
+    "services": ["llm", "agents"]
+  }
+}
+```
+
+Both are point-to-point request/response features with **no subscription
+channel** and no notifications. `servicesAvailable` requires a mounted `llm`
+with a callable `stream` method and a mounted `agents` with a callable `get`
+method. Both features are live-Agent only (no cold-session resume).
+
+**Common requirements and errors.** Params are validated before service and
+session lookup and return `-32602` with
+`data: { code: "INVALID_PARAMS", field }`. Missing required services return
+`-32003` with
+`data: { code: "FEATURE_UNAVAILABLE", feature: "recap"|"btw", services: [...] }`,
+where `services` lists every missing/unusable service in manifest order
+(`["llm"]`, `["agents"]`, or `["llm", "agents"]`). An absent or non-live Agent
+returns `-32005` with `data: { code: "SESSION_NOT_LIVE", sessionId }`. If a
+live session has no resolvable provider/model route, the handler returns
+`-32007` with `code: "MODEL_ROUTE_UNAVAILABLE"`. Auxiliary LLM stream failures
+return `-32603` with the LLM failure code preserved when available (fallback
+`AUX_LLM_FAILED`) and the safe failure message; an empty answer returns
+`-32603` with `data: { code: "EMPTY_RESPONSE", feature }` and message
+`"No response received"`. Aborted calls return `-32006` with
+`data: { code: "CANCELLED" }`.
+
+**No side effects.** Neither method writes session/transcript/history state:
+`session.append` is never called, no message is appended or queued, the main
+turn is not interrupted or steered, and no helper model tool calls are
+possible. Requests pass no `tools`/`toolHistory` fields. The single transient
+user message carries a fresh UUID and source `kind` (`dsh-tui-recap` for recap,
+`dsh-tui-btw` for btw) and is never persisted.
+
+**LLM request construction.** Both requests match the DSH TUI `llmRequest`
+shape: `provider`/`model` come from `session.requestHeader().config`, falling
+back to `agent.model.current()` then `agent.options`; when present,
+`reasoningEffort`, `temperature`, `maxTokens`, and `stop` are copied from the
+request header config; `sessionId` is the live parent session id; and the
+request carries the handler's `AbortSignal`. For recap (`includesHistory:
+false`) the system text is the legacy string `header.system` when present,
+else the last derived `system`-role message text. For btw (`includesHistory:
+true`) the derived history itself carries the system message, so no separate
+`system` property is added (a legacy `header.system` string is still applied
+when no system message is in the history). Stray `system` messages in `btw`
+history are passed through as derived.
+
+**Stream assembly.** Chunks are assembled like DSH's `BlockAssembler`: text
+deltas and closed text blocks are joined in block order and trimmed; reasoning
+deltas/blocks, usage, and tool-call deltas are ignored. A terminal finish with
+`kind: "error"` maps to `-32603` (failure code preserved); `kind: "aborted"` or
+an abort signal maps to `-32006` `CANCELLED`. Live text deltas are not
+forwarded as notifications; callers receive the final result.
+
+**Cancellation.** `$/cancel_request` with the request's JSON-RPC id aborts an
+in-flight `recap.generate` or `btw.ask`; closing the connection aborts all of
+its in-flight auxiliary requests. `recap` has no separate cancel RPC (use
+`$/cancel_request`). `btw.ask` additionally tracks active controllers by
+`(sessionId, requestId)` and JSON-RPC id, so `btw.cancel` can abort it.
+
+#### `recap.generate`
+
+Request:
+
+```json
+{ "sessionId": "session-a", "force": false }
+```
+
+`sessionId` is a required non-empty string; `force`, when present, must be a
+boolean. `force` is accepted and ignored because the sideband keeps no recap
+cache (clients may cache results). Result:
+
+```json
+{ "summary": "Added recap and btw auxiliary queries", "title": "Sideband aux queries" }
+```
+
+`title` is omitted when empty/absent. The handler snapshots the live session's
+events and collects recent activity with DSH TUI `collectRecentActivity`
+semantics:
+
+- Only `user/message` (`data.content`) and `assistant/message`
+  (`data.message.content`) contribute; the first non-empty text block (or a
+  string payload) is used, trimmed. Tool calls/results, notices, and other
+  chrome are skipped.
+- Only the last 6 exchanges (last 12 user/assistant entries) are considered.
+- Entries are admitted **newest first** against a 6000-character budget
+  (`RECAP_RECENT_CHARS`): an entry longer than the remaining budget is sliced
+  to that budget; the budget decreases by `text.length + role.length + 2`;
+  admission stops once the budget is non-positive. Selected entries are then
+  emitted in chronological order as `role: text` lines.
+- If no activity remains, the handler returns `-32007` with
+  `data: { code: "RECAP_NO_ACTIVITY" }` and message
+  `"No recent activity to recap."` without calling `ctx.llm.stream` (clients
+  should also tolerate an empty summary defensively).
+
+The activity excerpt is wrapped with `wrapRecapPrompt` (the shared
+`RECAP_CONTRACT` asks for one JSON object with string `title` and `summary`
+fields). The answer is parsed with `parseRecapResponse`: the outermost JSON
+object is extracted tolerantly from stray prose; `summary` must be a
+non-empty trimmed string and `title` is optional (omitted when empty). On
+missing/invalid JSON or missing summary, the entire trimmed raw response is
+returned as `summary` with no `title`.
+
+#### `btw.ask` and `btw.cancel`
+
+`btw.ask` request:
+
+```json
+{
+  "sessionId": "session-a",
+  "question": "Why did the build fail?",
+  "requestId": "client-req-1",
+  "history": [
+    { "question": "Previous side question", "answer": "Previous side answer" }
+  ]
+}
+```
+
+`question` must be a non-empty string (trimmed for the prompt). `requestId`
+is an optional non-empty client-generated string. `history` is optional and,
+when present, must be an array of objects with string `question` and `answer`
+fields. Result:
+
+```json
+{ "answer": "The build failed because the test fixture was stale." }
+```
+
+Context construction mirrors DSH TUI `sideQuestion`:
+
+1. Snapshot the live session events and compute the open-step tool-call ids
+   (`turn/start`, `turn/end`, and `step/end` clear the set;
+   `assistant/message` adds `tool-call` block ids; `tool/result` removes
+   `data.message.source.callId`).
+2. Derive main-session history through `session.deriveMessages()` (falling
+   back to durable message events when unavailable). Split out unresolved tool
+   calls whose result never entered the derived history: answered ids come
+   from tool-role `toolCallId` or legacy `tool-result` blocks; unanswered
+   `tool-call` blocks are removed from assistant messages (dropping messages
+   left empty), and unresolved calls that are still in the running set are
+   reported as `pending` with name and arguments.
+3. Select side-thread history with DSH TUI thread budgets: the last 4
+   completed pairs by default, a 24,000-character total budget, and a
+   per-answer clip of `min(8000, budget/2)` (surrogate-safe ellipsis). Older
+   whole pairs are dropped from the oldest end when the window or budget is
+   exceeded; the count of omitted completed pairs is recorded. The selected
+   pairs and omitted count are wrapped by `sideThreadQuestion` and the result
+   (the new question included at the end) is wrapped by the side-question
+   prompt, which also lists the pending running tool calls as one-line
+   `- name <arguments>` bullets with arguments clipped to 400 code units.
+4. Build the request with derived history plus one transient user message
+   (`source.kind = "dsh-tui-btw"`) containing the wrapped prompt, with no
+   tools. Run the call inside `ctx.agents.withInitiator(sideBranchOf(agent), …)`
+   when supported (a seeded side-branch view with a `${sessionId}-btw-…` id
+   and `header.parentSession`/`header.isSeeded: true` for initiator-keyed
+   consumers); otherwise run directly. The `llm.stream` `sessionId` remains
+   the live parent session id. The call is independent of the main turn and
+   is safe while the Agent is busy. The trimmed concatenation of text blocks
+   is returned as `answer`.
+
+`btw.cancel` request:
+
+```json
+{ "sessionId": "session-a", "requestId": "client-req-1" }
+```
+
+`sessionId` is required and `requestId` optional (non-empty string when
+present). The handler validates params, requires the `btw` services and a
+live Agent/session, then aborts every active `btw.ask` for that session whose
+`requestId` matches (or every active `btw.ask` for the session when
+`requestId` is omitted). Result:
+
+```json
+{ "cancelled": true, "count": 1 }
+```
+
+`cancelled` is `false` with `count: 0` when nothing matched. Aborted
+`btw.ask` calls settle with `-32006` `CANCELLED`. Concurrent `btw.ask` calls
+are independent: starting a new side question does not cancel prior ones, and
+cancel matching by `requestId` leaves other active requests for the same
+session running.
+
+---
+
 ## 8. Lifecycle
 
 ### 8.1 Startup
@@ -2760,9 +2972,10 @@ idempotently:
 
 `goals.get`, `goals.control`, `goals/update`, `goals/activation`,
 `queue.list`, `queue.submit`, `queue.update`, `queue.clear`/`queue.cancel`,
-`queue/updated`, and the plan batch (`plan.get`/`plan.set`/`plan/update`,
-`plan` resync channel) are implemented and advertised `ready` (§7.9, §7.7,
-§7.10).
+`queue/updated`, the plan batch (`plan.get`/`plan.set`/`plan/update`, `plan`
+resync channel), and the auxiliary query batch (`recap.generate`, `btw.ask`,
+`btw.cancel`) are implemented and advertised `ready` (§7.9, §7.7, §7.10,
+§7.11).
 `jobs.list`, `jobs.get` (`jobs/status` alias), `jobs.output`, `jobs.kill`, and
 `jobs/event` are implemented and advertised `ready`; background work owned by
 sessions is read/controlled through `ctx.jobs`. Absence of an optional service
@@ -2786,8 +2999,9 @@ journal replay remain pending.
 
 ## 10. Verified vs manual, residual risks
 
-**Verified by the mock smoke tests** (`integrations/dsh-acp-completion/test/smoke.mjs`
-and `integrations/dsh-acp-completion/test/p2.mjs`, Node 22, no DSH process, no
+**Verified by the mock smoke tests** (`integrations/dsh-acp-completion/test/smoke.mjs`,
+`integrations/dsh-acp-completion/test/p2.mjs`, and
+`integrations/dsh-acp-completion/test/aux.mjs`, Node 22, no DSH process, no
 `~/.dsh`): discovery schema and `0600` modes; Unix
 and TCP transports; env and config option sources; pre-initialize rejection
 (-32001); wrong-token and wrong-version rejection (-32001/-32002); successful
@@ -2884,6 +3098,33 @@ P2 feature behaviors with the mock ctx (`test/p2.mjs`):
   `agent/inbox/spliced` plus live `inserted`/`claimed`/`discarded`, context
   placement, missing-agent/attachments typed `FEATURE_UNAVAILABLE`, and
   listener/socket/discovery cleanup plus zero stdout bytes.
+
+Auxiliary query behaviors with the mock ctx (`test/aux.mjs`):
+
+- manifest `recap`/`btw` entries and servicesAvailable capability checks;
+- `recap.generate`: 6-exchange window / chrome skip, 6000-character
+  newest-first budget, recap prompt and request shape (provider/model/effort/
+  sampling/stop/system/sessionId, no tools, frozen transient user message),
+  agent selection fallback, JSON parse with stray prose, raw-text and missing
+  summary fallback, empty-title omission, `force` ignored/validated,
+  `RECAP_NO_ACTIVITY`, empty answer `EMPTY_RESPONSE`, finish/stream errors,
+  invalid params, absent session `SESSION_NOT_LIVE`, and `$/cancel_request`
+  abort;
+- `btw.ask`: derived history replay, unresolved tool-call splitting with
+  open-step pending bullets (including 400-char one-line clipping), sealed
+  side-branch initiator with `parentSession`/`isSeeded` while preserving the
+  original session, multi-block answer accumulation excluding reasoning, no
+  tools/session writes/main-turn cancellation, side-thread history last-4
+  window, omitted-older counts, 24,000-char total and 8,000-char per-answer
+  budgets, follow-up prompt wrapping, and input immutability;
+- `btw.cancel`: requestId-specific and session-wide abort, unknown cancel
+  no-op, independent concurrent requests, `$/cancel_request` by RPC id,
+  `CANCELLED` settlement, and active-map cleanup;
+- typed errors for invalid params (question/history/requestId/sessionId),
+  absent session, empty answer, finish error, and missing `llm`/`agents`
+  services (`services: ["llm"]`, `["agents"]`, or `["llm", "agents"]`),
+  including a mounted `llm` without `stream`;
+- listener/socket/discovery cleanup and zero stdout bytes.
 
 The tests use synthetic payload shapes and mock services matching DSH
 0.2.2-rc.5 APIs; `test/e2e-real-dsh.mjs` additionally exercises the isolated
@@ -3008,6 +3249,17 @@ bundle without a model request.
   `compaction/end` cancellation is inferred from `/cancel|abort/i` in the
   error string, otherwise failed. On `session/disposed` the active lock is
   cleared without fabricating an end notification.
+- **Auxiliary queries are model-call paths:** `recap.generate` and `btw.ask`
+  derive requests from the installed DSH `llm`/Agent/Session contracts and
+  DSH TUI side-query semantics, but mock tests use a fake `ctx.llm.stream`
+  only; no real provider call was sent in isolated DSH e2e. A live provider
+  may reject/replay messages differently (for example tool-call splitting for
+  older adapters or initiator-specific compression proxies), and btw relies on
+  `agents.withInitiator` when present, falling back to a direct stream call.
+  Recap omits conversation history by design and sends only the recent
+  activity excerpt plus system text; btw relies on the derived surface and
+  removes unresolved tool calls. Neither writes session history; errors are
+  surfaced with stable codes and clients should still render defensively.
 - **Resync is snapshot-only:** `resync`/`session/resync` do not replay a full
   journal page series, do not track gaps, and do not seed an active assistant
   stream attempt (`limits.assistantStreamBaseline: false`). `cursors` from
@@ -3094,9 +3346,10 @@ bundle without a model request.
   follows DSH 0.2.2-rc.5 runtime shapes without `@deepseek-ai/*` imports;
   re-verify message/source/error shapes on DSH upgrades.
 - **Feature manifest servicesAvailable:** reflects optional `ctx.get()`
-  presence at handshake/query time, not full method readiness of a partially
-  implemented service face; ready handlers still return `-32003` when a
-  required method is absent.
+  presence at handshake/query time (plus callable `llm.stream`/`agents.get`
+  for the `recap`/`btw` entries), not full method readiness of every
+  partially implemented service face; ready handlers still return `-32003`
+  when another required method is absent.
 - **Context files and `systemPrompt`:** `dsh-acp` does not advertise
   `sessionCapabilities.systemPrompt`, but DSH's
   `@deepseek-ai/dsh-agent-instructions` loads workspace/user `AGENTS.md` and
