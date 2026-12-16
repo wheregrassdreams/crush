@@ -88,6 +88,16 @@ type wsFakeSideband struct {
 	compactionSummaryFn    func(sessionID string) (any, *wsFakeSidebandRPCError)
 	compactionSummaryCalls []string
 
+	recapMu    sync.Mutex
+	recapFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	recapCalls []map[string]any
+
+	btwMu          sync.Mutex
+	btwAskFn       func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	btwCancelFn    func(params map[string]any) (any, *wsFakeSidebandRPCError)
+	btwAskCalls    []map[string]any
+	btwCancelCalls []map[string]any
+
 	sessionsMu                 sync.Mutex
 	sessionsListFn             func() ([]map[string]any, *wsFakeSidebandRPCError)
 	sessionsMetadataFn         func(sessionIDs []string) ([]map[string]any, *wsFakeSidebandRPCError)
@@ -189,6 +199,20 @@ func defaultWSFakeFeatures() map[string]any {
 			"state":             "ready",
 			"methods":           []string{"plan.get", "plan.set", "plan/update"},
 			"services":          []string{"planMode"},
+			"servicesAvailable": true,
+		},
+		"recap": map[string]any{
+			"version":           1,
+			"state":             "ready",
+			"methods":           []string{"recap.generate"},
+			"services":          []string{"recap"},
+			"servicesAvailable": true,
+		},
+		"btw": map[string]any{
+			"version":           1,
+			"state":             "ready",
+			"methods":           []string{"btw.ask", "btw.cancel"},
+			"services":          []string{"btw"},
 			"servicesAvailable": true,
 		},
 	}
@@ -465,6 +489,40 @@ func (s *wsFakeSideband) compactionSummaries() []string {
 	s.compactionMu.Lock()
 	defer s.compactionMu.Unlock()
 	return append([]string(nil), s.compactionSummaryCalls...)
+}
+
+func (s *wsFakeSideband) setRecapHandler(fn func(params map[string]any) (any, *wsFakeSidebandRPCError)) {
+	s.recapMu.Lock()
+	s.recapFn = fn
+	s.recapMu.Unlock()
+}
+
+func (s *wsFakeSideband) recapRequests() []map[string]any {
+	s.recapMu.Lock()
+	defer s.recapMu.Unlock()
+	return cloneFakeMaps(s.recapCalls)
+}
+
+func (s *wsFakeSideband) setBtwHandlers(
+	ask func(params map[string]any) (any, *wsFakeSidebandRPCError),
+	cancel func(params map[string]any) (any, *wsFakeSidebandRPCError),
+) {
+	s.btwMu.Lock()
+	s.btwAskFn = ask
+	s.btwCancelFn = cancel
+	s.btwMu.Unlock()
+}
+
+func (s *wsFakeSideband) btwAskRequests() []map[string]any {
+	s.btwMu.Lock()
+	defer s.btwMu.Unlock()
+	return cloneFakeMaps(s.btwAskCalls)
+}
+
+func (s *wsFakeSideband) btwCancelRequests() []map[string]any {
+	s.btwMu.Lock()
+	defer s.btwMu.Unlock()
+	return cloneFakeMaps(s.btwCancelCalls)
 }
 
 func (s *wsFakeSideband) waitConn(t *testing.T) *wsFakeSidebandConn {
@@ -1088,6 +1146,63 @@ func (s *wsFakeSideband) handlePermissionRequest(c *wsFakeSidebandConn, id json.
 	return false
 }
 
+func (s *wsFakeSideband) handleRecapBtwRequest(c *wsFakeSidebandConn, id json.RawMessage, method string, params json.RawMessage) bool {
+	requestParams := map[string]any{}
+	if len(params) > 0 && string(params) != "null" {
+		_ = json.Unmarshal(params, &requestParams)
+	}
+	send := func(result any, rpcErr *wsFakeSidebandRPCError) {
+		if rpcErr != nil {
+			_ = c.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"error":   map[string]any{"code": rpcErr.Code, "message": rpcErr.Message, "data": rpcErr.Data},
+			})
+			return
+		}
+		_ = c.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	}
+	switch method {
+	case "recap.generate":
+		s.recapMu.Lock()
+		s.recapCalls = append(s.recapCalls, cloneFakeMap(requestParams))
+		fn := s.recapFn
+		s.recapMu.Unlock()
+		if fn == nil {
+			send(map[string]any{"summary": "recap summary", "title": "Recap title"}, nil)
+			return true
+		}
+		result, rpcErr := fn(cloneFakeMap(requestParams))
+		send(result, rpcErr)
+		return true
+	case "btw.ask":
+		s.btwMu.Lock()
+		s.btwAskCalls = append(s.btwAskCalls, cloneFakeMap(requestParams))
+		fn := s.btwAskFn
+		s.btwMu.Unlock()
+		if fn == nil {
+			send(map[string]any{"answer": "side answer"}, nil)
+			return true
+		}
+		result, rpcErr := fn(cloneFakeMap(requestParams))
+		send(result, rpcErr)
+		return true
+	case "btw.cancel":
+		s.btwMu.Lock()
+		s.btwCancelCalls = append(s.btwCancelCalls, cloneFakeMap(requestParams))
+		fn := s.btwCancelFn
+		s.btwMu.Unlock()
+		if fn == nil {
+			send(map[string]any{"cancelled": true}, nil)
+			return true
+		}
+		result, rpcErr := fn(cloneFakeMap(requestParams))
+		send(result, rpcErr)
+		return true
+	}
+	return false
+}
+
 func (c *wsFakeSidebandConn) serve() {
 	defer c.close()
 	reader := bufio.NewReader(c.conn)
@@ -1664,6 +1779,9 @@ func (c *wsFakeSidebandConn) serve() {
 			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": result})
 		default:
 			if len(env.ID) > 0 && string(env.ID) != "null" {
+				if c.server.handleRecapBtwRequest(c, env.ID, env.Method, env.Params) {
+					continue
+				}
 				if c.server.handleSessionsRequest(c, env.ID, env.Method, env.Params) {
 					continue
 				}

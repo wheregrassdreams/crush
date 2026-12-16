@@ -301,6 +301,27 @@ type UI struct {
 	nativePlanState     workspace.PlanModeState
 	nativePlanKnown     bool
 
+	// Native recap state. recapCache and recapDismissed are per-session so
+	// reopening an unchanged session never re-requests a recap. autoRecap is
+	// rendered as a non-transcript chrome row and never enters session
+	// history or export.
+	recapCache       map[string]recapCacheEntry
+	recapDismissed   map[string]string
+	autoRecap        autoRecapState
+	recapAutoGen     uint64
+	recapDialogGen   uint64
+	autoRecapHovered bool
+	recapRowArea     image.Rectangle
+	recapDismissArea image.Rectangle
+
+	// Native side-question (BTW) state. btwThreads retains completed side
+	// threads per session in UI memory (never in session history); the
+	// in-flight request id lets late results be discarded after cancel,
+	// close or session switch.
+	btwThreads    map[string][]workspace.SideQuestionTurn
+	btwInflight   *btwInflight
+	btwRequestSeq uint64
+
 	keyMap KeyMap
 	keyenh tea.KeyboardEnhancementsMsg
 
@@ -1034,6 +1055,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pubsub.Event[workspace.RunComplete]:
 		m.clearTurnStalled(msg.Payload.SessionID)
 		m.endPendingTurn(msg.Payload.SessionID)
+		m.clearAutoRecapOnActivity(msg.Payload.SessionID)
 		cmds = append(cmds, m.handleRunCompleteError(msg.Payload)...)
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -1119,6 +1141,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dialog != nil {
 				m.dialog.CloseDialog(dialog.GoalID)
 			}
+			m.resetRecapForSessionSwitch()
+			if cmd := m.resetSideQuestionForSessionSwitch(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
@@ -1160,6 +1186,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		msgs := msg.messages
 		if cmd := m.setSessionMessages(msgs); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		// Refresh the auto recap for the loaded transcript; unchanged
+		// activity reuses the per-session cache without a server call.
+		m.clearAutoRecap(msg.session.ID, false)
+		if cmd := m.maybeAutoRecap(msg.session.ID, msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		m.flushPendingSessionNotices(msg.session.ID)
@@ -1329,6 +1361,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clearTurnStalled(msg.Payload.SessionID)
 		switch msg.Type {
 		case pubsub.CreatedEvent:
+			if msg.Payload.Role == message.User {
+				m.clearAutoRecapOnActivity(msg.Payload.SessionID)
+			}
 			cmds = append(cmds, m.appendSessionMessage(msg.Payload))
 			// A new message is a run boundary — a user prompt starting
 			// a turn or the agent replying/dequeueing. Drop the
@@ -1394,6 +1429,20 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshAgentCommands(msg.SessionID)
 	case workspace.PlanModeUpdate:
 		cmds = append(cmds, m.handlePlanModeUpdate(msg)...)
+	case recapGenerateMsg:
+		if cmd := m.handleRecapGenerateMsg(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case sideQuestionResultMsg:
+		if cmd := m.handleSideQuestionResult(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case sideQuestionCancelMsg:
+		// Best-effort cancel acknowledgement; errors stay out of the
+		// transcript.
+		if msg.err != nil {
+			slog.Debug("Side question cancel failed", "session_id", msg.sessionID, "request_id", msg.requestID, "error", msg.err)
+		}
 	case workspace.CompactionUpdate:
 		m.syncCompactions(msg.SessionID)
 	case workspace.QueueUpdate:
@@ -2393,6 +2442,7 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 		if m.takeLiveBangRun(msg) {
 			return nil
 		}
+		m.clearAutoRecapOnActivity(msg.SessionID)
 		m.lastUserMessageTime = msg.CreatedAt
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir(), m.chatItemOptions())
 		m.chat.AppendMessages(items...)
@@ -2625,6 +2675,15 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionClose:
 		if m.dialog.ContainsDialog(dialog.FilePickerID) {
 			defer fimage.ResetCache()
+		}
+		switch front := m.dialog.DialogLast().(type) {
+		case *dialog.Recap:
+			m.recapDialogGen++
+		case *dialog.SideQuestion:
+			m.persistBtwThread(front.SessionID(), front)
+			if cmd := m.cancelBtwInflight(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 
 		m.dialog.CloseFrontDialog()
@@ -3098,6 +3157,62 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionTogglePlanMode:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.togglePlanModeAction())
+	case dialog.ActionRecapSession:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.openRecapDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionRecapApplyTitle:
+		m.dialog.CloseDialog(dialog.RecapID)
+		m.recapDialogGen++
+		if cmd := m.applyRecapTitle(msg.Title); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionRecapCopy:
+		if strings.TrimSpace(msg.Text) != "" {
+			cmds = append(cmds, common.CopyToClipboard(msg.Text, "Recap copied to clipboard"))
+		}
+	case dialog.ActionRecapRetry:
+		if cmd := m.retryRecap(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionSideQuestion:
+		m.dialog.CloseDialog(dialog.CommandsID)
+		if cmd := m.openSideQuestionPanel(""); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionSideQuestionAsk:
+		d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
+		if !ok || d == nil || msg.SessionID != m.currentSessionID() || d.SessionID() != msg.SessionID {
+			break
+		}
+		if m.btwInflight != nil {
+			break
+		}
+		if _, ok := m.sideQuestionHost(); !ok {
+			d.SetError("Side questions (BTW) are not available right now.")
+			cmds = append(cmds, util.ReportWarn("Side questions (BTW) are not available right now."))
+			break
+		}
+		cmds = append(cmds, m.startSideQuestionRequest(d, msg.SessionID, msg.Question, msg.History))
+	case dialog.ActionSideQuestionCancel:
+		if cmd := m.cancelSideQuestion(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionSideQuestionInsert:
+		if cmd := m.insertSideAnswer(msg.Text); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionSideQuestionCopy:
+		if cmd := m.copySideAnswer(msg.Text); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionSideQuestionReset:
+		delete(m.btwThreads, m.currentSessionID())
+		if d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion); ok && d != nil {
+			d.ResetTopic()
+		}
+		m.invalidateFrames()
 	case dialog.ActionCompactConversation:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.compactConversation())
@@ -3273,6 +3388,12 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return false
 	}
 
+	if m.dialog.ContainsDialog(dialog.SideQuestionID) && key.Matches(msg, m.keyMap.Quit) {
+		// Ctrl+C cancels an in-flight side question (or closes the panel);
+		// it must not open the quit confirmation while the panel is open.
+		return m.handleDialogMsg(msg)
+	}
+
 	if key.Matches(msg, m.keyMap.Quit) && !m.dialog.ContainsDialog(dialog.QuitID) {
 		// Always handle quit keys first
 		if cmd := m.openQuitDialog(); cmd != nil {
@@ -3419,6 +3540,21 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.historyReset()
 					bangCmds = append(bangCmds, m.runShellCommand(value))
 					return tea.Batch(bangCmds...)
+				}
+
+				// Native /recap and /btw typed aliases are intercepted before
+				// sideband/agent commands so native features always win and
+				// the slash line is never sent as a prompt.
+				if cmd, ok := m.handleNativeSlashAlias(value); ok {
+					if reset := m.resetComposerDraft(prevHeight, false); reset != nil {
+						cmds = append(cmds, reset)
+					}
+					m.randomizePlaceholders()
+					m.historyReset()
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					return tea.Batch(cmds...)
 				}
 
 				// A typed /agent is a local report, not a prompt. It is
@@ -3903,6 +4039,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		m.chat.Draw(scr, layout.main)
+		m.drawAutoRecap(scr, layout.recap)
 		m.drawLifecycleNotice(scr, layout.main)
 		m.drawStalledNotice(scr, layout.main)
 		m.drawBackToBottom(scr, layout.main)
@@ -4095,6 +4232,22 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 				m.backToBottomHovered = false
 				m.invalidateFrames()
 				return nil
+			},
+		})
+	}
+
+	if !m.recapRowArea.Empty() {
+		r.Push(mouse.Region{
+			ID:   "auto-recap",
+			Rect: m.recapRowArea,
+			Hover: func(e mouse.HoverEvent) bool {
+				return m.setAutoRecapHover(!e.Leave)
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				if image.Pt(e.Mouse.X, e.Mouse.Y).In(m.recapDismissArea) {
+					return m.dismissAutoRecapFromMouse()
+				}
+				return m.openRecapPanelWithResult(m.autoRecap.result)
 			},
 		})
 	}
@@ -5752,6 +5905,13 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// Reserve the compact recap chrome row out of the chat area so the
+	// auto recap never enters the transcript list.
+	if m.state == uiChat && m.autoRecapActive() && uiLayout.main.Dx() >= 8 && uiLayout.main.Dy() > autoRecapRowHeight {
+		uiLayout.recap = image.Rect(uiLayout.main.Min.X, uiLayout.main.Max.Y-autoRecapRowHeight, uiLayout.main.Max.X, uiLayout.main.Max.Y)
+		uiLayout.main.Max.Y -= autoRecapRowHeight
+	}
+
 	return uiLayout
 }
 
@@ -5783,6 +5943,10 @@ type uiLayout struct {
 
 	// session details is the area for the session details overlay in compact mode.
 	sessionDetails uv.Rectangle
+
+	// recap is the area for the auto-recap chrome row above the pills and
+	// composer.
+	recap uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {
@@ -6545,6 +6709,7 @@ func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...mes
 	// Hidden continuations are not user prompts; do not pollute recall
 	// with them.
 	if !hidden {
+		m.clearAutoRecapOnActivity(m.currentSessionID())
 		if cmd := m.recordPrompt(content); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -7463,6 +7628,8 @@ func (m *UI) newSession() tea.Cmd {
 	}
 
 	planCmd := m.resetPlanModeState()
+	sideCmd := m.resetSideQuestionForSessionSwitch()
+	m.resetRecapForSessionSwitch()
 	m.turnOutcome = ""
 	m.session = nil
 	m.sidebarOffset = 0
@@ -7503,6 +7670,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.historyReset()
 	return tea.Batch(
 		planCmd,
+		sideCmd,
 		m.reportCurrentSession(""),
 	)
 }

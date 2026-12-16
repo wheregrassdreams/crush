@@ -67,7 +67,42 @@ type (
 	ActionCompactConversation struct{}
 	// ActionTogglePlanMode enters or leaves the connected workspace's native
 	// DSH plan mode (Shift+Tab's plan rung uses the same path).
-	ActionTogglePlanMode     struct{}
+	ActionTogglePlanMode struct{}
+	// ActionRecapSession opens the native recap panel and requests a fresh
+	// recap for the current session.
+	ActionRecapSession struct{}
+	// ActionSideQuestion opens the native side-question (BTW) panel.
+	ActionSideQuestion struct{}
+	// ActionRecapApplyTitle applies the recap's suggested title through the
+	// existing session rename path.
+	ActionRecapApplyTitle struct {
+		Title string
+	}
+	// ActionRecapCopy copies the recap summary to the clipboard.
+	ActionRecapCopy struct {
+		Text string
+	}
+	// ActionRecapRetry re-requests the recap.
+	ActionRecapRetry struct{}
+	// ActionSideQuestionAsk submits one side question from the BTW panel.
+	ActionSideQuestionAsk struct {
+		SessionID string
+		Question  string
+		History   []workspace.SideQuestionTurn
+	}
+	// ActionSideQuestionInsert inserts the latest side answer into the main
+	// composer without sending it.
+	ActionSideQuestionInsert struct {
+		Text string
+	}
+	// ActionSideQuestionCopy copies the latest side answer to the clipboard.
+	ActionSideQuestionCopy struct {
+		Text string
+	}
+	// ActionSideQuestionReset clears the side-thread history.
+	ActionSideQuestionReset struct{}
+	// ActionSideQuestionCancel cancels the in-flight side question.
+	ActionSideQuestionCancel struct{}
 	ActionTogglePills        struct{}
 	ActionExternalEditor     struct{}
 	ActionToggleYoloMode     struct{}

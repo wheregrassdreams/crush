@@ -492,6 +492,19 @@ func (c *Commands) defaultCommands() []ListItem {
 		commands = append(commands, c.applyNativizedMetadata(item, nativizedCapabilityPlan, resolved,
 			[]string{"plan", "planning"}, "Enter or leave plan mode"))
 	}
+	// Recap and side question are generic native features: they appear only
+	// when the active sideband connection negotiated the feature and a
+	// session is open, never as agent slash rows.
+	if c.hasSession && c.nativeRecapAvailable() {
+		commands = append(commands, NewCommandItem(c.com.Styles, "recap_session", "Recap Session", "", ActionRecapSession{}).
+			WithAliases("recap", "summary", "catch up").
+			WithDescription("Summarize this session so far"))
+	}
+	if c.hasSession && c.nativeSideQuestionAvailable() {
+		commands = append(commands, NewCommandItem(c.com.Styles, "side_question", "Side Question…", "", ActionSideQuestion{}).
+			WithAliases("btw", "side question", "ask").
+			WithDescription("Ask a side question (BTW) without interrupting the main task"))
+	}
 
 	commands = append(commands,
 		NewCommandItem(c.com.Styles, "new_session", "New Session", "ctrl+shift+n", ActionNewSession{}).WithAliases("clear", "new", "reset"),
@@ -672,6 +685,43 @@ func (c *Commands) nativePlanModeAvailable() bool {
 	return ok && host.PlanModeAvailable()
 }
 
+// nativeRecapAvailable reports whether the connected workspace negotiated the
+// sideband recap feature.
+func (c *Commands) nativeRecapAvailable() bool {
+	if c.com == nil || c.com.Workspace == nil {
+		return false
+	}
+	host, ok := c.com.Workspace.(workspace.RecapHost)
+	return ok && host.RecapAvailable()
+}
+
+// nativeSideQuestionAvailable reports whether the connected workspace
+// negotiated the sideband btw feature.
+func (c *Commands) nativeSideQuestionAvailable() bool {
+	if c.com == nil || c.com.Workspace == nil {
+		return false
+	}
+	host, ok := c.com.Workspace.(workspace.SideQuestionHost)
+	return ok && host.SideQuestionAvailable()
+}
+
+// nativeAliasAgentCommandHidden hides an agent slash row whose name collides
+// with an available native alias (/recap or /btw). Generic features are
+// native-first, not slash rows.
+func (c *Commands) nativeAliasAgentCommandHidden(name string) bool {
+	if !c.hasSession {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "recap":
+		return c.nativeRecapAvailable()
+	case "btw":
+		return c.nativeSideQuestionAvailable()
+	default:
+		return false
+	}
+}
+
 // Refresh rebuilds the visible palette items from the current workspace
 // capabilities and cached metadata.
 func (c *Commands) Refresh() {
@@ -694,6 +744,9 @@ func (c *Commands) agentCommandItems(resolved *nativizedCommandResolution) []*Co
 			continue
 		}
 		if resolved != nil && resolved.consumed[cmd] {
+			continue
+		}
+		if c.nativeAliasAgentCommandHidden(cmd.Name) {
 			continue
 		}
 		display := cmd.Name

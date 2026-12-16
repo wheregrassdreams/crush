@@ -146,7 +146,8 @@ func sidebandClientFeatureAvailable(client *sideband.Client, feature string) boo
 	if !negotiated {
 		return false
 	}
-	if (feature == sidebandJobsFeature || feature == sidebandGoalsFeature || feature == sidebandQueueFeature || feature == sidebandPlanFeature) &&
+	if (feature == sidebandJobsFeature || feature == sidebandGoalsFeature || feature == sidebandQueueFeature || feature == sidebandPlanFeature ||
+		feature == sidebandRecapFeature || feature == sidebandBtwFeature) &&
 		len(feat.Services) > 0 && !feat.ServicesAvailable {
 		return false
 	}

@@ -87,6 +87,16 @@ func (m *UI) helpGroups() []dialog.HelpGroup {
 					Detail: "Reference or attach a project file in the composer.",
 				},
 				{
+					Keys:   "/recap",
+					Label:  "Recap session",
+					Detail: "Summarize the session in a native panel without sending a prompt to the agent.",
+				},
+				{
+					Keys:   "/btw",
+					Label:  "Ask a side question (BTW)",
+					Detail: "Ask an auxiliary question that never interrupts, queues, or steers the main task.",
+				},
+				{
 					Keys:   "ctrl+shift+p",
 					Label:  "Command palette",
 					Detail: "Search every client command and advertised agent command.",

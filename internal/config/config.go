@@ -156,6 +156,7 @@ type TUIOptions struct {
 	Scrollbar   string      `json:"scrollbar,omitempty" jsonschema:"description=Chat scrollbar visibility,enum=default,enum=always,enum=never,default=default"`
 	Mouse       *bool       `json:"mouse,omitempty" jsonschema:"description=Enable terminal mouse capture for selection\\, clicks\\, and scrolling in the TUI. Disable to let the terminal emulator or tmux handle text selection and copy/paste,default=true"`
 	MouseHover  *bool       `json:"mouse_hover,omitempty" jsonschema:"description=Enable pointer motion tracking for hover highlights and tooltips in the TUI. Motion tracking means the terminal needs Shift for native drag-to-select,default=true"`
+	RecapOnOpen *bool       `json:"recap_on_open,omitempty" jsonschema:"description=Automatically request a recap when opening or resuming a session,default=true"`
 	NerdFonts   *bool       `json:"nerd_fonts,omitempty" jsonschema:"description=Override Nerd Font glyph detection for the TUI: true forces glyphs on\\, false forces them off\\, and unset keeps automatic detection"`
 	ExitBanner  ExitBanner  `json:"exit_banner,omitempty" jsonschema:"description=Exit banner style after quitting Crush,enum=default,enum=compact,enum=none,default=default"`
 }
@@ -170,6 +171,18 @@ func (t *TUIOptions) IsTransparent() bool {
 // enabled. The nil receiver and the unset pointer both mean enabled.
 func (t *TUIOptions) IsMouseHoverEnabled() bool {
 	return t == nil || t.MouseHover == nil || *t.MouseHover
+}
+
+// IsRecapOnOpenEnabled reports whether opening or resuming a session
+// automatically requests a recap. The nil receiver and the unset pointer both
+// mean enabled.
+func (t *TUIOptions) IsRecapOnOpenEnabled() bool {
+	return t == nil || t.RecapOnOpen == nil || *t.RecapOnOpen
+}
+
+// RecapOnOpenEnabled is an alias for [TUIOptions.IsRecapOnOpenEnabled].
+func (t *TUIOptions) RecapOnOpenEnabled() bool {
+	return t.IsRecapOnOpenEnabled()
 }
 
 // UnmarshalJSON tolerates the legacy string form of the "theme" field.

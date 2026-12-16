@@ -216,6 +216,8 @@ func connectSidebandWithFallback(ctx context.Context, w *ACPWorkspace) (*sideban
 				sidebandSessionsFeature,
 				sidebandQueueFeature,
 				sidebandPlanFeature,
+				sidebandRecapFeature,
+				sidebandBtwFeature,
 			},
 			RequiredFeatures:           []string{"streaming", "session-events"},
 			Sessions:                   []string{"*"},
