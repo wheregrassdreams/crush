@@ -94,7 +94,7 @@ func (m *UI) helpGroups() []dialog.HelpGroup {
 				{
 					Keys:   "/btw",
 					Label:  "Ask a side question (BTW)",
-					Detail: "Ask an auxiliary question that never interrupts, queues, or steers the main task.",
+					Detail: "Opens the non-modal right dock on wide terminals (the overlay on compact ones). It never interrupts, queues, or steers the main task; s inserts the answer without sending.",
 				},
 				{
 					Keys:   "ctrl+shift+p",
@@ -108,10 +108,36 @@ func (m *UI) helpGroups() []dialog.HelpGroup {
 	if group, ok := m.helpQueueGroup(); ok {
 		groups = append(groups, group)
 	}
+	if group, ok := m.helpBtwGroup(); ok {
+		groups = append(groups, group)
+	}
 	if group, ok := m.helpAgentCommandGroup(); ok {
 		groups = append(groups, group)
 	}
 	return groups
+}
+
+// helpBtwGroup lists the docked BTW panel's keys so the focus, insert and
+// full-screen behavior is discoverable from searchable help.
+func (m *UI) helpBtwGroup() (dialog.HelpGroup, bool) {
+	if !m.btwDockVisible() {
+		return dialog.HelpGroup{}, false
+	}
+	d := m.btwPanel
+	if d == nil {
+		return dialog.HelpGroup{}, false
+	}
+	entries := []dialog.HelpEntry{
+		{Keys: "enter", Label: "Ask or follow up", Detail: "Runs a side question without touching the main transcript, queue or steer path."},
+		{Keys: d.DockInsertBinding().Help().Key, Label: "Insert latest answer", Detail: "Writes the answer into the main composer at the caret without sending it. The dock stays open and focus moves to the composer."},
+		{Keys: "c", Label: "Copy latest answer", Detail: "Copies the answer to the clipboard and keeps the dock open."},
+		{Keys: d.DockNewTopicBinding().Help().Key, Label: "New topic", Detail: "Clears the session's side thread in UI memory."},
+		{Keys: d.DockBlurBinding().Help().Key, Label: "Cancel or leave input", Detail: "Cancels an in-flight question; otherwise moves focus to the composer while keeping the dock and draft."},
+		{Keys: d.DockFullscreenBinding().Help().Key, Label: "Expand or restore dock", Detail: "Toggles the full-screen BTW scene for long answers. Esc restores the dock."},
+		{Keys: d.DockCloseBinding().Help().Key, Label: "Close BTW", Detail: "Closes the dock and cancels any in-flight question. The session's thread is retained in UI memory."},
+		{Keys: "tab", Label: "Focus composer", Detail: "Leaves the dock input for the main composer. Clicking the dock focuses it again."},
+	}
+	return dialog.HelpGroup{Title: "Side Question (BTW)", Entries: entries}, true
 }
 
 // helpQueueGroup returns the native queue panel shortcuts when a queue is

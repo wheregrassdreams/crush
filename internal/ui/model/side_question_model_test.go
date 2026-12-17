@@ -48,8 +48,17 @@ func runSideCmds(t *testing.T, u *UI, cmd tea.Cmd) []tea.Msg {
 	return msgs
 }
 
+// useBtwOverlayTestSize forces the compact layout so the historical overlay
+// tests keep exercising the narrow fallback. Wide dock tests live in
+// btw_dock_test.go.
+func useBtwOverlayTestSize(u *UI) {
+	u.width, u.height = 100, 30
+	u.updateLayoutAndSize()
+}
+
 func TestNativeBtwPaletteTypedSlashAskFollowupInsertCopyReset(t *testing.T) {
 	u, ws := newRecapBtwUI(t, false, true)
+	useBtwOverlayTestSize(u)
 	ws.agentBusy = true
 	ws.merged = []workspace.AgentCommand{{Name: "btw", Description: "agent side question"}}
 	ws.sideband = ws.merged
@@ -173,6 +182,7 @@ func TestNativeBtwPaletteTypedSlashAskFollowupInsertCopyReset(t *testing.T) {
 
 func TestBtwPanelCancelStaleResultAndSessionSwitch(t *testing.T) {
 	u, ws := newRecapBtwUI(t, false, true)
+	useBtwOverlayTestSize(u)
 	_ = u.openSideQuestionPanel("")
 	sd := u.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
 	cmd := submitBtwPanelQuestion(t, u, "Will this be canceled?")
@@ -257,6 +267,7 @@ func TestBtwPanelCancelStaleResultAndSessionSwitch(t *testing.T) {
 
 func TestBtwPanelErrorFocusIsolationAndMainNotifications(t *testing.T) {
 	u, ws := newRecapBtwUI(t, false, true)
+	useBtwOverlayTestSize(u)
 	ws.btwAskFn = func(ctx context.Context, sessionID, question string, history []workspace.SideQuestionTurn, requestID string) (string, error) {
 		return "", &sideband.RPCError{
 			Code:    sideband.CodeInvalidParams,
@@ -310,6 +321,7 @@ func TestBtwPanelErrorFocusIsolationAndMainNotifications(t *testing.T) {
 
 func TestSideQuestionPaletteOpensPanel(t *testing.T) {
 	u, ws := newRecapBtwUI(t, false, true)
+	useBtwOverlayTestSize(u)
 	require.Nil(t, u.openCommandsDialog())
 	for _, r := range "btw" {
 		_, _ = u.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
@@ -325,6 +337,7 @@ func TestSideQuestionPaletteOpensPanel(t *testing.T) {
 
 func TestBtwUnavailableAndEmptyQuestion(t *testing.T) {
 	u, ws := newRecapBtwUI(t, false, true)
+	useBtwOverlayTestSize(u)
 	ws.btwAskFn = func(ctx context.Context, sessionID, question string, history []workspace.SideQuestionTurn, requestID string) (string, error) {
 		return "", errors.New("should not be called")
 	}

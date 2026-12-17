@@ -8,12 +8,14 @@ import (
 	"time"
 	"unicode"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/crush/internal/sideband"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/dialog"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/workspace"
+	uv "github.com/charmbracelet/ultraviolet"
 )
 
 // sideQuestionTimeout bounds one auxiliary btw.ask round trip. Side
@@ -76,9 +78,204 @@ func (m *UI) sideQuestionHost() (workspace.SideQuestionHost, bool) {
 	return host, true
 }
 
+// sideQuestionPanel returns the live BTW state object, whichever surface
+// (dock or overlay) currently presents it.
+func (m *UI) sideQuestionPanel() *dialog.SideQuestion {
+	if m.btwPanel != nil {
+		return m.btwPanel
+	}
+	if m.dialog == nil {
+		return nil
+	}
+	d, _ := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
+	return d
+}
+
+// btwDockAvailable reports whether the terminal can host the right dock
+// without squeezing the chat below a useful width. The dock reuses the
+// sidebar slot (31-32 columns), so the existing compact breakpoint already
+// leaves the chat comfortably wide.
+func (m *UI) btwDockAvailable() bool {
+	return m.state == uiChat && m.hasSession() && !m.forceCompactMode &&
+		m.width >= compactModeWidthBreakpoint &&
+		m.height >= compactModeHeightBreakpoint
+}
+
+// btwDockVisible reports whether the panel is rendered as the right dock.
+func (m *UI) btwDockVisible() bool {
+	return m.btwDock && m.btwPanel != nil && m.state == uiChat && !m.isCompact
+}
+
+// btwSceneVisible reports whether the dock is expanded into the full-screen
+// reading scene.
+func (m *UI) btwSceneVisible() bool {
+	return m.btwDockVisible() && m.btwFullscreen
+}
+
+// focusBtwDock gives the dock keyboard focus, remembering where focus should
+// return when it closes.
+func (m *UI) focusBtwDock() tea.Cmd {
+	if !m.btwDockVisible() {
+		return nil
+	}
+	switch m.focus {
+	case uiFocusEditor, uiFocusMain, uiFocusSidebar:
+		m.btwReturnFocus = m.focus
+	}
+	m.focus = uiFocusDock
+	m.sidebarScrollbarVisible = false
+	m.textarea.Blur()
+	if m.chat != nil {
+		m.chat.Blur()
+	}
+	if d := m.btwPanel; d != nil {
+		d.FocusInput()
+	}
+	m.invalidateFrames()
+	return nil
+}
+
+// focusComposer restores keyboard focus to the main composer after leaving
+// the dock while keeping the dock open.
+func (m *UI) focusComposer() tea.Cmd {
+	if !m.hasSession() {
+		m.focus = uiFocusEditor
+		return m.textarea.Focus()
+	}
+	if m.activeInline != nil {
+		m.focusActiveInline(uiFocusEditor)
+		return nil
+	}
+	m.focus = uiFocusEditor
+	m.sidebarScrollbarVisible = false
+	if m.chat != nil {
+		m.chat.Blur()
+	}
+	return m.textarea.Focus()
+}
+
+// restoreBtwFocus returns focus to the owner that was active before the dock
+// took it, defaulting to the composer.
+func (m *UI) restoreBtwFocus() tea.Cmd {
+	target := m.btwReturnFocus
+	m.btwReturnFocus = uiFocusNone
+	switch target {
+	case uiFocusMain:
+		m.focus = uiFocusMain
+		if m.chat != nil {
+			m.chat.Focus()
+		}
+		return nil
+	default:
+		return m.focusComposer()
+	}
+}
+
+// toggleBtwFullscreen expands the dock into the full-screen BTW scene, or
+// returns it to the dock. The scene is an escape hatch for long answers, not
+// the default presentation.
+func (m *UI) toggleBtwFullscreen() tea.Cmd {
+	if !m.btwDockVisible() {
+		return nil
+	}
+	m.btwFullscreen = !m.btwFullscreen
+	if m.btwFullscreen {
+		m.focusBtwDock()
+	}
+	m.updateLayoutAndSize()
+	m.invalidateFrames()
+	return nil
+}
+
+// closeBtwPanel persists the thread, closes either presentation and cancels
+// any in-flight request. Focus returns to the previous owner for the dock and
+// to the composer for the overlay, matching the overlay's old close behavior.
+func (m *UI) closeBtwPanel() tea.Cmd {
+	d := m.sideQuestionPanel()
+	if d != nil {
+		m.persistBtwThread(d.SessionID(), d)
+	}
+	wasDock := m.btwDock
+	if m.dialog.ContainsDialog(dialog.SideQuestionID) {
+		m.dialog.CloseDialog(dialog.SideQuestionID)
+	}
+	m.btwPanel = nil
+	m.btwDock = false
+	m.btwFullscreen = false
+	m.updateLayoutAndSize()
+	m.invalidateFrames()
+	cancel := m.cancelBtwInflight()
+	if m.focus != uiFocusDock {
+		return cancel
+	}
+	var focus tea.Cmd
+	if wasDock {
+		focus = m.restoreBtwFocus()
+	} else {
+		focus = m.focusComposer()
+	}
+	return tea.Batch(cancel, focus)
+}
+
+// syncSideQuestionPresentation keeps one BTW state object on the right
+// surface as the terminal resizes: wide terminals use the dock, narrow ones
+// fall back to the overlay. The thread, draft and in-flight request move with
+// the same object rather than being copied.
+func (m *UI) syncSideQuestionPresentation() tea.Cmd {
+	d := m.sideQuestionPanel()
+	if d == nil {
+		wasDock := m.btwDock || m.btwFullscreen
+		m.btwDock = false
+		m.btwFullscreen = false
+		m.btwPanel = nil
+		if wasDock {
+			m.updateLayoutAndSize()
+			m.invalidateFrames()
+		}
+		if m.focus == uiFocusDock {
+			return m.focusComposer()
+		}
+		return nil
+	}
+	if m.btwPanel == nil {
+		m.btwPanel = d
+	}
+	canDock := m.btwDockAvailable()
+	if canDock && !m.btwDock {
+		if m.dialog.ContainsDialog(dialog.SideQuestionID) {
+			m.dialog.CloseDialog(dialog.SideQuestionID)
+		}
+		m.btwDock = true
+		m.btwFullscreen = false
+		m.updateLayoutAndSize()
+		m.invalidateFrames()
+		if m.dialog.HasDialogs() {
+			return nil
+		}
+		return m.focusBtwDock()
+	}
+	if !canDock && m.btwDock {
+		m.btwDock = false
+		m.btwFullscreen = false
+		if !m.dialog.ContainsDialog(dialog.SideQuestionID) {
+			m.dialog.OpenDialog(d)
+		} else {
+			m.dialog.BringToFront(dialog.SideQuestionID)
+		}
+		m.updateLayoutAndSize()
+		m.invalidateFrames()
+		if m.focus == uiFocusDock {
+			m.btwReturnFocus = uiFocusNone
+			return m.focusComposer()
+		}
+	}
+	return nil
+}
+
 // openSideQuestionPanel opens or focuses the native BTW panel, retaining the
 // session's completed side thread in UI memory. A non-empty question starts a
-// request immediately; an empty question just opens/focuses the input.
+// request immediately; an empty question just opens/focuses the input. Wide
+// terminals get the non-modal right dock; compact terminals keep the overlay.
 func (m *UI) openSideQuestionPanel(initialQuestion string) tea.Cmd {
 	sessionID := m.currentSessionID()
 	if sessionID == "" {
@@ -87,16 +284,32 @@ func (m *UI) openSideQuestionPanel(initialQuestion string) tea.Cmd {
 	if _, ok := m.sideQuestionHost(); !ok {
 		return util.ReportWarn("Side questions (BTW) are not available for this session.")
 	}
-	d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
-	if !ok || d == nil {
+	d := m.sideQuestionPanel()
+	if d == nil || d.SessionID() != sessionID {
 		var turns []workspace.SideQuestionTurn
 		if m.btwThreads != nil {
 			turns = m.btwThreads[sessionID]
 		}
 		d = dialog.NewSideQuestion(m.com, sessionID, turns)
-		m.dialog.OpenDialog(d)
-	} else {
+	} else if m.dialog.ContainsDialog(dialog.SideQuestionID) {
 		m.dialog.BringToFront(dialog.SideQuestionID)
+	}
+	m.btwPanel = d
+
+	if m.btwDockAvailable() {
+		if m.dialog.ContainsDialog(dialog.SideQuestionID) {
+			m.dialog.CloseDialog(dialog.SideQuestionID)
+		}
+		m.btwDock = true
+		m.btwFullscreen = false
+		m.updateLayoutAndSize()
+		m.focusBtwDock()
+	} else {
+		m.btwDock = false
+		m.btwFullscreen = false
+		if !m.dialog.ContainsDialog(dialog.SideQuestionID) {
+			m.dialog.OpenDialog(d)
+		}
 	}
 	m.invalidateFrames()
 
@@ -168,8 +381,8 @@ func (m *UI) handleSideQuestionResult(msg sideQuestionResultMsg) tea.Cmd {
 		return nil
 	}
 	m.btwInflight = nil
-	d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
-	if !ok || d == nil || d.SessionID() != msg.sessionID {
+	d := m.sideQuestionPanel()
+	if d == nil || d.SessionID() != msg.sessionID {
 		// Panel closed or switched while the request ran: discard.
 		return nil
 	}
@@ -207,7 +420,7 @@ func (m *UI) cancelBtwInflight() tea.Cmd {
 // cancelSideQuestion cancels the in-flight request from the panel, keeping the
 // panel open with the question restored for editing.
 func (m *UI) cancelSideQuestion() tea.Cmd {
-	if d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion); ok && d != nil {
+	if d := m.sideQuestionPanel(); d != nil {
 		if d.Loading() {
 			d.CancelPending()
 		}
@@ -217,16 +430,31 @@ func (m *UI) cancelSideQuestion() tea.Cmd {
 	return m.cancelBtwInflight()
 }
 
-// insertSideAnswer closes the BTW panel and inserts the latest answer into
-// the main composer at the caret without sending it, preserving any draft.
+// insertSideAnswer inserts the latest answer into the main composer at the
+// caret without sending it and preserves any draft. The dock stays open and
+// hands focus to the composer, like DSH; the overlay keeps its historical
+// close-on-insert behavior.
 func (m *UI) insertSideAnswer(text string) tea.Cmd {
 	text = strings.TrimRight(text, "\n")
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	if d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion); ok && d != nil {
+	dock := m.btwDockVisible()
+	if d := m.sideQuestionPanel(); d != nil {
 		m.persistBtwThread(d.SessionID(), d)
-		m.dialog.CloseDialog(dialog.SideQuestionID)
+		if dock {
+			if m.btwFullscreen {
+				// The composer is not visible under the full-screen scene;
+				// restore the dock before handing focus to it.
+				m.btwFullscreen = false
+				m.updateLayoutAndSize()
+			}
+			d.SetNotice("Inserted into the composer.")
+			d.BlurInput()
+		} else {
+			m.dialog.CloseDialog(dialog.SideQuestionID)
+			m.btwPanel = nil
+		}
 	}
 	prevHeight := m.textarea.Height()
 	m.textarea.InsertString(text)
@@ -242,13 +470,167 @@ func (m *UI) insertSideAnswer(text string) tea.Cmd {
 // resetSideQuestionForSessionSwitch cancels any in-flight request and closes
 // the panel, preserving the completed side thread in UI memory.
 func (m *UI) resetSideQuestionForSessionSwitch() tea.Cmd {
-	if m.dialog != nil {
-		if d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion); ok && d != nil {
-			m.persistBtwThread(d.SessionID(), d)
-			m.dialog.CloseDialog(dialog.SideQuestionID)
+	if d := m.sideQuestionPanel(); d != nil {
+		m.persistBtwThread(d.SessionID(), d)
+	}
+	if m.dialog != nil && m.dialog.ContainsDialog(dialog.SideQuestionID) {
+		m.dialog.CloseDialog(dialog.SideQuestionID)
+	}
+	wasDock := m.btwDock || m.btwFullscreen
+	m.btwPanel = nil
+	m.btwDock = false
+	m.btwFullscreen = false
+	m.btwReturnFocus = uiFocusNone
+	var focus tea.Cmd
+	if m.focus == uiFocusDock {
+		focus = m.focusComposer()
+	}
+	if wasDock {
+		m.updateLayoutAndSize()
+	}
+	return tea.Batch(m.cancelBtwInflight(), focus)
+}
+
+// handleBtwDockKeys routes a key while the dock owns the keyboard. It
+// implements the Esc ladder and the dock-specific close/expand keys, then
+// delegates typing and the action letters to the panel. It reports false
+// when the key is not the dock's business (for example when the dock is
+// visible but the composer has focus).
+func (m *UI) handleBtwDockKeys(msg tea.KeyPressMsg) (tea.Cmd, bool) {
+	d := m.btwPanel
+	if d == nil || !m.btwDockVisible() {
+		return nil, false
+	}
+	if m.btwFullscreen {
+		switch {
+		case key.Matches(msg, d.DockBlurBinding()), key.Matches(msg, d.DockFullscreenBinding()):
+			return m.toggleBtwFullscreen(), true
+		case key.Matches(msg, d.DockCloseBinding()):
+			return m.closeBtwPanel(), true
+		case key.Matches(msg, m.keyMap.Quit):
+			if d.Loading() {
+				return m.cancelSideQuestion(), true
+			}
+			return m.closeBtwPanel(), true
+		case key.Matches(msg, m.keyMap.Help):
+			return m.openHelpDialog(), true
+		case key.Matches(msg, m.keyMap.Commands):
+			return m.openCommandsDialog(), true
+		case key.Matches(msg, m.keyMap.Models):
+			return m.openModelsDialog(), true
+		}
+		return m.handleSideQuestionAction(d.HandleDockKey(msg)), true
+	}
+	if m.focus != uiFocusDock {
+		return nil, false
+	}
+	switch {
+	case key.Matches(msg, m.keyMap.Quit):
+		// In BTW focus ctrl+c cancels an in-flight ask or closes the dock;
+		// it must never raise the quit confirmation.
+		if d.Loading() {
+			return m.cancelSideQuestion(), true
+		}
+		return m.closeBtwPanel(), true
+	case key.Matches(msg, m.keyMap.Tab):
+		return m.focusComposer(), true
+	case key.Matches(msg, d.DockBlurBinding()):
+		// Esc ladder: cancel while asking, otherwise leave the input for
+		// the composer without closing the dock or losing the draft.
+		if d.Loading() {
+			return m.cancelSideQuestion(), true
+		}
+		return m.focusComposer(), true
+	case key.Matches(msg, d.DockCloseBinding()):
+		return m.closeBtwPanel(), true
+	case key.Matches(msg, d.DockFullscreenBinding()):
+		return m.toggleBtwFullscreen(), true
+	case key.Matches(msg, m.keyMap.Help):
+		return m.openHelpDialog(), true
+	case key.Matches(msg, m.keyMap.Commands):
+		return m.openCommandsDialog(), true
+	case key.Matches(msg, m.keyMap.Models):
+		return m.openModelsDialog(), true
+	}
+	return m.handleSideQuestionAction(d.HandleDockKey(msg)), true
+}
+
+// btwDockStatusHelp is the compact set of dock actions shown in the status
+// bar (the panel footer and searchable help carry the complete list).
+func (m *UI) btwDockStatusHelp() []key.Binding {
+	d := m.btwPanel
+	if d == nil {
+		return nil
+	}
+	if d.Loading() {
+		binds := []key.Binding{d.DockCancelBinding(), d.DockFullscreenBinding(), d.DockCloseBinding()}
+		return m.btwDockSceneLabels(binds)
+	}
+	binds := make([]key.Binding, 0, 4)
+	if strings.TrimSpace(d.LatestAnswer()) != "" {
+		binds = append(binds, d.DockInsertBinding())
+	}
+	binds = append(binds, d.DockFullscreenBinding(), d.DockCloseBinding())
+	return m.btwDockSceneLabels(binds)
+}
+
+// btwDockSceneLabels relabels expand/cancel hints while the full-screen
+// scene is open, where f2 restores the dock and Esc returns to it.
+func (m *UI) btwDockSceneLabels(binds []key.Binding) []key.Binding {
+	if !m.btwFullscreen {
+		return binds
+	}
+	for i := range binds {
+		keyName := binds[i].Help().Key
+		if keyName == "f2" {
+			binds[i].SetHelp("f2", "restore")
+		}
+		if keyName == "esc" {
+			binds[i].SetHelp("esc", "dock")
 		}
 	}
-	return m.cancelBtwInflight()
+	return binds
+}
+
+// handleSideQuestionAction applies one panel action for either presentation.
+func (m *UI) handleSideQuestionAction(action dialog.Action) tea.Cmd {
+	switch msg := action.(type) {
+	case nil:
+		return nil
+	case dialog.ActionCmd:
+		return msg.Cmd
+	case dialog.ActionClose:
+		return m.closeBtwPanel()
+	case dialog.ActionSideQuestionAsk:
+		d := m.sideQuestionPanel()
+		if d == nil || msg.SessionID != m.currentSessionID() || d.SessionID() != msg.SessionID {
+			return nil
+		}
+		if m.btwInflight != nil {
+			return nil
+		}
+		if _, ok := m.sideQuestionHost(); !ok {
+			d.SetError("Side questions (BTW) are not available right now.")
+			return util.ReportWarn("Side questions (BTW) are not available right now.")
+		}
+		return m.startSideQuestionRequest(d, msg.SessionID, msg.Question, msg.History)
+	case dialog.ActionSideQuestionCancel:
+		return m.cancelSideQuestion()
+	case dialog.ActionSideQuestionInsert:
+		return m.insertSideAnswer(msg.Text)
+	case dialog.ActionSideQuestionCopy:
+		return m.copySideAnswer(msg.Text)
+	case dialog.ActionSideQuestionReset:
+		delete(m.btwThreads, m.currentSessionID())
+		if d := m.sideQuestionPanel(); d != nil {
+			d.ResetTopic()
+		}
+		m.invalidateFrames()
+		return nil
+	case dialog.ActionSideQuestionFullscreen:
+		return m.toggleBtwFullscreen()
+	}
+	return nil
 }
 
 // handleNativeSlashAlias intercepts typed /recap and /btw before sideband and
@@ -288,4 +670,14 @@ func (m *UI) copySideAnswer(text string) tea.Cmd {
 		return nil
 	}
 	return common.CopyToClipboard(text, "Answer copied to clipboard")
+}
+
+// drawBtwPanel paints the shared BTW state into the dock or the full-screen
+// scene and records the input cursor returned by the panel.
+func (m *UI) drawBtwPanel(scr uv.Screen, area uv.Rectangle, fullscreen bool) {
+	d := m.btwPanel
+	if d == nil {
+		return
+	}
+	m.btwDockCursor = d.DrawDock(scr, area, fullscreen)
 }

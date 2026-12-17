@@ -103,11 +103,15 @@ type (
 	ActionSideQuestionReset struct{}
 	// ActionSideQuestionCancel cancels the in-flight side question.
 	ActionSideQuestionCancel struct{}
-	ActionTogglePills        struct{}
-	ActionExternalEditor     struct{}
-	ActionToggleYoloMode     struct{}
-	ActionToggleSysadminMode struct{}
-	ActionSetPermissionMode  struct {
+	// ActionSideQuestionFullscreen toggles the docked BTW panel between its
+	// right dock and the full-screen reading scene. It has no effect while
+	// the panel is presented as the narrow overlay.
+	ActionSideQuestionFullscreen struct{}
+	ActionTogglePills            struct{}
+	ActionExternalEditor         struct{}
+	ActionToggleYoloMode         struct{}
+	ActionToggleSysadminMode     struct{}
+	ActionSetPermissionMode      struct {
 		Mode permission.PermissionMode
 	}
 	// ActionSetPermissionPreset selects a sideband permission preset rather

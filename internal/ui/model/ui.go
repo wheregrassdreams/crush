@@ -103,6 +103,10 @@ const (
 	uiFocusEditor
 	uiFocusMain
 	uiFocusSidebar
+	// uiFocusDock routes typing to the docked BTW panel. The main chat and
+	// composer keep their normal mouse and global key behavior while the
+	// dock is visible but unfocused.
+	uiFocusDock
 )
 
 type uiState uint8
@@ -321,6 +325,16 @@ type UI struct {
 	btwThreads    map[string][]workspace.SideQuestionTurn
 	btwInflight   *btwInflight
 	btwRequestSeq uint64
+	// btwPanel is the one live BTW state object, shared by the right dock and
+	// the narrow overlay fallback. btwDock reports which surface renders it;
+	// btwFullscreen expands the dock into the reading scene. btwReturnFocus
+	// is the focus owner to restore when the dock closes, and btwDockCursor
+	// is the input cursor painted by the last frame.
+	btwPanel       *dialog.SideQuestion
+	btwDock        bool
+	btwFullscreen  bool
+	btwReturnFocus uiFocusState
+	btwDockCursor  *tea.Cursor
 
 	keyMap KeyMap
 	keyenh tea.KeyboardEnhancementsMsg
@@ -1514,6 +1528,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.chat.BeginResize())
 		}
 		m.updateLayoutAndSize()
+		if cmd := m.syncSideQuestionPresentation(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		if m.state == uiChat && m.chat.Follow() {
 			m.chat.ScrollToBottom()
 		}
@@ -1912,6 +1929,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 		}
+		if m.btwDockVisible() {
+			if d := m.btwPanel; d != nil && d.Loading() {
+				if cmd := m.handleSideQuestionAction(d.HandleMsg(msg)); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
+		}
 		if m.state == uiChat && m.hasSession() && hasInProgressTodo(m.session.Todos) && m.todoIsSpinning {
 			var cmd tea.Cmd
 			m.todoSpinner, cmd = m.todoSpinner.Update(msg)
@@ -1929,6 +1953,14 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	case tea.PasteMsg:
+		if m.btwDockVisible() && m.focus == uiFocusDock && !m.dialog.HasDialogs() {
+			if d := m.btwPanel; d != nil {
+				if cmd := m.handleSideQuestionAction(d.HandleMsg(msg)); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
+			return m, tea.Batch(cmds...)
+		}
 		if m.activeInline != nil && m.focus == uiFocusEditor {
 			if p, ok := m.activeInline.(dialog.PasteableEditor); ok {
 				if cmd := p.HandlePaste(msg); cmd != nil {
@@ -2505,7 +2537,7 @@ func (m *UI) handleClickFocus(msg tea.MouseClickMsg) (cmd tea.Cmd) {
 	switch {
 	case m.state != uiChat:
 		return nil
-	case m.focus != uiFocusSidebar && image.Pt(msg.X, msg.Y).In(m.layout.sidebar) && m.sidebarScrollable:
+	case m.focus != uiFocusSidebar && !m.btwDockVisible() && image.Pt(msg.X, msg.Y).In(m.layout.sidebar) && m.sidebarScrollable:
 		m.focus = uiFocusSidebar
 		m.textarea.Blur()
 		m.chat.Blur()
@@ -2681,6 +2713,9 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			m.recapDialogGen++
 		case *dialog.SideQuestion:
 			m.persistBtwThread(front.SessionID(), front)
+			m.btwPanel = nil
+			m.btwDock = false
+			m.btwFullscreen = false
 			if cmd := m.cancelBtwInflight(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -3181,38 +3216,12 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if cmd := m.openSideQuestionPanel(""); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-	case dialog.ActionSideQuestionAsk:
-		d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion)
-		if !ok || d == nil || msg.SessionID != m.currentSessionID() || d.SessionID() != msg.SessionID {
-			break
-		}
-		if m.btwInflight != nil {
-			break
-		}
-		if _, ok := m.sideQuestionHost(); !ok {
-			d.SetError("Side questions (BTW) are not available right now.")
-			cmds = append(cmds, util.ReportWarn("Side questions (BTW) are not available right now."))
-			break
-		}
-		cmds = append(cmds, m.startSideQuestionRequest(d, msg.SessionID, msg.Question, msg.History))
-	case dialog.ActionSideQuestionCancel:
-		if cmd := m.cancelSideQuestion(); cmd != nil {
+	case dialog.ActionSideQuestionAsk, dialog.ActionSideQuestionCancel,
+		dialog.ActionSideQuestionInsert, dialog.ActionSideQuestionCopy,
+		dialog.ActionSideQuestionReset, dialog.ActionSideQuestionFullscreen:
+		if cmd := m.handleSideQuestionAction(action); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-	case dialog.ActionSideQuestionInsert:
-		if cmd := m.insertSideAnswer(msg.Text); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case dialog.ActionSideQuestionCopy:
-		if cmd := m.copySideAnswer(msg.Text); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	case dialog.ActionSideQuestionReset:
-		delete(m.btwThreads, m.currentSessionID())
-		if d, ok := m.dialog.Dialog(dialog.SideQuestionID).(*dialog.SideQuestion); ok && d != nil {
-			d.ResetTopic()
-		}
-		m.invalidateFrames()
 	case dialog.ActionCompactConversation:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.compactConversation())
@@ -3394,6 +3403,15 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 		return m.handleDialogMsg(msg)
 	}
 
+	if m.btwDockVisible() && !m.dialog.HasDialogs() &&
+		(m.focus == uiFocusDock || m.btwFullscreen) && key.Matches(msg, m.keyMap.Quit) {
+		// Ctrl+C in BTW focus only cancels or closes the side question; it
+		// must not raise the quit confirmation over the dock.
+		if cmd, handled := m.handleBtwDockKeys(msg); handled {
+			return cmd
+		}
+	}
+
 	if key.Matches(msg, m.keyMap.Quit) && !m.dialog.ContainsDialog(dialog.QuitID) {
 		// Always handle quit keys first
 		if cmd := m.openQuitDialog(); cmd != nil {
@@ -3406,6 +3424,16 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	// Route all messages to dialog if one is open.
 	if m.dialog.HasDialogs() {
 		return m.handleDialogMsg(msg)
+	}
+
+	// The dock owns typing only while it has focus (or while its full-screen
+	// scene is open). Otherwise keys continue to the composer, chat, sidebar
+	// and global shortcuts below.
+	if cmd, handled := m.handleBtwDockKeys(msg); handled {
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
 	}
 
 	// Tab always toggles focus between editor and chat, even when
@@ -3826,12 +3854,16 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					cmds = append(cmds, cmd)
 				}
 			case key.Matches(msg, m.keyMap.Tab):
+				if m.btwDockVisible() {
+					m.focusBtwDock()
+					break
+				}
 				m.focus = uiFocusEditor
 				m.sidebarScrollbarVisible = false
 				cmds = append(cmds, m.textarea.Focus())
 				m.chat.Blur()
 			case key.Matches(msg, m.keyMap.Chat.FocusSidebar):
-				if m.state == uiChat && !m.isCompact && m.hasSession() && m.sidebarScrollable {
+				if m.state == uiChat && !m.isCompact && m.hasSession() && !m.btwDockVisible() && m.sidebarScrollable {
 					m.focus = uiFocusSidebar
 					m.chat.Blur()
 				}
@@ -3971,6 +4003,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.frameNowSet = false
 	}()
 	layout := m.generateLayout(area.Dx(), area.Dy())
+	m.btwDockCursor = nil
 
 	if m.layout != layout {
 		m.layout = layout
@@ -3984,7 +4017,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.renderPills()
 	}
 
-	if m.state == uiChat && m.hasSession() && !m.isCompact {
+	if m.state == uiChat && m.hasSession() && !m.isCompact && !m.btwDockVisible() {
 		m.updateSidebarScrollState()
 	}
 
@@ -4032,9 +4065,16 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 	case uiChat:
+		if m.btwSceneVisible() {
+			// The full-screen BTW scene replaces the workspace (chat,
+			// sidebar and composer) instead of stacking another modal on it.
+			m.drawBtwPanel(scr, layout.scene, true)
+			break
+		}
+
 		if m.isCompact {
 			m.drawHeader(scr, layout.header)
-		} else {
+		} else if !m.btwDockVisible() {
 			m.drawSidebar(scr, layout.sidebar)
 		}
 
@@ -4060,6 +4100,10 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 			editor := uv.NewStyledString(m.renderEditorView(m.editorContentWidth()))
 			editor.Draw(scr, layout.editor)
 			m.inlineCursor = nil
+		}
+
+		if m.btwDockVisible() {
+			m.drawBtwPanel(scr, layout.sidebar, false)
 		}
 
 		// Draw details overlay in compact mode when open
@@ -4112,6 +4156,10 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	// accordingly.
 	if m.dialog.HasDialogs() {
 		return m.dialog.Draw(scr, scr.Bounds())
+	}
+
+	if m.focus == uiFocusDock && m.btwDockVisible() {
+		return m.btwDockCursor
 	}
 
 	switch m.focus {
@@ -4211,7 +4259,7 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 	r := m.router()
 	r.BeginFrame()
 
-	if m.state == uiChat && !m.isCompact && m.hasSession() {
+	if m.state == uiChat && !m.isCompact && m.hasSession() && !m.btwDockVisible() {
 		m.registerSidebarMouseRegions(r)
 	}
 	m.registerChatScrollbarRegion(r)
@@ -4408,6 +4456,8 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 		})
 	}
 
+	m.registerBtwMouseRegion(r)
+
 	if m.dialog.HasDialogs() {
 		// The front dialog is opaque over the whole screen: any click,
 		// wheel or hover that reaches it is consumed here, so nothing
@@ -4442,6 +4492,85 @@ func (m *UI) registerMouseRegions(screen image.Rectangle) {
 			},
 		})
 	}
+}
+
+// registerBtwMouseRegion publishes only the dock rectangle (or the
+// full-screen scene rectangle). The dock region is deliberately non-opaque:
+// it must not swallow clicks, wheel events or hover outside its own cells,
+// and the chat/composer/status targets keep working beside it.
+func (m *UI) registerBtwMouseRegion(r *mouse.Router) {
+	d := m.btwPanel
+	if d == nil {
+		return
+	}
+	if m.btwSceneVisible() {
+		area := m.layout.scene
+		if area.Empty() {
+			return
+		}
+		r.Push(mouse.Region{
+			ID:      "btw-scene",
+			Rect:    area,
+			Buttons: mouse.ButtonLeft | mouse.ButtonMiddle | mouse.ButtonRight,
+			Opaque:  true,
+			Hover: func(e mouse.HoverEvent) bool {
+				if e.Leave {
+					changed := d.HandleDockMotion(-1, -1)
+					if changed {
+						m.invalidateFrames()
+					}
+					return changed
+				}
+				changed := d.HandleDockMotion(e.Mouse.X, e.Mouse.Y)
+				if changed {
+					m.invalidateFrames()
+				}
+				return changed
+			},
+			Press: func(e mouse.Event) tea.Cmd {
+				if e.Mouse.Button != tea.MouseLeft {
+					return nil
+				}
+				m.focusBtwDock()
+				return m.handleSideQuestionAction(d.HandleDockClick(tea.MouseClickMsg(e.Mouse)))
+			},
+			Wheel: func(e mouse.Event) tea.Cmd {
+				return m.handleSideQuestionAction(d.HandleDockWheel(e.DeltaY))
+			},
+		})
+		return
+	}
+	if !m.btwDockVisible() {
+		return
+	}
+	r.Push(mouse.Region{
+		ID:   "btw-dock",
+		Rect: m.layout.sidebar,
+		Hover: func(e mouse.HoverEvent) bool {
+			if e.Leave {
+				changed := d.HandleDockMotion(-1, -1)
+				if changed {
+					m.invalidateFrames()
+				}
+				return changed
+			}
+			changed := d.HandleDockMotion(e.Mouse.X, e.Mouse.Y)
+			if changed {
+				m.invalidateFrames()
+			}
+			return changed
+		},
+		Press: func(e mouse.Event) tea.Cmd {
+			if e.Mouse.Button != tea.MouseLeft {
+				return nil
+			}
+			m.focusBtwDock()
+			return m.handleSideQuestionAction(d.HandleDockClick(tea.MouseClickMsg(e.Mouse)))
+		},
+		Wheel: func(e mouse.Event) tea.Cmd {
+			return m.handleSideQuestionAction(d.HandleDockWheel(e.DeltaY))
+		},
+	})
 }
 
 // registerSidebarMouseRegions publishes the visible subagent and modified-file
@@ -5237,8 +5366,14 @@ func (m *UI) ShortHelp() []key.Binding {
 		switch m.focus {
 		case uiFocusEditor:
 			tab.SetHelp("tab", "focus chat")
-		default:
+		case uiFocusDock:
 			tab.SetHelp("tab", "focus editor")
+		default:
+			if m.btwDockVisible() {
+				tab.SetHelp("tab", "focus BTW")
+			} else {
+				tab.SetHelp("tab", "focus editor")
+			}
 		}
 
 		switch m.focus {
@@ -5316,6 +5451,9 @@ func (m *UI) ShortHelp() []key.Binding {
 			if m.isCompact {
 				binds = append(binds, k.Chat.Details)
 			}
+		case uiFocusDock:
+			binds = append(binds, m.btwDockStatusHelp()...)
+			binds = append(binds, tab)
 		default:
 			binds = append(
 				binds,
@@ -5406,8 +5544,14 @@ func (m *UI) FullHelp() [][]key.Binding {
 		switch m.focus {
 		case uiFocusEditor:
 			tab.SetHelp("tab", "focus chat")
-		default:
+		case uiFocusDock:
 			tab.SetHelp("tab", "focus editor")
+		default:
+			if m.btwDockVisible() {
+				tab.SetHelp("tab", "focus BTW")
+			} else {
+				tab.SetHelp("tab", "focus editor")
+			}
 		}
 
 		mainBinds = append(
@@ -5464,6 +5608,10 @@ func (m *UI) FullHelp() [][]key.Binding {
 				openJob := k.Chat.Activate
 				openJob.SetHelp("enter", "open job")
 				binds = append(binds, []key.Binding{openJob})
+			}
+		case uiFocusDock:
+			if d := m.btwPanel; d != nil {
+				binds = append(binds, d.DockFullHelp()...)
 			}
 		case uiFocusMain:
 			binds = append(
@@ -5601,6 +5749,9 @@ func (m *UI) toggleCompactMode() tea.Cmd {
 	}
 
 	m.updateLayoutAndSize()
+	if cmd := m.syncSideQuestionPresentation(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 
 	return tea.Batch(cmds...)
 }
@@ -5905,6 +6056,19 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		}
 	}
 
+	// The full-screen BTW scene replaces the workspace while keeping the
+	// status/help layer. Its rectangle spans the sidebar slot so it is as
+	// wide as the normal chat plus composer.
+	if m.state == uiChat && m.btwSceneVisible() {
+		uiLayout.scene = image.Rect(
+			uiLayout.main.Min.X,
+			uiLayout.sidebar.Min.Y,
+			uiLayout.sidebar.Max.X,
+			uiLayout.editor.Max.Y,
+		)
+		uiLayout.status.Max.X = uiLayout.sidebar.Max.X
+	}
+
 	// Reserve the compact recap chrome row out of the chat area so the
 	// auto recap never enters the transcript list.
 	if m.state == uiChat && m.autoRecapActive() && uiLayout.main.Dx() >= 8 && uiLayout.main.Dy() > autoRecapRowHeight {
@@ -5947,6 +6111,9 @@ type uiLayout struct {
 	// recap is the area for the auto-recap chrome row above the pills and
 	// composer.
 	recap uv.Rectangle
+
+	// scene is the full-screen BTW reading scene, zero unless expanded.
+	scene uv.Rectangle
 }
 
 func (m *UI) openEditor(value string) tea.Cmd {
@@ -6637,6 +6804,9 @@ func (m *UI) refreshStyles() {
 	m.todoSpinner.Style = t.Pills.TodoSpinner
 	m.status.help.Styles = t.Help
 	m.dialog.RefreshStyles()
+	if m.btwPanel != nil {
+		m.btwPanel.RefreshStyles()
+	}
 	if r, ok := m.activeInline.(dialog.StyleRefresher); ok {
 		r.RefreshStyles()
 	}
